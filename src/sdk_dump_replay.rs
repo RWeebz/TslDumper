@@ -1017,7 +1017,6 @@ fn run_driver_protocol_replay(
         capture_and_emit_from_module(&live, &captured, &engine, walk_batch_slots, output)
     })();
     let metrics = server.metrics.snapshot();
-    drop(live);
     drop(client);
     drop(server);
     (result, metrics)

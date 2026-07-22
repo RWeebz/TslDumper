@@ -29,6 +29,7 @@ impl BuildIdentity {
 pub struct CaptureId(String);
 
 impl CaptureId {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(value: impl Into<String>) -> anyhow::Result<Self> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -61,14 +62,6 @@ impl Default for CaptureId {
     fn default() -> Self {
         Self("unbound".into())
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscoveryKind {
-    BootstrapSemantic,
-    GObjectsReflection,
-    RuntimeSemantic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +396,7 @@ pub struct UObjectLayoutValue {
 impl UObjectLayoutValue {
     /// Reconstruct only the persisted UObject transforms. Field displacements
     /// are deliberately kept separate from reflection layout discovery.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn transforms(&self) -> crate::engine::UObjectTransforms {
         crate::engine::UObjectTransforms {
             internal_index: self.internal_index_decoder.map(Into::into),
@@ -450,6 +444,7 @@ pub struct ReflectionLayoutValue {
 }
 
 impl ReflectionLayoutValue {
+    #[allow(dead_code)]
     pub fn apply_to_uobject(&self, uobject: &UObjectLayoutValue) -> crate::engine::Ue4Layout {
         crate::engine::Ue4Layout {
             gnames_chunks: 0,
@@ -568,6 +563,9 @@ pub struct RuntimeDiscoveryRecord {
     pub dependencies: Vec<DiscoveryDependency>,
 }
 
+// These parameters mirror the closed evidence schema and remain explicit so
+// validators cannot accidentally omit an authority-bearing field.
+#[allow(clippy::too_many_arguments)]
 fn validate_evidence<T>(
     label: &str,
     outcome: &DiscoveryOutcome<T>,
@@ -621,6 +619,7 @@ fn validate_rva(label: &str, rva: u32, build: &BuildIdentity) -> anyhow::Result<
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn require_bootstrap_shape(
     label: &str,
     outcome_is_unique: bool,
@@ -676,10 +675,6 @@ impl BootstrapDiscoveryRecord {
             Self::UObjectLayout(_) => BootstrapDiscoveryId::UObjectLayout,
             Self::ReflectionLayout(_) => BootstrapDiscoveryId::ReflectionLayout,
         }
-    }
-
-    pub fn kind(&self) -> DiscoveryKind {
-        DiscoveryKind::BootstrapSemantic
     }
 
     fn dependencies(&self) -> &[DiscoveryDependency] {
@@ -965,10 +960,6 @@ pub(crate) fn validate_pre_gobjects_bootstrap(
 }
 
 impl RuntimeDiscoveryRecord {
-    pub fn kind(&self) -> DiscoveryKind {
-        DiscoveryKind::RuntimeSemantic
-    }
-
     fn validate(&self, root: &SdkProvenance) -> anyhow::Result<()> {
         validate_evidence(
             "runtime discovery",
@@ -1176,20 +1167,6 @@ pub struct SdkObjectEntry {
 pub struct SdkProvenance {
     pub build: BuildIdentity,
     pub capture_id: CaptureId,
-}
-
-impl SdkProvenance {
-    pub fn game_version(&self) -> &str {
-        &self.build.game_version
-    }
-
-    pub fn pe_timestamp(&self) -> u32 {
-        self.build.module.timestamp
-    }
-
-    pub fn image_size(&self) -> u32 {
-        self.build.module.image_size
-    }
 }
 
 impl Default for SdkProvenance {
@@ -1414,7 +1391,7 @@ impl SdkSnapshot {
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .context("SDK index does not contain a numeric schema_version")?;
-        if matches!(schema_version, 2 | 3 | 4 | 5) {
+        if matches!(schema_version, 2..=5) {
             anyhow::bail!(
                 "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
                 index.display()
@@ -1434,7 +1411,7 @@ impl SdkSnapshot {
     }
 
     pub fn verify(&self) -> anyhow::Result<()> {
-        if matches!(self.schema_version, 2 | 3 | 4 | 5) {
+        if matches!(self.schema_version, 2..=5) {
             anyhow::bail!(
                 "SDK index schema {} contains legacy or post-hoc bootstrap evidence and cannot be promoted; a new live semantic capture is required",
                 self.schema_version
@@ -1538,10 +1515,6 @@ impl SdkSnapshot {
             }
         }
         Ok(())
-    }
-
-    pub fn emit(&self, requested: RequestedOutputs) -> anyhow::Result<Artifacts> {
-        self.emit_with_registries(requested, None)
     }
 
     pub fn emit_with_registries(

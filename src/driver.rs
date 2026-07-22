@@ -145,19 +145,6 @@ pub struct DriverReadResult {
     pub evidence: DriverPagingEvidence,
 }
 
-impl DriverReadResult {
-    pub fn into_full_bytes(self) -> Result<Vec<u8>, DriverError> {
-        if self.outcome == DriverReadOutcome::Success
-            && self.transferred == self.requested
-            && self.bytes.len() == self.requested as usize
-        {
-            Ok(self.bytes)
-        } else {
-            Err(DriverError::ReadFailed(Box::new(self)))
-        }
-    }
-}
-
 static DRIVER_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static HIGH_VOLUME_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -190,7 +177,6 @@ pub enum DriverError {
     InvalidStatus(u8),
     BufferTooLarge,
     UnsupportedProtocol(u8),
-    ReadFailed(Box<DriverReadResult>),
 }
 
 impl From<std::io::Error> for DriverError {
@@ -212,17 +198,6 @@ impl std::fmt::Display for DriverError {
             Self::UnsupportedProtocol(version) => write!(
                 formatter,
                 "kernel-driver protocol version {version} is unsupported; version {READ_PROTOCOL_VERSION} is required"
-            ),
-            Self::ReadFailed(result) => write!(
-                formatter,
-                "Kernel Driver read {:?} at 0x{:016X}: transferred 0x{:X}/0x{:X}, mapping={:?}, level={:?}, NTSTATUS=0x{:08X}",
-                result.outcome,
-                result.evidence.failing_address,
-                result.transferred,
-                result.requested,
-                result.evidence.mapping,
-                result.evidence.failing_level,
-                result.evidence.nt_status as u32,
             ),
         }
     }
@@ -288,16 +263,6 @@ impl DriverClient {
         read_response_u64(&response)
     }
 
-    pub fn read_memory_sized(
-        &self,
-        process_id: u64,
-        address: u64,
-        size: u64,
-    ) -> Result<Vec<u8>, DriverError> {
-        self.read_memory_result(process_id, address, size)?
-            .into_full_bytes()
-    }
-
     pub fn read_memory_result(
         &self,
         process_id: u64,
@@ -344,6 +309,7 @@ impl DriverClient {
 
     /// Issues one version-2 read on a fresh TCP connection and closes that
     /// connection when the classified result has been received.
+    #[cfg(test)]
     pub fn read_memory_result_command_scoped(
         &self,
         process_id: u64,
@@ -434,17 +400,6 @@ impl DriverClient {
             return Err(DriverError::InvalidResponse);
         }
         Ok(results)
-    }
-
-    pub fn read_memory_batch(
-        &self,
-        process_id: u64,
-        requests: &[(u64, u32)],
-    ) -> Result<Vec<Vec<u8>>, DriverError> {
-        self.read_memory_batch_results(process_id, requests)?
-            .into_iter()
-            .map(DriverReadResult::into_full_bytes)
-            .collect()
     }
 
     fn read_memory_chunk(
@@ -571,6 +526,108 @@ fn command_name(command_id: u8) -> &'static str {
     }
 }
 
+fn parse_read_result(
+    response: &[u8],
+    cursor: &mut usize,
+    expected_requested: u32,
+) -> Result<DriverReadResult, DriverError> {
+    let header = response
+        .get(*cursor..cursor.saturating_add(READ_RESULT_HEADER_SIZE))
+        .ok_or(DriverError::InvalidResponse)?;
+    if header[0] != READ_PROTOCOL_VERSION
+        || u16::from_le_bytes([header[6], header[7]]) as usize != READ_RESULT_HEADER_SIZE
+        || header[5] & !0x1F != 0
+        || u32::from_le_bytes(
+            header[24..28]
+                .try_into()
+                .map_err(|_| DriverError::InvalidResponse)?,
+        ) != 0
+    {
+        return Err(DriverError::InvalidResponse);
+    }
+    let outcome = DriverReadOutcome::decode(header[1])?;
+    let mapping = DriverMappingKind::decode(header[2])?;
+    let failing_level = DriverPagingLevel::decode(header[3])?;
+    let requested = u32::from_le_bytes(
+        header[12..16]
+            .try_into()
+            .map_err(|_| DriverError::InvalidResponse)?,
+    );
+    let transferred = u32::from_le_bytes(
+        header[16..20]
+            .try_into()
+            .map_err(|_| DriverError::InvalidResponse)?,
+    );
+    if requested != expected_requested || transferred > requested {
+        return Err(DriverError::InvalidResponse);
+    }
+    match outcome {
+        DriverReadOutcome::Success if transferred != requested => {
+            return Err(DriverError::InvalidResponse);
+        }
+        DriverReadOutcome::Partial if transferred == 0 || transferred == requested => {
+            return Err(DriverError::InvalidResponse);
+        }
+        DriverReadOutcome::NonResident
+        | DriverReadOutcome::Invalid
+        | DriverReadOutcome::MappingChanged
+        | DriverReadOutcome::PageTableReadFailed
+        | DriverReadOutcome::ProcessUnavailable
+            if transferred != 0 =>
+        {
+            return Err(DriverError::InvalidResponse);
+        }
+        _ => {}
+    }
+    let data_start = cursor.saturating_add(READ_RESULT_HEADER_SIZE);
+    let data_end = data_start
+        .checked_add(transferred as usize)
+        .ok_or(DriverError::InvalidResponse)?;
+    let bytes = response
+        .get(data_start..data_end)
+        .ok_or(DriverError::InvalidResponse)?
+        .to_vec();
+    let u64_at = |offset: usize| {
+        header[offset..offset + 8]
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| DriverError::InvalidResponse)
+    };
+    let evidence = DriverPagingEvidence {
+        mapping,
+        failing_level,
+        retry_count: header[4],
+        raw_valid_mask: header[5],
+        nt_status: i32::from_le_bytes(
+            header[8..12]
+                .try_into()
+                .map_err(|_| DriverError::InvalidResponse)?,
+        ),
+        physical_copy_transferred: u32::from_le_bytes(
+            header[20..24]
+                .try_into()
+                .map_err(|_| DriverError::InvalidResponse)?,
+        ),
+        failing_address: u64_at(28)?,
+        directory_table_base: u64_at(36)?,
+        physical_address: u64_at(44)?,
+        pml4e: u64_at(52)?,
+        pdpte: u64_at(60)?,
+        pde: u64_at(68)?,
+        pte: u64_at(76)?,
+        prototype_pte_address: u64_at(84)?,
+        prototype_pte: u64_at(92)?,
+    };
+    *cursor = data_end;
+    Ok(DriverReadResult {
+        outcome,
+        requested,
+        transferred,
+        bytes,
+        evidence,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,6 +658,9 @@ mod tests {
         header
     }
 
+    // The arguments map one-for-one to the wire-format header fields used by
+    // protocol fixtures, so keeping them explicit makes malformed cases clear.
+    #[allow(clippy::too_many_arguments)]
     fn encoded_result_with_evidence(
         outcome: u8,
         mapping: u8,
@@ -1192,7 +1252,7 @@ mod tests {
     const PTE_TRANSITION: u64 = 0x0000_000D_0000_0400;
     const PTE_PROTOTYPE: u64 = 0x0000_0000_5000_0800;
     const PTE_PAGEFILE: u64 = 0x0000_0000_0000_0006;
-    const PROTOTYPE_PTE_LOCATION: u64 = 0xFFFF_8000_ABCDE000;
+    const PROTOTYPE_PTE_LOCATION: u64 = 0xFFFF_8000_ABCD_E000;
     const RECOVERED_PHYSICAL: u64 = 0xD000_4000;
     const PROTOTYPE_PTE_VALUE: u64 = 0x0000_000E_0000_0867;
 
@@ -1435,106 +1495,4 @@ mod tests {
         assert_eq!(result.evidence.pte, PTE_TRANSITION);
         assert_eq!(result.transferred, 0);
     }
-}
-
-fn parse_read_result(
-    response: &[u8],
-    cursor: &mut usize,
-    expected_requested: u32,
-) -> Result<DriverReadResult, DriverError> {
-    let header = response
-        .get(*cursor..cursor.saturating_add(READ_RESULT_HEADER_SIZE))
-        .ok_or(DriverError::InvalidResponse)?;
-    if header[0] != READ_PROTOCOL_VERSION
-        || u16::from_le_bytes([header[6], header[7]]) as usize != READ_RESULT_HEADER_SIZE
-        || header[5] & !0x1F != 0
-        || u32::from_le_bytes(
-            header[24..28]
-                .try_into()
-                .map_err(|_| DriverError::InvalidResponse)?,
-        ) != 0
-    {
-        return Err(DriverError::InvalidResponse);
-    }
-    let outcome = DriverReadOutcome::decode(header[1])?;
-    let mapping = DriverMappingKind::decode(header[2])?;
-    let failing_level = DriverPagingLevel::decode(header[3])?;
-    let requested = u32::from_le_bytes(
-        header[12..16]
-            .try_into()
-            .map_err(|_| DriverError::InvalidResponse)?,
-    );
-    let transferred = u32::from_le_bytes(
-        header[16..20]
-            .try_into()
-            .map_err(|_| DriverError::InvalidResponse)?,
-    );
-    if requested != expected_requested || transferred > requested {
-        return Err(DriverError::InvalidResponse);
-    }
-    match outcome {
-        DriverReadOutcome::Success if transferred != requested => {
-            return Err(DriverError::InvalidResponse);
-        }
-        DriverReadOutcome::Partial if transferred == 0 || transferred == requested => {
-            return Err(DriverError::InvalidResponse);
-        }
-        DriverReadOutcome::NonResident
-        | DriverReadOutcome::Invalid
-        | DriverReadOutcome::MappingChanged
-        | DriverReadOutcome::PageTableReadFailed
-        | DriverReadOutcome::ProcessUnavailable
-            if transferred != 0 =>
-        {
-            return Err(DriverError::InvalidResponse);
-        }
-        _ => {}
-    }
-    let data_start = cursor.saturating_add(READ_RESULT_HEADER_SIZE);
-    let data_end = data_start
-        .checked_add(transferred as usize)
-        .ok_or(DriverError::InvalidResponse)?;
-    let bytes = response
-        .get(data_start..data_end)
-        .ok_or(DriverError::InvalidResponse)?
-        .to_vec();
-    let u64_at = |offset: usize| {
-        header[offset..offset + 8]
-            .try_into()
-            .map(u64::from_le_bytes)
-            .map_err(|_| DriverError::InvalidResponse)
-    };
-    let evidence = DriverPagingEvidence {
-        mapping,
-        failing_level,
-        retry_count: header[4],
-        raw_valid_mask: header[5],
-        nt_status: i32::from_le_bytes(
-            header[8..12]
-                .try_into()
-                .map_err(|_| DriverError::InvalidResponse)?,
-        ),
-        physical_copy_transferred: u32::from_le_bytes(
-            header[20..24]
-                .try_into()
-                .map_err(|_| DriverError::InvalidResponse)?,
-        ),
-        failing_address: u64_at(28)?,
-        directory_table_base: u64_at(36)?,
-        physical_address: u64_at(44)?,
-        pml4e: u64_at(52)?,
-        pdpte: u64_at(60)?,
-        pde: u64_at(68)?,
-        pte: u64_at(76)?,
-        prototype_pte_address: u64_at(84)?,
-        prototype_pte: u64_at(92)?,
-    };
-    *cursor = data_end;
-    Ok(DriverReadResult {
-        outcome,
-        requested,
-        transferred,
-        bytes,
-        evidence,
-    })
 }

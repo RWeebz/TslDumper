@@ -268,6 +268,7 @@ fn driver_batch_safe(requests: &[(u64, usize)]) -> bool {
 /// as a real null pointer. Re-read only zero-filled pointer-sized results via
 /// the driver's direct-read command. This keeps validation bounded by the
 /// current safe batch and preserves the driver's single-flight transport.
+#[cfg(test)]
 pub(crate) fn verify_driver_batch_results<F>(
     requests: &[(u64, usize)],
     batch: anyhow::Result<Vec<Vec<u8>>>,

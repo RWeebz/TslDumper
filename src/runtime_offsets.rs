@@ -577,7 +577,7 @@ pub fn discover_component_transform_from_retained_actors(
     let root_property = root_matches[0].property;
     if root_property.size < 8
         || root_property.size > MAX_ROOT_COMPONENT_STORAGE_SIZE
-        || root_property.size % 8 != 0
+        || !root_property.size.is_multiple_of(8)
     {
         return unresolved_component_transform(
             snapshot,
@@ -1415,7 +1415,7 @@ fn discover_component_velocity_with_decrypt(
         && !probe.scene_component_class_addresses.is_empty()
         && probe.root_component_storage_size >= 8
         && probe.root_component_storage_size <= MAX_ROOT_COMPONENT_STORAGE_SIZE
-        && probe.root_component_storage_size % 8 == 0
+        && probe.root_component_storage_size.is_multiple_of(8)
         && probe.component_window.start < probe.component_window.end_exclusive
         && probe.component_window.end_exclusive <= MAX_RUNTIME_AGGREGATE_SIZE
         && probe.component_window.alignment == 4
@@ -1980,7 +1980,7 @@ pub fn discover_world_ownership(
         && !probe.player_controller_class_addresses.is_empty();
     let array_span_supported = probe.array_layout_span >= 16
         && probe.array_layout_span <= 64
-        && probe.array_layout_span % 8 == 0;
+        && probe.array_layout_span.is_multiple_of(8);
     if !windows_supported || !array_span_supported {
         return ownership_discovery(
             &probe,
@@ -2699,6 +2699,7 @@ fn unresolved_actor_array_discovery(
     }
 }
 
+#[cfg(test)]
 pub fn discover_actor_array(
     memory: &impl MemoryReader,
     decrypt: &impl PointerDecrypt,
@@ -2721,7 +2722,7 @@ fn discover_actor_array_candidate(
         && probe.window.end_exclusive - probe.window.start >= 16
         && probe.array_layout_span >= 16
         && probe.array_layout_span <= 64
-        && probe.array_layout_span % 8 == 0;
+        && probe.array_layout_span.is_multiple_of(8);
 
     if window_supported && !probe.actor_class_addresses.is_empty() {
         let first_offset = align_up(probe.window.start, probe.window.alignment);
@@ -3080,21 +3081,6 @@ mod tests {
     impl PointerDecrypt for TestPointerDecrypt {
         fn decrypt_ptr(&self, value: u64) -> u64 {
             value ^ TEST_POINTER_MASK
-        }
-    }
-
-    struct AmbiguousPointerDecrypt {
-        raw: u64,
-        decoded: u64,
-    }
-
-    impl PointerDecrypt for AmbiguousPointerDecrypt {
-        fn decrypt_ptr(&self, value: u64) -> u64 {
-            if value == self.raw {
-                self.decoded
-            } else {
-                value
-            }
         }
     }
 

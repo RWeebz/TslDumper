@@ -1,8 +1,8 @@
 use crate::sdk_snapshot::{
     AggregateIdentity, BootstrapDiscoveryId, BootstrapDiscoveryRecord, BoundaryKind, BuildIdentity,
-    CandidateAccounting, CaptureId, DiscoveryDependency, DiscoveryOutcome, DiscoveryStatus,
-    RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot,
-    SemanticAnchor, ValidationEvidence,
+    CandidateAccounting, CaptureId, DiscoveryDependency, DiscoveryOutcome, RuntimeDiscoveryRecord,
+    RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot, SemanticAnchor,
+    ValidationEvidence,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -85,13 +85,6 @@ pub struct ReflectionSelection {
 impl ReflectionSelection {
     pub fn exact_path(&self) -> Option<&[SdkSelector]> {
         match &self.selector {
-            ReflectionSelector::ExactPath { path } => Some(path),
-            ReflectionSelector::SemanticAlias { .. } => None,
-        }
-    }
-
-    pub fn exact_path_mut(&mut self) -> Option<&mut Vec<SdkSelector>> {
-        match &mut self.selector {
             ReflectionSelector::ExactPath { path } => Some(path),
             ReflectionSelector::SemanticAlias { .. } => None,
         }
@@ -994,6 +987,7 @@ pub fn provenance_path_for(output_path: &Path) -> PathBuf {
     output_path.with_file_name(format!("{stem}-provenance.json"))
 }
 
+#[cfg(test)]
 pub fn generate_artifacts(
     index: &SdkSnapshot,
     manifest: &SelectionManifest,
@@ -1005,15 +999,6 @@ pub fn generate_artifacts(
     let provenance_path = provenance_path_for(output_path);
     write_artifact_pair(output_path, rust.as_bytes(), &provenance_path, &provenance)?;
     Ok(provenance_path)
-}
-
-#[cfg(test)]
-pub fn generate_rust(
-    index: &SdkSnapshot,
-    manifest: &SelectionManifest,
-    output_path: &Path,
-) -> anyhow::Result<()> {
-    generate_artifacts(index, manifest, output_path).map(|_| ())
 }
 
 pub fn save_and_generate(
@@ -1087,10 +1072,6 @@ pub fn suggested_alias(property: &str) -> String {
         }
     }
     alias.trim_matches('_').to_owned()
-}
-
-pub fn discovery_status<T>(outcome: &DiscoveryOutcome<T>) -> DiscoveryStatus {
-    outcome.status()
 }
 
 #[cfg(test)]

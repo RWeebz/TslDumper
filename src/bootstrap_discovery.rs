@@ -1267,21 +1267,6 @@ fn probe_gobjects_catalog(
     Ok(survivors.into_iter().collect())
 }
 
-fn probe_gobjects_roots(
-    memory: &impl crate::memory::MemoryReader,
-    module_base: u64,
-    captured_module: &crate::bootstrap::CapturedModule,
-    decrypt: &impl crate::decrypt::PointerDecrypt,
-    keyed_arguments: &BTreeSet<u32>,
-) -> anyhow::Result<Vec<SemanticGObjectsRoot>> {
-    let catalog = crate::bootstrap::decode_pattern_candidates(
-        captured_module,
-        crate::bootstrap::GOBJECTS_PATTERN_ID,
-        crate::bootstrap::GOBJECTS_PATTERN,
-    )?;
-    probe_gobjects_catalog(memory, module_base, &catalog, decrypt, keyed_arguments)
-}
-
 /// The current target's GObjects storage is selected from the permitted
 /// GObjects AOB at its statically verified RIP-relative operand. The encrypted
 /// array, adjacent count, and first object-table span are checked live before
@@ -1996,6 +1981,7 @@ pub fn discover_gobjects_after_gnames<M: crate::memory::MemoryReader>(
 /// callers cannot accidentally initialize GObjects before the single GNames
 /// walk. The tuple/layout detector will construct the returned bundle once it
 /// has enough retained object semantics to accept all remaining evidence.
+#[allow(dead_code)]
 pub fn complete_bootstrap_after_gnames<M: crate::memory::MemoryReader>(
     memory: &M,
     module_base: u64,
@@ -2097,6 +2083,7 @@ pub fn test_discovered_gobjects(
 /// `sdk_runtime` never manufactures bootstrap evidence after a walk.
 pub struct DiscoveredBootstrap {
     provenance: SdkProvenance,
+    #[allow(dead_code)]
     decrypt: DiscoveredDecrypt,
     gnames: DiscoveredGNames,
     gobjects: DiscoveredGObjects,
@@ -2105,6 +2092,7 @@ pub struct DiscoveredBootstrap {
 }
 
 impl DiscoveredBootstrap {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(
         provenance: SdkProvenance,
         decrypt: DiscoveredDecrypt,
@@ -2124,6 +2112,7 @@ impl DiscoveredBootstrap {
         })
     }
 
+    #[allow(dead_code)]
     pub fn decrypt_recipe(&self) -> &DiscoveredDecrypt {
         &self.decrypt
     }
@@ -2302,6 +2291,7 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
 
 /// Transitional entry point retained while the runtime handoff is migrated to
 /// the dependency-ordered pre-GNames stage.
+#[allow(dead_code)]
 pub fn discover_live_bootstrap<M: crate::memory::MemoryReader>(
     memory: &M,
     module_base: u64,
@@ -2316,6 +2306,41 @@ pub fn discover_live_bootstrap<M: crate::memory::MemoryReader>(
         gnames.storage_rva,
         gnames.chunk_size,
     )
+}
+
+#[cfg(test)]
+pub fn test_discovered_bootstrap(
+    engine: crate::engine::EngineDefinition,
+    resolved: crate::bootstrap::ResolvedBootstrap,
+    game_version: String,
+    module: crate::engine::ModuleIdentity,
+) -> DiscoveredBootstrap {
+    let provenance = SdkProvenance {
+        build: crate::sdk_snapshot::BuildIdentity {
+            game_version,
+            module,
+        },
+        capture_id: crate::sdk_snapshot::CaptureId::for_current_invocation(),
+    };
+    let (records, _) = crate::sdk_snapshot::test_required_discoveries(
+        &provenance,
+        resolved.xe_decrypt_rva,
+        resolved.gnames_rva,
+        resolved.gobjects_array_rva,
+        1,
+    );
+    let decrypt = test_discovered_decrypt(&engine.xe_decrypt, resolved.xe_decrypt_rva);
+    let gnames = test_discovered_gnames(engine.gnames, resolved.gnames_rva);
+    let gobjects = test_discovered_gobjects(engine.gobjects, resolved.gobjects_array_rva);
+    DiscoveredBootstrap::new(
+        provenance,
+        decrypt,
+        gnames,
+        gobjects,
+        engine.layout,
+        records,
+    )
+    .expect("test bootstrap evidence must satisfy the pre-consumption contract")
 }
 
 #[cfg(test)]
@@ -2359,7 +2384,7 @@ mod tests {
         }
 
         fn decrypt_ptr_with_key_slot(&self, key: u64, value: u64, secondary: bool) -> u64 {
-            (!secondary).then(|| value ^ key).unwrap_or(0)
+            if !secondary { value ^ key } else { 0 }
         }
     }
 
@@ -2738,39 +2763,4 @@ mod tests {
                 && !candidate.array_xe_secondary
         }));
     }
-}
-
-#[cfg(test)]
-pub fn test_discovered_bootstrap(
-    engine: crate::engine::EngineDefinition,
-    resolved: crate::bootstrap::ResolvedBootstrap,
-    game_version: String,
-    module: crate::engine::ModuleIdentity,
-) -> DiscoveredBootstrap {
-    let provenance = SdkProvenance {
-        build: crate::sdk_snapshot::BuildIdentity {
-            game_version,
-            module,
-        },
-        capture_id: crate::sdk_snapshot::CaptureId::for_current_invocation(),
-    };
-    let (records, _) = crate::sdk_snapshot::test_required_discoveries(
-        &provenance,
-        resolved.xe_decrypt_rva,
-        resolved.gnames_rva,
-        resolved.gobjects_array_rva,
-        1,
-    );
-    let decrypt = test_discovered_decrypt(&engine.xe_decrypt, resolved.xe_decrypt_rva);
-    let gnames = test_discovered_gnames(engine.gnames, resolved.gnames_rva);
-    let gobjects = test_discovered_gobjects(engine.gobjects, resolved.gobjects_array_rva);
-    DiscoveredBootstrap::new(
-        provenance,
-        decrypt,
-        gnames,
-        gobjects,
-        engine.layout,
-        records,
-    )
-    .expect("test bootstrap evidence must satisfy the pre-consumption contract")
 }

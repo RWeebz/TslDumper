@@ -317,23 +317,21 @@ where
                 continue;
             };
             let class_name = self.snapshot.class_name(info).unwrap_or_default();
-            if class_name.contains("Property") {
-                if let Some(raw) = raw_by_address.get(&address) {
-                    match self.read_property(info, raw, 0) {
-                        Ok(property) => {
-                            match validate_property_boundary(&property, super_size, size) {
-                                Ok(()) => properties.push(property),
-                                Err(error) => diagnostics.push(format!(
-                                    "omitted property {}.{}: {error:#}",
-                                    object.name, info.name
-                                )),
-                            }
-                        }
+            if class_name.contains("Property")
+                && let Some(raw) = raw_by_address.get(&address)
+            {
+                match self.read_property(info, raw, 0) {
+                    Ok(property) => match validate_property_boundary(&property, super_size, size) {
+                        Ok(()) => properties.push(property),
                         Err(error) => diagnostics.push(format!(
                             "omitted property {}.{}: {error:#}",
                             object.name, info.name
                         )),
-                    }
+                    },
+                    Err(error) => diagnostics.push(format!(
+                        "omitted property {}.{}: {error:#}",
+                        object.name, info.name
+                    )),
                 }
             }
         }

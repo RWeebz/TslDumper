@@ -57,6 +57,7 @@ pub struct CompletedGNamesStage {
 /// Retained state after the dependency-ordered single GObjects Walk. Reflection
 /// layout discovery consumes this snapshot; it must not start another registry
 /// traversal to obtain class or struct semantics.
+#[allow(dead_code)]
 pub struct CompletedGObjectsStage {
     pub(crate) provenance: crate::sdk_snapshot::SdkProvenance,
     pub(crate) decrypt_recipe: crate::bootstrap_discovery::DiscoveredDecrypt,
