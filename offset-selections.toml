@@ -1,0 +1,336 @@
+schema_version = 3
+
+[[reflection]]
+name = "CURRENT_LEVEL"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "World"
+property = "CurrentLevel"
+
+[[reflection]]
+name = "ROOT_COMPONENT"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "Actor"
+property = "RootComponent"
+
+[[reflection]]
+name = "SPECTATED_COUNT"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslCharacter"
+property = "_1eb4cd735f"
+
+[[reflection]]
+name = "PLAYER_CAMERA_MANAGER"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PlayerController"
+property = "PlayerCameraManager"
+
+[[reflection]]
+name = "LOCAL_PAWN"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PlayerController"
+property = "_f354dd8dab"
+
+[[reflection]]
+name = "CONTROLLER_PAWN"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "Controller"
+property = "Pawn"
+
+[[reflection]]
+name = "TEAM_ID"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslCharacter"
+property = "_9c22d38e92"
+
+[[reflection]]
+name = "MESH"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "Character"
+property = "Mesh"
+
+[[reflection]]
+name = "GENDER"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "MutableCharacter"
+property = "Gender"
+
+[[reflection]]
+name = "ANIM_SCRIPT_INSTANCE"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "SkeletalMeshComponent"
+property = "AnimScriptInstance"
+
+[[reflection]]
+name = "VEHICLE_RIDER_COMPONENT"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslCharacter"
+property = "VehicleRiderComponent"
+
+[[reflection]]
+name = "LAST_VEHICLE_PAWN"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "VehicleRiderComponent"
+property = "_5f4e4bb905"
+
+[[reflection]]
+name = "REPLICATED_MOVEMENT"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "Actor"
+property = "ReplicatedMovement"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "RepMovement"
+property = "_ee6f6107eb"
+
+[[reflection]]
+name = "SEAT_INDEX"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "VehicleRiderComponent"
+property = "SeatIndex"
+
+[[reflection]]
+name = "CAMERA_CACHE_FOV"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PlayerCameraManager"
+property = "_6335449dc4"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "*9d56dd3f63"
+property = "_46fa0679ed"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "*3fa18c2864"
+property = "FOV"
+
+[[reflection]]
+name = "CAMERA_CACHE_LOCATION"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PlayerCameraManager"
+property = "_6335449dc4"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "*9d56dd3f63"
+property = "_46fa0679ed"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "*3fa18c2864"
+property = "Location"
+
+[[reflection]]
+name = "CAMERA_CACHE_ROTATION"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PlayerCameraManager"
+property = "_6335449dc4"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "*9d56dd3f63"
+property = "_46fa0679ed"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "*3fa18c2864"
+property = "Rotation"
+
+[[reflection]]
+name = "WEAPON_PROCESSOR"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslCharacterBase"
+property = "WeaponProcessor"
+
+[[reflection]]
+name = "EQUIPPED_WEAPONS"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "*fdc37f7e0a"
+property = "_c39f86b6f7"
+
+[[reflection]]
+name = "CURRENT_WEAPON_INDEX"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "WeaponProcessorComponent"
+property = "_1b2cc5427b"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "struct"
+owner = "*1b2cc5427b"
+property = "_0dcab2c586"
+
+[[reflection]]
+name = "WEAPON_TRAJECTORY_DATA"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslWeapon_Trajectory"
+property = "WeaponTrajectoryData"
+
+[[reflection]]
+name = "TRAJECTORY_CONFIG"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "WeaponTrajectoryData"
+property = "_d928d0001b"
+
+[[reflection]]
+name = "MESH_3P"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslWeapon"
+property = "_a1810e71ce"
+
+[[reflection]]
+name = "FIRING_ATTACH_POINT"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslWeapon"
+property = "_7f2392564d"
+
+[[reflection]]
+name = "SCOPING_ATTACH_POINT"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslWeapon_Gun"
+property = "ScopingAttachPoint"
+
+[[reflection]]
+name = "WEAPON_CONFIG_WEAPON_CLASS"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslWeapon"
+property = "WeaponConfig"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "struct"
+owner = "*43f471a853"
+property = "_f48ff329e1"
+
+[[reflection]]
+name = "BALLISTIC_CURVE"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "struct"
+owner = "*c25387fb78"
+property = "_cfe9e38b31"
+
+[[reflection]]
+name = "FLOAT_CURVES"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "*0e108fdbdd"
+property = "_a289dc7667"
+
+[[reflection]]
+name = "KEYS"
+[reflection.selector]
+kind = "exact_path"
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "struct"
+owner = "RichCurve"
+property = "Keys"

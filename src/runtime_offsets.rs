@@ -1,0 +1,4926 @@
+use crate::decrypt::PointerDecrypt;
+use crate::memory::{CapturedRanges, MemoryReader};
+use crate::objects::ObjectSnapshot;
+use crate::sdk_snapshot::{
+    AggregateIdentity, AggregateKind, BoundaryKind, BuildIdentity, CandidateAccounting, CaptureId,
+    DiscoveryDependency, DiscoveryOutcome, DiscoveryReference, RuntimeDiscoveryRecord,
+    RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot, SemanticAnchor,
+    ValidationEvidence, ValidationPredicate,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_RUNTIME_ARRAY_ELEMENTS: u32 = 1_048_576;
+const MAX_RUNTIME_AGGREGATE_SIZE: u32 = 65_536;
+const MAX_COMPONENT_TRANSFORM_SAMPLES: usize = 4_096;
+const MAX_COMPONENT_VELOCITY_SAMPLES: usize = 4_096;
+const MAX_ROOT_COMPONENT_STORAGE_SIZE: u32 = 64;
+const MIN_COMPONENT_VELOCITY_ELAPSED_NANOS: u64 = 50_000_000;
+const MAX_COMPONENT_VELOCITY_ELAPSED_NANOS: u64 = 10_000_000_000;
+const COMPONENT_VELOCITY_ABSOLUTE_TOLERANCE: f32 = 1.0;
+const COMPONENT_VELOCITY_RELATIVE_TOLERANCE: f32 = 0.05;
+const COMPONENT_STATIONARY_SPEED_TOLERANCE: f32 = 1.0;
+const COMPONENT_MOVING_SPEED_THRESHOLD: f32 = 1.0;
+const MIN_CANONICAL_USER_ADDRESS: u64 = 0x1_0000;
+const MAX_CANONICAL_USER_ADDRESS: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateWindow {
+    pub start: u32,
+    pub end_exclusive: u32,
+    pub alignment: u32,
+}
+
+pub struct ActorArrayProbe<'a> {
+    pub level_address: u64,
+    pub objects: &'a ObjectSnapshot,
+    pub actor_class_addresses: &'a BTreeSet<u64>,
+    pub window: CandidateWindow,
+    pub array_layout_span: u32,
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorArrayDiscovery {
+    pub record: RuntimeDiscoveryRecord,
+    /// Invocation-only actor identities selected by the accepted path. These
+    /// addresses are deliberately absent from detached SDK evidence.
+    pub actor_addresses: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldOwnershipDiscovery {
+    pub game_instance: RuntimeDiscoveryRecord,
+    pub local_players: RuntimeDiscoveryRecord,
+    pub player_controller: RuntimeDiscoveryRecord,
+}
+
+impl WorldOwnershipDiscovery {
+    pub fn into_records(self) -> [RuntimeDiscoveryRecord; 3] {
+        [
+            self.game_instance,
+            self.local_players,
+            self.player_controller,
+        ]
+    }
+
+    pub(crate) fn records(
+        &self,
+    ) -> (
+        &RuntimeDiscoveryRecord,
+        &RuntimeDiscoveryRecord,
+        &RuntimeDiscoveryRecord,
+    ) {
+        (
+            &self.game_instance,
+            &self.local_players,
+            &self.player_controller,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorComponentPair {
+    pub actor_address: u64,
+    pub component_address: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentTransformDiscovery {
+    pub component_to_world: RuntimeDiscoveryRecord,
+    pub root_component_translation: RuntimeDiscoveryRecord,
+    pub samples: Vec<ActorComponentPair>,
+}
+
+impl ComponentTransformDiscovery {
+    pub fn into_records(self) -> [RuntimeDiscoveryRecord; 2] {
+        [self.component_to_world, self.root_component_translation]
+    }
+
+    pub(crate) fn records(&self) -> (&RuntimeDiscoveryRecord, &RuntimeDiscoveryRecord) {
+        (&self.component_to_world, &self.root_component_translation)
+    }
+}
+
+pub struct ComponentTransformProbe<'a> {
+    pub samples: &'a [(u64, u64)],
+    pub objects: &'a ObjectSnapshot,
+    pub actor_class_addresses: &'a BTreeSet<u64>,
+    pub scene_component_class_addresses: &'a BTreeSet<u64>,
+    pub component_window: CandidateWindow,
+    pub reflected_location_offsets: &'a [u32],
+    pub transform_size: u32,
+    pub transform_alignment: u32,
+    pub transform_rotation_member_offset: u32,
+    pub transform_translation_member_offset: u32,
+    pub transform_scale_member_offset: u32,
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComponentTransformCandidate {
+    transform_offset: u32,
+    translation_member_offset: u32,
+    reflected_location_offset: u32,
+    sample_count: u32,
+    distinct_location_count: u32,
+}
+
+pub struct ComponentVelocityProbe<'a> {
+    pub samples: &'a [ActorComponentPair],
+    pub objects: &'a ObjectSnapshot,
+    pub actor_class_addresses: &'a BTreeSet<u64>,
+    pub scene_component_class_addresses: &'a BTreeSet<u64>,
+    pub root_component_offset: u32,
+    pub root_component_storage_size: u32,
+    pub component_window: CandidateWindow,
+    pub transform_offset: u32,
+    pub translation_member_offset: u32,
+    pub elapsed_nanos: u64,
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComponentVelocityCandidate {
+    member_offset: u32,
+    sample_count: u32,
+    moving_sample_count: u32,
+    stationary_sample_count: u32,
+}
+
+pub struct WorldOwnershipProbe<'a> {
+    pub world_address: u64,
+    pub objects: &'a ObjectSnapshot,
+    pub world_class_addresses: &'a BTreeSet<u64>,
+    pub game_instance_class_addresses: &'a BTreeSet<u64>,
+    pub local_player_class_addresses: &'a BTreeSet<u64>,
+    pub player_controller_class_addresses: &'a BTreeSet<u64>,
+    pub world_window: CandidateWindow,
+    pub game_instance_window: CandidateWindow,
+    pub local_player_window: CandidateWindow,
+    pub array_layout_span: u32,
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PointerRecipe {
+    Raw,
+    CurrentDecrypt,
+}
+
+impl PointerRecipe {
+    fn decode(self, decrypt: &impl PointerDecrypt, value: u64) -> u64 {
+        match self {
+            Self::Raw => value,
+            Self::CurrentDecrypt => decrypt.decrypt_ptr(value),
+        }
+    }
+}
+
+fn pointer_decodings(decrypt: &impl PointerDecrypt, value: u64) -> Vec<(PointerRecipe, u64)> {
+    let raw = PointerRecipe::Raw.decode(decrypt, value);
+    let current = PointerRecipe::CurrentDecrypt.decode(decrypt, value);
+    let mut decodings = vec![(PointerRecipe::Raw, raw)];
+    if current != raw {
+        decodings.push((PointerRecipe::CurrentDecrypt, current));
+    }
+    decodings
+}
+
+fn pointer_cohort_decodings(
+    decrypt: &impl PointerDecrypt,
+    values: &[u64],
+) -> Vec<(PointerRecipe, Vec<u64>)> {
+    let raw = values.to_vec();
+    let current = values
+        .iter()
+        .map(|&value| PointerRecipe::CurrentDecrypt.decode(decrypt, value))
+        .collect::<Vec<_>>();
+    let mut decodings = vec![(PointerRecipe::Raw, raw.clone())];
+    if current != raw {
+        decodings.push((PointerRecipe::CurrentDecrypt, current));
+    }
+    decodings
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OwnershipChainCandidate {
+    game_instance_offset: u32,
+    game_instance_recipe: PointerRecipe,
+    game_instance_address: u64,
+    local_players_field_offset: u32,
+    data_member_offset: u32,
+    data_recipe: PointerRecipe,
+    count_member_offset: u32,
+    capacity_member_offset: u32,
+    element_recipe: PointerRecipe,
+    local_player_addresses: Vec<u64>,
+    player_controller_offset: u32,
+    player_controller_recipe: PointerRecipe,
+    player_controller_addresses: Vec<u64>,
+    local_player_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ActorArrayCandidate {
+    field_offset: u32,
+    data_member_offset: u32,
+    data_recipe: PointerRecipe,
+    count_member_offset: u32,
+    capacity_member_offset: u32,
+    element_recipe: PointerRecipe,
+    count: u32,
+    actor_addresses: Vec<u64>,
+}
+
+pub fn discover_actor_array_from_world(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    world_address: u64,
+) -> ActorArrayDiscovery {
+    let current_level = SdkSelector {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: "World".into(),
+        property: "CurrentLevel".into(),
+    };
+    let current_level_matches = snapshot.exact_matches(&current_level);
+    if current_level_matches.len() != 1 {
+        return unresolved_actor_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: format!(
+                    "active ULevel discovery requires exactly one Engine.World::CurrentLevel declaration; captured {}",
+                    current_level_matches.len()
+                ),
+            },
+        );
+    }
+    let current_level_offset = current_level_matches[0].property.offset;
+    let Some(current_level_address) = world_address.checked_add(current_level_offset as u64) else {
+        return unresolved_actor_array_discovery(
+            snapshot,
+            DiscoveryOutcome::ReadFailed {
+                diagnostic: "World::CurrentLevel address overflowed".into(),
+            },
+        );
+    };
+    let raw_level = match memory.read_bytes(current_level_address, 8) {
+        Ok(bytes) if bytes.len() == 8 => read_u64(&bytes, 0),
+        Ok(bytes) => {
+            return unresolved_actor_array_discovery(
+                snapshot,
+                DiscoveryOutcome::ReadFailed {
+                    diagnostic: format!(
+                        "exact reflected World::CurrentLevel read returned {} of 8 bytes",
+                        bytes.len()
+                    ),
+                },
+            );
+        }
+        Err(error) => {
+            return unresolved_actor_array_discovery(
+                snapshot,
+                DiscoveryOutcome::ReadFailed {
+                    diagnostic: format!(
+                        "read exact reflected World::CurrentLevel at 0x{current_level_address:016X}: {error:#}"
+                    ),
+                },
+            );
+        }
+    };
+    let level_classes = match captured_class_addresses(snapshot, objects, "Engine", "Level") {
+        Ok(classes) => classes,
+        Err(error) => {
+            return unresolved_actor_array_discovery(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!("derive exact captured ULevel class identities: {error:#}"),
+                },
+            );
+        }
+    };
+    let level_candidates = pointer_decodings(decrypt, raw_level)
+        .into_iter()
+        .filter_map(|(_, address)| {
+            is_exact_instance(objects, address, &level_classes)
+                .then_some(address)
+                .filter(|address| retained_outer_chain_is_acyclic(objects, *address))
+        })
+        .collect::<BTreeSet<_>>();
+    let level_address = if level_candidates.len() == 1 {
+        *level_candidates.first().expect("one level candidate")
+    } else {
+        let diagnostic = if level_candidates.is_empty() {
+            format!(
+                "exact reflected World::CurrentLevel did not decode to a retained exact ULevel instance (raw 0x{raw_level:016X})"
+            )
+        } else {
+            format!(
+                "exact reflected World::CurrentLevel decoded to {} retained exact ULevel instances",
+                level_candidates.len()
+            )
+        };
+        return unresolved_actor_array_discovery(
+            snapshot,
+            if level_candidates.is_empty() {
+                DiscoveryOutcome::Missing { diagnostic }
+            } else {
+                DiscoveryOutcome::Ambiguous { diagnostic }
+            },
+        );
+    };
+    let actor_classes = match captured_class_addresses(snapshot, objects, "Engine", "Actor") {
+        Ok(classes) => classes,
+        Err(error) => {
+            return unresolved_actor_array_discovery(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!("derive exact captured Actor class identities: {error:#}"),
+                },
+            );
+        }
+    };
+    let Some(level_aggregate) = snapshot.aggregate(&AggregateIdentity {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: "Level".into(),
+    }) else {
+        return unresolved_actor_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "SDK Snapshot does not contain the exact Engine.Level aggregate".into(),
+            },
+        );
+    };
+    let mut viable = Vec::<(RuntimeDiscoveryRecord, Vec<u64>, SdkSelector, SdkSelector)>::new();
+    let mut examined = 0u32;
+    let mut read_failure = None;
+
+    for level_member in &level_aggregate.properties {
+        let Some(container_identity) =
+            level_member.normalized_type.target.as_ref().filter(|_| {
+                level_member.normalized_type.boundary == BoundaryKind::UObjectReference
+            })
+        else {
+            continue;
+        };
+        if level_member.size < 8
+            || level_member.size > MAX_ROOT_COMPONENT_STORAGE_SIZE
+            || level_member.size % 8 != 0
+        {
+            continue;
+        }
+        let container_classes = match captured_class_addresses(
+            snapshot,
+            objects,
+            &container_identity.package,
+            &container_identity.owner,
+        ) {
+            Ok(classes) => classes,
+            Err(_) => continue,
+        };
+        let mut container_addresses = BTreeSet::new();
+        for storage_offset in (0..level_member.size).step_by(8) {
+            examined = examined.saturating_add(1);
+            let Some(address) = level_address
+                .checked_add(level_member.offset as u64)
+                .and_then(|address| address.checked_add(storage_offset as u64))
+            else {
+                read_failure = Some("Level-to-container member address overflowed".into());
+                break;
+            };
+            let raw = match read_exact(memory, address, 8, "Level-to-container UObject reference") {
+                Ok(bytes) => read_u64(&bytes, 0),
+                Err(error) => {
+                    read_failure = Some(error);
+                    break;
+                }
+            };
+            for (_, candidate) in pointer_decodings(decrypt, raw) {
+                if is_exact_instance(objects, candidate, &container_classes)
+                    && retained_outer_chain_is_acyclic(objects, candidate)
+                {
+                    container_addresses.insert(candidate);
+                }
+            }
+        }
+        if read_failure.is_some() {
+            break;
+        }
+        if container_addresses.len() != 1 {
+            continue;
+        }
+        let container_address = *container_addresses.first().expect("one container address");
+        let Some(container_aggregate) = snapshot.aggregate(container_identity) else {
+            continue;
+        };
+        for array_property in &container_aggregate.properties {
+            let actor_target = array_property
+                .normalized_type
+                .target
+                .as_ref()
+                .filter(|_| array_property.normalized_type.boundary == BoundaryKind::Array);
+            let Some(actor_target) = actor_target else {
+                continue;
+            };
+            let element_classes = match captured_class_addresses(
+                snapshot,
+                objects,
+                &actor_target.package,
+                &actor_target.owner,
+            ) {
+                Ok(classes) => classes,
+                Err(_) => continue,
+            };
+            if array_property.size != 16
+                || array_property.array_dim != 1
+                || element_classes.is_disjoint(&actor_classes)
+                || !element_classes.is_subset(&actor_classes)
+            {
+                continue;
+            }
+            let (mut record, actor_addresses) = discover_actor_array_candidate(
+                memory,
+                decrypt,
+                ActorArrayProbe {
+                    level_address: container_address,
+                    objects,
+                    actor_class_addresses: &actor_classes,
+                    window: CandidateWindow {
+                        start: array_property.offset,
+                        end_exclusive: array_property.offset.saturating_add(array_property.size),
+                        alignment: 8,
+                    },
+                    array_layout_span: array_property.size,
+                    build: snapshot.provenance.build.clone(),
+                    capture_id: snapshot.provenance.capture_id.clone(),
+                },
+            );
+            examined = examined.saturating_add(record.accounting.examined);
+            if let DiscoveryOutcome::Unique {
+                value:
+                    RuntimeDiscoveryValue::ActorArrayPath {
+                        level_to_container_offset,
+                        ..
+                    },
+            } = &mut record.outcome
+            {
+                *level_to_container_offset = level_member.offset;
+                viable.push((
+                    record,
+                    actor_addresses,
+                    selector_for(level_aggregate, level_member),
+                    selector_for(container_aggregate, array_property),
+                ));
+            }
+        }
+    }
+
+    if let Some(diagnostic) = read_failure {
+        let mut discovery =
+            unresolved_actor_array_discovery(snapshot, DiscoveryOutcome::ReadFailed { diagnostic });
+        discovery.record.accounting.examined = examined;
+        return discovery;
+    }
+    if viable.len() != 1 {
+        let outcome = if viable.is_empty() {
+            DiscoveryOutcome::Missing {
+                diagnostic: format!(
+                    "no complete reflected Level UObject-reference -> container TArray<AActor*> path survived across {examined} bounded candidates"
+                ),
+            }
+        } else {
+            DiscoveryOutcome::Ambiguous {
+                diagnostic: format!(
+                    "{} complete reflected Level UObject-reference -> container TArray<AActor*> paths survived",
+                    viable.len()
+                ),
+            }
+        };
+        let mut discovery = unresolved_actor_array_discovery(snapshot, outcome);
+        discovery.record.accounting = CandidateAccounting {
+            examined,
+            viable: viable.len().try_into().unwrap_or(u32::MAX),
+            accepted: 0,
+        };
+        return discovery;
+    }
+
+    let (mut record, actor_addresses, level_member, container_array) =
+        viable.pop().expect("one viable Actor-array path");
+    record.accounting.examined = examined;
+    record.anchors.push(SemanticAnchor::RuntimeOwnershipChain {
+        description: "GWorld exact World -> reflected CurrentLevel -> exact Level -> reflected UObject container -> reflected TArray<AActor*>".into(),
+    });
+    record.dependencies = [
+        DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+        DiscoveryReference::ExactDeclaration(current_level),
+        DiscoveryReference::ExactDeclaration(level_member),
+        DiscoveryReference::ExactDeclaration(container_array),
+    ]
+    .into_iter()
+    .map(|discovery| DiscoveryDependency {
+        discovery,
+        build: snapshot.provenance.build.clone(),
+        capture_id: snapshot.provenance.capture_id.clone(),
+    })
+    .collect();
+    ActorArrayDiscovery {
+        record,
+        actor_addresses,
+    }
+}
+
+fn selector_for(
+    aggregate: &crate::sdk_snapshot::SdkAggregate,
+    property: &crate::sdk_snapshot::SdkProperty,
+) -> SdkSelector {
+    SdkSelector {
+        package: aggregate.package.clone(),
+        owner_kind: aggregate.kind,
+        owner: aggregate.name.clone(),
+        property: property.name.clone(),
+    }
+}
+
+pub fn discover_component_transform_from_retained_actors(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    selected_actor_addresses: &[u64],
+) -> ComponentTransformDiscovery {
+    let root_component = SdkSelector {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: "Actor".into(),
+        property: "RootComponent".into(),
+    };
+    let root_matches = snapshot.exact_matches(&root_component);
+    if root_matches.len() != 1 {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: format!(
+                    "component-transform discovery requires exactly one Engine.Actor::RootComponent declaration; captured {}",
+                    root_matches.len()
+                ),
+            },
+        );
+    }
+    let root_property = root_matches[0].property;
+    if root_property.size < 8
+        || root_property.size > MAX_ROOT_COMPONENT_STORAGE_SIZE
+        || root_property.size % 8 != 0
+    {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: format!(
+                    "exact Engine.Actor::RootComponent declaration size {} is not an eight-byte-aligned bounded pointer storage size from 8 through {MAX_ROOT_COMPONENT_STORAGE_SIZE}",
+                    root_property.size
+                ),
+            },
+        );
+    }
+
+    let scene_component_identity = AggregateIdentity {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: "SceneComponent".into(),
+    };
+    let Some(scene_component) = snapshot.aggregate(&scene_component_identity) else {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic:
+                    "SDK Snapshot does not contain the exact Engine.SceneComponent aggregate".into(),
+            },
+        );
+    };
+    let mut location_selectors = ["RelativeLocation", "RelativeTranslation"]
+        .into_iter()
+        .filter_map(|property| {
+            let selector = SdkSelector {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "SceneComponent".into(),
+                property: property.into(),
+            };
+            match snapshot.exact_matches(&selector).as_slice() {
+                [resolved]
+                    if resolved.property.cpp_type == "FVector" && resolved.property.size == 12 =>
+                {
+                    Some((selector, resolved.property.offset))
+                }
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    location_selectors
+        .sort_by(|left, right| (left.1, &left.0.property).cmp(&(right.1, &right.0.property)));
+    if location_selectors.is_empty() {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "component-transform discovery requires one exact FVector SceneComponent relative-location declaration (RelativeLocation or RelativeTranslation)".into(),
+            },
+        );
+    }
+
+    let transform_identity = AggregateIdentity {
+        package: "CoreUObject".into(),
+        owner_kind: AggregateKind::Struct,
+        owner: "Transform".into(),
+    };
+    let Some(transform) = snapshot.aggregate(&transform_identity) else {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic:
+                    "SDK Snapshot does not contain the exact CoreUObject.Transform aggregate".into(),
+            },
+        );
+    };
+    let transform_members = [
+        ("Rotation", "FQuat", 16u32),
+        ("Translation", "FVector", 12u32),
+        ("Scale3D", "FVector", 12u32),
+    ]
+    .into_iter()
+    .map(|(property, cpp_type, size)| {
+        let selector = SdkSelector {
+            package: "CoreUObject".into(),
+            owner_kind: AggregateKind::Struct,
+            owner: "Transform".into(),
+            property: property.into(),
+        };
+        let matches = snapshot.exact_matches(&selector);
+        match matches.as_slice() {
+            [resolved]
+                if resolved.property.cpp_type == cpp_type && resolved.property.size == size =>
+            {
+                Ok((selector, resolved.property.offset))
+            }
+            _ => Err(format!(
+                "exact CoreUObject.Transform::{property} declaration did not resolve once with type {cpp_type} and size {size}"
+            )),
+        }
+    })
+    .collect::<Result<Vec<_>, _>>();
+    let transform_members = match transform_members {
+        Ok(members) => members,
+        Err(diagnostic) => {
+            return unresolved_component_transform(
+                snapshot,
+                DiscoveryOutcome::Unsupported { diagnostic },
+            );
+        }
+    };
+    if transform.size < 44
+        || transform.size > 256
+        || scene_component.size == 0
+        || scene_component.size > MAX_RUNTIME_AGGREGATE_SIZE
+        || !transform.alignment.is_power_of_two()
+        || transform.alignment < 4
+        || transform.alignment > 64
+    {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: format!(
+                    "captured CoreUObject.Transform grammar has unsupported size/alignment {}/{}",
+                    transform.size, transform.alignment
+                ),
+            },
+        );
+    }
+
+    let actor_classes = match captured_class_addresses(snapshot, objects, "Engine", "Actor") {
+        Ok(classes) => classes,
+        Err(error) => {
+            return unresolved_component_transform(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!("derive exact captured Actor class identities: {error:#}"),
+                },
+            );
+        }
+    };
+    let scene_component_classes =
+        match captured_class_addresses(snapshot, objects, "Engine", "SceneComponent") {
+            Ok(classes) => classes,
+            Err(error) => {
+                return unresolved_component_transform(
+                    snapshot,
+                    DiscoveryOutcome::Unsupported {
+                        diagnostic: format!(
+                            "derive exact captured SceneComponent class identities: {error:#}"
+                        ),
+                    },
+                );
+            }
+        };
+
+    let actor_samples = selected_actor_addresses
+        .iter()
+        .filter_map(|address| objects.get(*address))
+        .filter(|object| actor_classes.contains(&object.class_ptr))
+        .take(MAX_COMPONENT_TRANSFORM_SAMPLES)
+        .collect::<Vec<_>>();
+    if actor_samples.len() < 2 {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Missing {
+                diagnostic: format!(
+                    "component-transform discovery requires at least two retained exact Actor instances; captured {}",
+                    actor_samples.len()
+                ),
+            },
+        );
+    }
+
+    let mut samples = Vec::new();
+    let mut read_failure = None;
+    for actor in actor_samples {
+        let mut component_candidates = Vec::new();
+        for member_offset in (0..=root_property.size - 8).step_by(8) {
+            let address = match actor
+                .addr
+                .checked_add(root_property.offset as u64)
+                .and_then(|address| address.checked_add(member_offset as u64))
+            {
+                Some(address) => address,
+                None => {
+                    read_failure = Some(format!(
+                        "Actor::RootComponent storage address overflowed for retained actor 0x{:016X}",
+                        actor.addr
+                    ));
+                    break;
+                }
+            };
+            let raw = match read_exact(
+                memory,
+                address,
+                8,
+                &format!(
+                    "exact Actor::RootComponent pointer component 0x{member_offset:X} for retained actor 0x{:016X}",
+                    actor.addr
+                ),
+            ) {
+                Ok(bytes) => read_u64(&bytes, 0),
+                Err(error) => {
+                    read_failure = Some(error);
+                    break;
+                }
+            };
+            let component = decrypt.decrypt_ptr(raw);
+            if is_exact_instance(objects, component, &scene_component_classes)
+                && retained_outer_chain_reaches(objects, component, actor.addr)
+            {
+                component_candidates.push(component);
+            }
+        }
+        if read_failure.is_some() {
+            break;
+        }
+        match component_candidates.as_slice() {
+            [component] => samples.push((actor.addr, *component)),
+            [] => {}
+            _ => {
+                return unresolved_component_transform(
+                    snapshot,
+                    DiscoveryOutcome::Ambiguous {
+                        diagnostic: format!(
+                            "exact Actor::RootComponent storage for retained actor 0x{:016X} decoded to {} exact owned SceneComponent instances",
+                            actor.addr,
+                            component_candidates.len()
+                        ),
+                    },
+                );
+            }
+        }
+    }
+    if let Some(diagnostic) = read_failure {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::ReadFailed { diagnostic },
+        );
+    }
+    if samples.len() < 2 {
+        return unresolved_component_transform(
+            snapshot,
+            DiscoveryOutcome::Missing {
+                diagnostic: format!(
+                    "fewer than two retained Actor -> exact owned SceneComponent samples survived exact RootComponent resolution (survived {})",
+                    samples.len()
+                ),
+            },
+        );
+    }
+
+    let reflected_location_offsets = location_selectors
+        .iter()
+        .map(|(_, offset)| *offset)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut discovery = discover_component_transform(
+        memory,
+        ComponentTransformProbe {
+            samples: &samples,
+            objects,
+            actor_class_addresses: &actor_classes,
+            scene_component_class_addresses: &scene_component_classes,
+            component_window: CandidateWindow {
+                start: 0,
+                end_exclusive: scene_component.size,
+                alignment: transform.alignment,
+            },
+            reflected_location_offsets: &reflected_location_offsets,
+            transform_size: transform.size,
+            transform_alignment: transform.alignment,
+            transform_rotation_member_offset: transform_members[0].1,
+            transform_translation_member_offset: transform_members[1].1,
+            transform_scale_member_offset: transform_members[2].1,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+        },
+    );
+    let root_anchor = SemanticAnchor::RuntimeOwnershipChain {
+        description: "multiple retained exact Actor instances -> exact reflected Actor::RootComponent storage -> exact owned SceneComponent instances".into(),
+    };
+    for record in [
+        &mut discovery.component_to_world,
+        &mut discovery.root_component_translation,
+    ] {
+        record.anchors.push(root_anchor.clone());
+        record.dependencies = vec![
+            DiscoveryDependency {
+                discovery: DiscoveryReference::Runtime(RuntimeOffsetId::ActorsArray),
+                build: snapshot.provenance.build.clone(),
+                capture_id: snapshot.provenance.capture_id.clone(),
+            },
+            DiscoveryDependency {
+                discovery: DiscoveryReference::ExactDeclaration(root_component.clone()),
+                build: snapshot.provenance.build.clone(),
+                capture_id: snapshot.provenance.capture_id.clone(),
+            },
+        ];
+        record
+            .dependencies
+            .extend(
+                location_selectors
+                    .iter()
+                    .map(|(selector, _)| DiscoveryDependency {
+                        discovery: DiscoveryReference::ExactDeclaration(selector.clone()),
+                        build: snapshot.provenance.build.clone(),
+                        capture_id: snapshot.provenance.capture_id.clone(),
+                    }),
+            );
+        record
+            .dependencies
+            .extend(
+                transform_members
+                    .iter()
+                    .map(|(selector, _)| DiscoveryDependency {
+                        discovery: DiscoveryReference::ExactDeclaration(selector.clone()),
+                        build: snapshot.provenance.build.clone(),
+                        capture_id: snapshot.provenance.capture_id.clone(),
+                    }),
+            );
+    }
+    discovery
+}
+
+pub fn discover_component_transform(
+    memory: &impl MemoryReader,
+    probe: ComponentTransformProbe<'_>,
+) -> ComponentTransformDiscovery {
+    let samples_supported = (2..=MAX_COMPONENT_TRANSFORM_SAMPLES).contains(&probe.samples.len())
+        && !probe.actor_class_addresses.is_empty()
+        && !probe.scene_component_class_addresses.is_empty();
+    let grammar_supported = probe.component_window.start < probe.component_window.end_exclusive
+        && probe.component_window.end_exclusive <= MAX_RUNTIME_AGGREGATE_SIZE
+        && probe.component_window.alignment.is_power_of_two()
+        && probe.component_window.alignment >= 4
+        && probe.component_window.alignment <= 64
+        && probe.transform_size >= 44
+        && probe.transform_alignment == probe.component_window.alignment
+        && probe.transform_rotation_member_offset.saturating_add(16) <= probe.transform_size
+        && probe.transform_translation_member_offset.saturating_add(12) <= probe.transform_size
+        && probe.transform_scale_member_offset.saturating_add(12) <= probe.transform_size
+        && !probe.reflected_location_offsets.is_empty()
+        && probe
+            .reflected_location_offsets
+            .iter()
+            .all(|offset| offset.saturating_add(12) <= probe.component_window.end_exclusive);
+    if !samples_supported || !grammar_supported {
+        return component_transform_discovery(
+            &probe,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "component-transform discovery requires at least two exact Actor/SceneComponent samples, nonempty exact class identities, bounded reflected location members, and a coherent captured FTransform grammar".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+    if !probe.samples.iter().all(|(actor, component)| {
+        is_exact_instance(probe.objects, *actor, probe.actor_class_addresses)
+            && is_exact_instance(
+                probe.objects,
+                *component,
+                probe.scene_component_class_addresses,
+            )
+            && retained_outer_chain_reaches(probe.objects, *component, *actor)
+    }) {
+        return component_transform_discovery(
+            &probe,
+            DiscoveryOutcome::Missing {
+                diagnostic: "one or more transform samples is not an exact retained Actor -> owned SceneComponent pair".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+
+    let mut component_bytes = BTreeMap::<u64, Vec<u8>>::new();
+    for &(_, component) in probe.samples {
+        if component_bytes.contains_key(&component) {
+            continue;
+        }
+        match read_member_window(
+            memory,
+            component,
+            probe.component_window,
+            "SceneComponent complete captured aggregate window",
+        ) {
+            Ok(bytes) => {
+                component_bytes.insert(component, bytes);
+            }
+            Err(diagnostic) => {
+                return component_transform_discovery(
+                    &probe,
+                    DiscoveryOutcome::ReadFailed { diagnostic },
+                    Vec::new(),
+                    0,
+                );
+            }
+        }
+    }
+
+    let mut examined = 0u32;
+    let mut candidates = Vec::new();
+    let first_offset = align_up(probe.component_window.start, probe.transform_alignment);
+    let end = probe
+        .component_window
+        .end_exclusive
+        .saturating_sub(probe.transform_size)
+        .saturating_add(1);
+    for transform_offset in (first_offset..end).step_by(probe.transform_alignment as usize) {
+        for &reflected_location_offset in probe.reflected_location_offsets {
+            examined = examined.saturating_add(1);
+            let observations = probe
+                .samples
+                .iter()
+                .map(|(_, component)| {
+                    let bytes = &component_bytes[component];
+                    let base = (transform_offset - probe.component_window.start) as usize;
+                    let transform = &bytes[base..base + probe.transform_size as usize];
+                    let rotation =
+                        read_float4(transform, probe.transform_rotation_member_offset as usize);
+                    let translation = read_float3(
+                        transform,
+                        probe.transform_translation_member_offset as usize,
+                    );
+                    let scale =
+                        read_float3(transform, probe.transform_scale_member_offset as usize);
+                    let reflected_location = read_float3(
+                        bytes,
+                        (reflected_location_offset - probe.component_window.start) as usize,
+                    );
+                    (
+                        rotation.iter().all(|value| value.is_finite())
+                            && translation.iter().all(|value| value.is_finite())
+                            && scale.iter().all(|value| value.is_finite())
+                            && nondegenerate_quaternion(rotation)
+                            && nondegenerate_scale(scale)
+                            && vectors_agree(translation, reflected_location),
+                        translation.map(f32::to_bits),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let distinct_locations = observations
+                .iter()
+                .map(|(_, location)| *location)
+                .collect::<BTreeSet<_>>();
+            if observations.iter().all(|(valid, _)| *valid) && distinct_locations.len() >= 2 {
+                candidates.push(ComponentTransformCandidate {
+                    transform_offset,
+                    translation_member_offset: probe.transform_translation_member_offset,
+                    reflected_location_offset,
+                    sample_count: probe.samples.len().try_into().unwrap_or(u32::MAX),
+                    distinct_location_count: distinct_locations
+                        .len()
+                        .try_into()
+                        .unwrap_or(u32::MAX),
+                });
+            }
+        }
+    }
+
+    let viable = candidates.len().try_into().unwrap_or(u32::MAX);
+    let outcome = if candidates.is_empty() {
+        DiscoveryOutcome::Missing {
+            diagnostic: format!(
+                "no common transform-shaped region agreed with exact reflected SceneComponent relative-location state across {} independent Actor/RootComponent samples and {examined} common layout candidates",
+                probe.samples.len()
+            ),
+        }
+    } else if candidates.len() > 1 {
+        DiscoveryOutcome::Ambiguous {
+            diagnostic: format!(
+                "{} common transform-shaped regions agreed across every independent Actor/RootComponent sample: {}",
+                candidates.len(),
+                candidates
+                    .iter()
+                    .map(|candidate| format!(
+                        "transform=0x{:X}/translation=0x{:X}/reflected_location=0x{:X}",
+                        candidate.transform_offset,
+                        candidate.translation_member_offset,
+                        candidate.reflected_location_offset
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    } else {
+        DiscoveryOutcome::Unique {
+            value: RuntimeDiscoveryValue::TransformField {
+                transform_offset: candidates[0].transform_offset,
+                translation_member_offset: candidates[0].translation_member_offset,
+            },
+        }
+    };
+    component_transform_discovery(&probe, outcome, candidates, examined.max(viable))
+}
+
+fn component_transform_discovery(
+    probe: &ComponentTransformProbe<'_>,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+    candidates: Vec<ComponentTransformCandidate>,
+    examined: u32,
+) -> ComponentTransformDiscovery {
+    let viable = candidates.len().try_into().unwrap_or(u32::MAX);
+    let accepted = u32::from(
+        candidates.len() == 1 && outcome.status() == crate::sdk_snapshot::DiscoveryStatus::Unique,
+    );
+    let validations = candidates.first().filter(|_| accepted == 1).map_or_else(
+        Vec::new,
+        |candidate| {
+            vec![
+                ValidationEvidence {
+                    predicate: ValidationPredicate::ExactClassMembership,
+                    sample_count: candidate.sample_count.saturating_mul(2),
+                    passed_count: candidate.sample_count.saturating_mul(2),
+                    detail: "every selected pair is a retained exact Actor and exact owned SceneComponent instance".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::OuterChainAcyclic,
+                    sample_count: candidate.sample_count,
+                    passed_count: candidate.sample_count,
+                    detail: "every selected RootComponent has a retained acyclic outer chain that reaches its Actor".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::TransformTranslationAgreement,
+                    sample_count: candidate.sample_count,
+                    passed_count: candidate.sample_count,
+                    detail: format!(
+                        "the selected common FTransform-shaped region has finite nondegenerate quaternion/scale members and its translation agrees component-wise with exact reflected relative-location state for every independent component across {} distinct locations",
+                        candidate.distinct_location_count
+                    ),
+                },
+            ]
+        },
+    );
+    let projected_outcome = match (&outcome, candidates.as_slice()) {
+        (DiscoveryOutcome::Unique { .. }, [candidate]) => DiscoveryOutcome::Unique {
+            value: RuntimeDiscoveryValue::TransformField {
+                transform_offset: candidate.transform_offset,
+                translation_member_offset: candidate.translation_member_offset,
+            },
+        },
+        (DiscoveryOutcome::Missing { diagnostic }, _) => DiscoveryOutcome::Missing {
+            diagnostic: diagnostic.clone(),
+        },
+        (DiscoveryOutcome::Ambiguous { diagnostic }, _) => DiscoveryOutcome::Ambiguous {
+            diagnostic: diagnostic.clone(),
+        },
+        (DiscoveryOutcome::Unsupported { diagnostic }, _) => DiscoveryOutcome::Unsupported {
+            diagnostic: diagnostic.clone(),
+        },
+        (DiscoveryOutcome::ReadFailed { diagnostic }, _) => DiscoveryOutcome::ReadFailed {
+            diagnostic: diagnostic.clone(),
+        },
+        _ => DiscoveryOutcome::Unsupported {
+            diagnostic:
+                "component-transform discovery produced inconsistent internal candidate state"
+                    .into(),
+        },
+    };
+    let record = |id| {
+        RuntimeDiscoveryRecord {
+        id,
+        outcome: projected_outcome.clone(),
+        build: probe.build.clone(),
+        capture_id: probe.capture_id.clone(),
+        accounting: CandidateAccounting {
+            examined,
+            viable,
+            accepted,
+        },
+        anchors: vec![
+            SemanticAnchor::ExactClassName {
+                full_name: "/Script/Engine.SceneComponent".into(),
+            },
+            SemanticAnchor::RuntimeValueInvariant {
+                description: "exactly one common transform-shaped layout must survive across multiple independent exact Actor RootComponents, with translation agreeing with exact reflected SceneComponent relative-location state".into(),
+            },
+        ],
+        validations: validations.clone(),
+        dependencies: Vec::new(),
+    }
+    };
+    ComponentTransformDiscovery {
+        component_to_world: record(RuntimeOffsetId::ComponentToWorld),
+        root_component_translation: record(RuntimeOffsetId::RootComponentTranslation),
+        samples: if accepted == 1 {
+            probe
+                .samples
+                .iter()
+                .map(|&(actor_address, component_address)| ActorComponentPair {
+                    actor_address,
+                    component_address,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn unresolved_component_transform(
+    snapshot: &SdkSnapshot,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+) -> ComponentTransformDiscovery {
+    let empty_classes = BTreeSet::new();
+    component_transform_discovery(
+        &ComponentTransformProbe {
+            samples: &[],
+            objects: &ObjectSnapshot::from_entries(Vec::new()),
+            actor_class_addresses: &empty_classes,
+            scene_component_class_addresses: &empty_classes,
+            component_window: CandidateWindow {
+                start: 0,
+                end_exclusive: 0,
+                alignment: 1,
+            },
+            reflected_location_offsets: &[],
+            transform_size: 0,
+            transform_alignment: 1,
+            transform_rotation_member_offset: 0,
+            transform_translation_member_offset: 0,
+            transform_scale_member_offset: 0,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+        },
+        outcome,
+        Vec::new(),
+        0,
+    )
+}
+
+pub fn discover_component_velocity_from_transform(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    transform: &ComponentTransformDiscovery,
+) -> RuntimeDiscoveryRecord {
+    let transform_value = match (
+        transform.component_to_world.outcome.value(),
+        transform.root_component_translation.outcome.value(),
+    ) {
+        (
+            Some(RuntimeDiscoveryValue::TransformField {
+                transform_offset,
+                translation_member_offset,
+            }),
+            Some(RuntimeDiscoveryValue::TransformField {
+                transform_offset: root_transform_offset,
+                translation_member_offset: root_translation_member_offset,
+            }),
+        ) if transform_offset == root_transform_offset
+            && translation_member_offset == root_translation_member_offset =>
+        {
+            (*transform_offset, *translation_member_offset)
+        }
+        _ => {
+            return unresolved_component_velocity(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: "component-velocity discovery requires the current capture's unique and internally consistent ComponentToWorld/RootComponentTranslation discovery".into(),
+                },
+            );
+        }
+    };
+    let root_component = SdkSelector {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: "Actor".into(),
+        property: "RootComponent".into(),
+    };
+    let root_matches = snapshot.exact_matches(&root_component);
+    let root_property = match root_matches.as_slice() {
+        [resolved]
+            if resolved.property.size >= 8
+                && resolved.property.size <= MAX_ROOT_COMPONENT_STORAGE_SIZE
+                && resolved.property.size % 8 == 0 =>
+        {
+            resolved.property
+        }
+        _ => {
+            return unresolved_component_velocity(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!(
+                        "component-velocity discovery requires exactly one bounded exact Engine.Actor::RootComponent declaration; captured {}",
+                        root_matches.len()
+                    ),
+                },
+            );
+        }
+    };
+    let scene_component = match snapshot.aggregate(&AggregateIdentity {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: "SceneComponent".into(),
+    }) {
+        Some(aggregate) if aggregate.size > 0 && aggregate.size <= MAX_RUNTIME_AGGREGATE_SIZE => {
+            aggregate
+        }
+        _ => {
+            return unresolved_component_velocity(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!(
+                        "component-velocity discovery requires an exact captured Engine.SceneComponent aggregate no larger than {MAX_RUNTIME_AGGREGATE_SIZE} bytes"
+                    ),
+                },
+            );
+        }
+    };
+    let actor_classes = match captured_class_addresses(snapshot, objects, "Engine", "Actor") {
+        Ok(classes) => classes,
+        Err(error) => {
+            return unresolved_component_velocity(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!("derive exact captured Actor class identities: {error:#}"),
+                },
+            );
+        }
+    };
+    let scene_component_classes =
+        match captured_class_addresses(snapshot, objects, "Engine", "SceneComponent") {
+            Ok(classes) => classes,
+            Err(error) => {
+                return unresolved_component_velocity(
+                    snapshot,
+                    DiscoveryOutcome::Unsupported {
+                        diagnostic: format!(
+                            "derive exact captured SceneComponent class identities: {error:#}"
+                        ),
+                    },
+                );
+            }
+        };
+    let samples = transform
+        .samples
+        .iter()
+        .copied()
+        .take(MAX_COMPONENT_VELOCITY_SAMPLES)
+        .collect::<Vec<_>>();
+    if samples.len() < 2 {
+        return unresolved_component_velocity(
+            snapshot,
+            DiscoveryOutcome::Missing {
+                diagnostic: format!(
+                    "component-velocity discovery requires at least two independently validated Actor/RootComponent identities from ComponentToWorld discovery; captured {}",
+                    samples.len()
+                ),
+            },
+        );
+    }
+
+    let requests = samples
+        .iter()
+        .flat_map(|sample| {
+            [
+                (sample.component_address, scene_component.size as usize),
+                (
+                    sample.actor_address + root_property.offset as u64,
+                    root_property.size as usize,
+                ),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let epoch_one = CapturedRanges::capture(memory, &requests);
+    let epoch_one_completed = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_nanos(
+        MIN_COMPONENT_VELOCITY_ELAPSED_NANOS,
+    ));
+    let epoch_two = CapturedRanges::capture(memory, &requests);
+    let elapsed_nanos = epoch_one_completed
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    let mut record = discover_component_velocity_with_decrypt(
+        &epoch_one,
+        &epoch_two,
+        decrypt,
+        ComponentVelocityProbe {
+            samples: &samples,
+            objects,
+            actor_class_addresses: &actor_classes,
+            scene_component_class_addresses: &scene_component_classes,
+            root_component_offset: root_property.offset,
+            root_component_storage_size: root_property.size,
+            component_window: CandidateWindow {
+                start: 0,
+                end_exclusive: scene_component.size,
+                alignment: 4,
+            },
+            transform_offset: transform_value.0,
+            translation_member_offset: transform_value.1,
+            elapsed_nanos,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+        },
+    );
+    record.dependencies = vec![
+        runtime_dependency(snapshot, RuntimeOffsetId::ComponentToWorld),
+        runtime_dependency(snapshot, RuntimeOffsetId::RootComponentTranslation),
+        DiscoveryDependency {
+            discovery: DiscoveryReference::ExactDeclaration(root_component),
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+        },
+    ];
+    record
+}
+
+#[cfg(test)]
+pub fn discover_component_velocity(
+    epoch_one: &impl MemoryReader,
+    epoch_two: &impl MemoryReader,
+    probe: ComponentVelocityProbe<'_>,
+) -> RuntimeDiscoveryRecord {
+    struct IdentityDecrypt;
+
+    impl PointerDecrypt for IdentityDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            value
+        }
+    }
+
+    discover_component_velocity_with_decrypt(epoch_one, epoch_two, &IdentityDecrypt, probe)
+}
+
+fn discover_component_velocity_with_decrypt(
+    epoch_one: &impl MemoryReader,
+    epoch_two: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    probe: ComponentVelocityProbe<'_>,
+) -> RuntimeDiscoveryRecord {
+    let grammar_supported = (2..=MAX_COMPONENT_VELOCITY_SAMPLES).contains(&probe.samples.len())
+        && !probe.actor_class_addresses.is_empty()
+        && !probe.scene_component_class_addresses.is_empty()
+        && probe.root_component_storage_size >= 8
+        && probe.root_component_storage_size <= MAX_ROOT_COMPONENT_STORAGE_SIZE
+        && probe.root_component_storage_size % 8 == 0
+        && probe.component_window.start < probe.component_window.end_exclusive
+        && probe.component_window.end_exclusive <= MAX_RUNTIME_AGGREGATE_SIZE
+        && probe.component_window.alignment == 4
+        && probe
+            .transform_offset
+            .saturating_add(probe.translation_member_offset)
+            .saturating_add(12)
+            <= probe.component_window.end_exclusive;
+    if !grammar_supported {
+        return component_velocity_record(
+            &probe,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "component-velocity discovery requires at least two exact Actor-owned SceneComponent samples, a bounded four-byte-aligned aggregate window, and an in-bounds translation layout from current ComponentToWorld discovery".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+    if !(MIN_COMPONENT_VELOCITY_ELAPSED_NANOS..=MAX_COMPONENT_VELOCITY_ELAPSED_NANOS)
+        .contains(&probe.elapsed_nanos)
+    {
+        return component_velocity_record(
+            &probe,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: format!(
+                    "component-velocity elapsed interval {} ns is outside the supported monotonic range {}..={} ns",
+                    probe.elapsed_nanos,
+                    MIN_COMPONENT_VELOCITY_ELAPSED_NANOS,
+                    MAX_COMPONENT_VELOCITY_ELAPSED_NANOS
+                ),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+    if !probe.samples.iter().all(|sample| {
+        is_exact_instance(
+            probe.objects,
+            sample.actor_address,
+            probe.actor_class_addresses,
+        ) && is_exact_instance(
+            probe.objects,
+            sample.component_address,
+            probe.scene_component_class_addresses,
+        ) && retained_outer_chain_reaches(
+            probe.objects,
+            sample.component_address,
+            sample.actor_address,
+        )
+    }) {
+        return component_velocity_record(
+            &probe,
+            DiscoveryOutcome::Missing {
+                diagnostic: "one or more temporal velocity samples lost exact retained Actor/SceneComponent identity or ownership before validation".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+    for sample in probe.samples {
+        let actor_root_address = match sample
+            .actor_address
+            .checked_add(probe.root_component_offset as u64)
+        {
+            Some(address) => address,
+            None => {
+                return component_velocity_record(
+                    &probe,
+                    DiscoveryOutcome::ReadFailed {
+                        diagnostic: format!(
+                            "Actor::RootComponent temporal identity address overflowed for retained actor 0x{:016X}",
+                            sample.actor_address
+                        ),
+                    },
+                    Vec::new(),
+                    0,
+                );
+            }
+        };
+        let epoch_matches = [
+            temporal_root_component_matches(
+                epoch_one,
+                decrypt,
+                actor_root_address,
+                probe.root_component_storage_size,
+                sample.component_address,
+                "epoch one",
+                sample.actor_address,
+            ),
+            temporal_root_component_matches(
+                epoch_two,
+                decrypt,
+                actor_root_address,
+                probe.root_component_storage_size,
+                sample.component_address,
+                "epoch two",
+                sample.actor_address,
+            ),
+        ];
+        for (epoch, matching_components) in
+            ["epoch one", "epoch two"].into_iter().zip(epoch_matches)
+        {
+            let matching_components = match matching_components {
+                Ok(count) => count,
+                Err(diagnostic) => {
+                    return component_velocity_record(
+                        &probe,
+                        DiscoveryOutcome::ReadFailed { diagnostic },
+                        Vec::new(),
+                        0,
+                    );
+                }
+            };
+            if matching_components != 1 {
+                return component_velocity_record(
+                    &probe,
+                    DiscoveryOutcome::Missing {
+                        diagnostic: format!(
+                            "retained actor 0x{:016X} did not resolve to the same exact RootComponent 0x{:016X} exactly once in {epoch} (matches {matching_components})",
+                            sample.actor_address, sample.component_address
+                        ),
+                    },
+                    Vec::new(),
+                    0,
+                );
+            }
+        }
+    }
+
+    let mut first_windows = BTreeMap::new();
+    let mut second_windows = BTreeMap::new();
+    for sample in probe.samples {
+        let first = match read_member_window(
+            epoch_one,
+            sample.component_address,
+            probe.component_window,
+            "SceneComponent epoch-one aggregate window",
+        ) {
+            Ok(bytes) => bytes,
+            Err(diagnostic) => {
+                return component_velocity_record(
+                    &probe,
+                    DiscoveryOutcome::ReadFailed { diagnostic },
+                    Vec::new(),
+                    0,
+                );
+            }
+        };
+        let second = match read_member_window(
+            epoch_two,
+            sample.component_address,
+            probe.component_window,
+            "SceneComponent epoch-two aggregate window",
+        ) {
+            Ok(bytes) => bytes,
+            Err(diagnostic) => {
+                return component_velocity_record(
+                    &probe,
+                    DiscoveryOutcome::ReadFailed { diagnostic },
+                    Vec::new(),
+                    0,
+                );
+            }
+        };
+        first_windows.insert(sample.component_address, first);
+        second_windows.insert(sample.component_address, second);
+    }
+
+    let elapsed_seconds = probe.elapsed_nanos as f64 / 1_000_000_000.0;
+    let translation_offset = probe
+        .transform_offset
+        .saturating_add(probe.translation_member_offset);
+    let observations = probe
+        .samples
+        .iter()
+        .map(|sample| {
+            let first = &first_windows[&sample.component_address];
+            let second = &second_windows[&sample.component_address];
+            let first_translation = read_float3(
+                first,
+                (translation_offset - probe.component_window.start) as usize,
+            );
+            let second_translation = read_float3(
+                second,
+                (translation_offset - probe.component_window.start) as usize,
+            );
+            let finite = first_translation.iter().all(|value| value.is_finite())
+                && second_translation.iter().all(|value| value.is_finite());
+            let expected_velocity = std::array::from_fn(|index| {
+                ((second_translation[index] as f64 - first_translation[index] as f64)
+                    / elapsed_seconds) as f32
+            });
+            (sample.component_address, finite, expected_velocity)
+        })
+        .collect::<Vec<_>>();
+    if observations
+        .iter()
+        .any(|(_, finite, expected)| !finite || expected.iter().any(|value| !value.is_finite()))
+    {
+        return component_velocity_record(
+            &probe,
+            DiscoveryOutcome::Missing {
+                diagnostic: "one or more selected ComponentToWorld translations did not produce a finite temporal displacement".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+    let moving_sample_count = observations
+        .iter()
+        .filter(|(_, _, velocity)| vector_magnitude(*velocity) > COMPONENT_MOVING_SPEED_THRESHOLD)
+        .count();
+    let stationary_sample_count = observations.len().saturating_sub(moving_sample_count);
+    if moving_sample_count == 0 {
+        return component_velocity_record(
+            &probe,
+            DiscoveryOutcome::Missing {
+                diagnostic: "two-epoch capture contained no moving SceneComponent sample, so stationary zero-filled fields cannot establish ComponentVelocity".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+
+    let mut examined = 0u32;
+    let mut candidates = Vec::new();
+    let first_offset = align_up(probe.component_window.start, 4);
+    let end = probe
+        .component_window
+        .end_exclusive
+        .saturating_sub(12)
+        .saturating_add(1);
+    for member_offset in (first_offset..end).step_by(4) {
+        if member_offset == translation_offset {
+            continue;
+        }
+        examined = examined.saturating_add(1);
+        let agrees = observations.iter().all(|(component, _, expected)| {
+            let first = &first_windows[component];
+            let second = &second_windows[component];
+            let relative = (member_offset - probe.component_window.start) as usize;
+            let first_velocity = read_float3(first, relative);
+            let second_velocity = read_float3(second, relative);
+            first_velocity.iter().all(|value| value.is_finite())
+                && second_velocity.iter().all(|value| value.is_finite())
+                && temporal_vectors_agree(first_velocity, *expected)
+                && temporal_vectors_agree(second_velocity, *expected)
+                && (vector_magnitude(*expected) > COMPONENT_MOVING_SPEED_THRESHOLD
+                    || vector_magnitude(first_velocity) <= COMPONENT_STATIONARY_SPEED_TOLERANCE
+                        && vector_magnitude(second_velocity)
+                            <= COMPONENT_STATIONARY_SPEED_TOLERANCE)
+        });
+        if agrees {
+            candidates.push(ComponentVelocityCandidate {
+                member_offset,
+                sample_count: probe.samples.len().try_into().unwrap_or(u32::MAX),
+                moving_sample_count: moving_sample_count.try_into().unwrap_or(u32::MAX),
+                stationary_sample_count: stationary_sample_count.try_into().unwrap_or(u32::MAX),
+            });
+        }
+    }
+
+    let outcome = match candidates.as_slice() {
+        [] => DiscoveryOutcome::Missing {
+            diagnostic: format!(
+                "no common finite FVector-shaped member agreed with position delta / elapsed time across {} stable Actor-owned SceneComponents and {examined} member candidates",
+                probe.samples.len()
+            ),
+        },
+        [candidate] => DiscoveryOutcome::Unique {
+            value: RuntimeDiscoveryValue::MemberOffset {
+                offset: candidate.member_offset,
+            },
+        },
+        _ => DiscoveryOutcome::Ambiguous {
+            diagnostic: format!(
+                "{} common FVector-shaped members agreed with position delta / elapsed time across every temporal sample: {}",
+                candidates.len(),
+                candidates
+                    .iter()
+                    .map(|candidate| format!("0x{:X}", candidate.member_offset))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+    };
+    component_velocity_record(&probe, outcome, candidates, examined)
+}
+
+fn temporal_root_component_matches(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    actor_root_address: u64,
+    storage_size: u32,
+    component_address: u64,
+    epoch: &str,
+    actor_address: u64,
+) -> Result<usize, String> {
+    let storage = read_exact(
+        memory,
+        actor_root_address,
+        storage_size as usize,
+        &format!(
+            "exact Actor::RootComponent temporal identity storage in {epoch} for retained actor 0x{actor_address:016X}"
+        ),
+    )?;
+    Ok(storage
+        .chunks_exact(8)
+        .filter(|bytes| {
+            decrypt.decrypt_ptr(u64::from_le_bytes(
+                (*bytes).try_into().expect("exact qword chunk"),
+            )) == component_address
+        })
+        .count())
+}
+
+fn component_velocity_record(
+    probe: &ComponentVelocityProbe<'_>,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+    candidates: Vec<ComponentVelocityCandidate>,
+    examined: u32,
+) -> RuntimeDiscoveryRecord {
+    let viable = candidates.len().try_into().unwrap_or(u32::MAX);
+    let accepted = u32::from(
+        candidates.len() == 1 && outcome.status() == crate::sdk_snapshot::DiscoveryStatus::Unique,
+    );
+    let validations = candidates.first().filter(|_| accepted == 1).map_or_else(
+        Vec::new,
+        |candidate| {
+            vec![
+                ValidationEvidence {
+                    predicate: ValidationPredicate::ExactClassMembership,
+                    sample_count: candidate.sample_count.saturating_mul(2),
+                    passed_count: candidate.sample_count.saturating_mul(2),
+                    detail: "every temporal sample retained exact Actor and exact owned SceneComponent identity across both immutable epochs".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::OuterChainAcyclic,
+                    sample_count: candidate.sample_count,
+                    passed_count: candidate.sample_count,
+                    detail: "every temporal SceneComponent retained an acyclic outer chain reaching the same Actor identity used by the first epoch".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::TemporalAgreement,
+                    sample_count: candidate.sample_count,
+                    passed_count: candidate.sample_count,
+                    detail: format!(
+                        "the selected common FVector member agreed in both immutable epochs with ComponentToWorld translation delta divided by {:.6} seconds within abs {:.3} + rel {:.3} tolerance (moving samples {}, stationary samples {})",
+                        probe.elapsed_nanos as f64 / 1_000_000_000.0,
+                        COMPONENT_VELOCITY_ABSOLUTE_TOLERANCE,
+                        COMPONENT_VELOCITY_RELATIVE_TOLERANCE,
+                        candidate.moving_sample_count,
+                        candidate.stationary_sample_count
+                    ),
+                },
+            ]
+        },
+    );
+    RuntimeDiscoveryRecord {
+        id: RuntimeOffsetId::ComponentVelocity,
+        outcome,
+        build: probe.build.clone(),
+        capture_id: probe.capture_id.clone(),
+        accounting: CandidateAccounting {
+            examined: examined.max(viable),
+            viable,
+            accepted,
+        },
+        anchors: vec![
+            SemanticAnchor::ExactClassName {
+                full_name: "/Script/Engine.SceneComponent".into(),
+            },
+            SemanticAnchor::RuntimeOwnershipChain {
+                description: "the same retained exact Actor-owned SceneComponent identities were sampled in two explicitly separated immutable epochs".into(),
+            },
+            SemanticAnchor::RuntimeValueInvariant {
+                description: "exactly one common FVector-shaped member must agree with current ComponentToWorld translation delta divided by monotonic elapsed time across every temporal sample".into(),
+            },
+        ],
+        validations,
+        dependencies: Vec::new(),
+    }
+}
+
+fn unresolved_component_velocity(
+    snapshot: &SdkSnapshot,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+) -> RuntimeDiscoveryRecord {
+    let empty = BTreeSet::new();
+    component_velocity_record(
+        &ComponentVelocityProbe {
+            samples: &[],
+            objects: &ObjectSnapshot::from_entries(Vec::new()),
+            actor_class_addresses: &empty,
+            scene_component_class_addresses: &empty,
+            root_component_offset: 0,
+            root_component_storage_size: 0,
+            component_window: CandidateWindow {
+                start: 0,
+                end_exclusive: 0,
+                alignment: 4,
+            },
+            transform_offset: 0,
+            translation_member_offset: 0,
+            elapsed_nanos: 0,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+        },
+        outcome,
+        Vec::new(),
+        0,
+    )
+}
+
+fn temporal_vectors_agree(observed: [f32; 3], expected: [f32; 3]) -> bool {
+    observed
+        .into_iter()
+        .zip(expected)
+        .all(|(observed, expected)| {
+            let tolerance = COMPONENT_VELOCITY_ABSOLUTE_TOLERANCE
+                + COMPONENT_VELOCITY_RELATIVE_TOLERANCE * expected.abs();
+            (observed - expected).abs() <= tolerance
+        })
+}
+
+fn vector_magnitude(value: [f32; 3]) -> f32 {
+    value
+        .into_iter()
+        .map(|component| component * component)
+        .sum::<f32>()
+        .sqrt()
+}
+
+pub fn discover_world_ownership_from_world(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    world_address: u64,
+) -> WorldOwnershipDiscovery {
+    let class_sets = [
+        (
+            "World",
+            captured_class_addresses(snapshot, objects, "Engine", "World"),
+        ),
+        (
+            "GameInstance",
+            captured_class_addresses(snapshot, objects, "Engine", "GameInstance"),
+        ),
+        (
+            "LocalPlayer",
+            captured_class_addresses(snapshot, objects, "Engine", "LocalPlayer"),
+        ),
+        (
+            "PlayerController",
+            captured_class_addresses(snapshot, objects, "Engine", "PlayerController"),
+        ),
+    ];
+    let mut resolved_classes = BTreeMap::new();
+    for (name, result) in class_sets {
+        match result {
+            Ok(classes) => {
+                resolved_classes.insert(name, classes);
+            }
+            Err(error) => {
+                return unresolved_world_ownership(
+                    snapshot,
+                    DiscoveryOutcome::Unsupported {
+                        diagnostic: format!(
+                            "derive exact captured {name} class identities: {error:#}"
+                        ),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut windows = BTreeMap::new();
+    for class in ["World", "GameInstance", "LocalPlayer"] {
+        let identity = AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: class.into(),
+        };
+        let Some(aggregate) = snapshot.aggregate(&identity) else {
+            return unresolved_world_ownership(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!(
+                        "SDK Snapshot does not contain the exact Engine.{class} aggregate"
+                    ),
+                },
+            );
+        };
+        windows.insert(
+            class,
+            CandidateWindow {
+                start: 0,
+                end_exclusive: aggregate.size,
+                alignment: 8,
+            },
+        );
+    }
+
+    let mut discovery = discover_world_ownership(
+        memory,
+        decrypt,
+        WorldOwnershipProbe {
+            world_address,
+            objects,
+            world_class_addresses: &resolved_classes["World"],
+            game_instance_class_addresses: &resolved_classes["GameInstance"],
+            local_player_class_addresses: &resolved_classes["LocalPlayer"],
+            player_controller_class_addresses: &resolved_classes["PlayerController"],
+            world_window: windows["World"],
+            game_instance_window: windows["GameInstance"],
+            local_player_window: windows["LocalPlayer"],
+            array_layout_span: 32,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+        },
+    );
+    let ownership_anchor = SemanticAnchor::RuntimeOwnershipChain {
+        description: "selected GWorld exact World instance -> exact referenced GameInstance instance -> TArray of exact referenced LocalPlayer instances -> exact referenced PlayerController-derived instances; every retained object has an independently acyclic outer chain".into(),
+    };
+    for record in [
+        &mut discovery.game_instance,
+        &mut discovery.local_players,
+        &mut discovery.player_controller,
+    ] {
+        record.anchors.push(ownership_anchor.clone());
+    }
+    discovery.game_instance.dependencies =
+        vec![runtime_dependency(snapshot, RuntimeOffsetId::GWorld)];
+    discovery.local_players.dependencies = vec![
+        runtime_dependency(snapshot, RuntimeOffsetId::GWorld),
+        runtime_dependency(snapshot, RuntimeOffsetId::GameInstance),
+    ];
+    discovery.player_controller.dependencies = vec![
+        runtime_dependency(snapshot, RuntimeOffsetId::GWorld),
+        runtime_dependency(snapshot, RuntimeOffsetId::GameInstance),
+        runtime_dependency(snapshot, RuntimeOffsetId::LocalPlayers),
+    ];
+    discovery
+}
+
+pub fn discover_world_ownership(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    probe: WorldOwnershipProbe<'_>,
+) -> WorldOwnershipDiscovery {
+    let windows_supported = [
+        probe.world_window,
+        probe.game_instance_window,
+        probe.local_player_window,
+    ]
+    .into_iter()
+    .all(supported_pointer_window);
+    let class_sets_supported = !probe.world_class_addresses.is_empty()
+        && !probe.game_instance_class_addresses.is_empty()
+        && !probe.local_player_class_addresses.is_empty()
+        && !probe.player_controller_class_addresses.is_empty();
+    let array_span_supported = probe.array_layout_span >= 16
+        && probe.array_layout_span <= 64
+        && probe.array_layout_span % 8 == 0;
+    if !windows_supported || !array_span_supported {
+        return ownership_discovery(
+            &probe,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "ownership-chain member windows must be nonempty with power-of-two alignment of at least eight bytes, and the array-layout span must be an eight-byte-aligned value from 16 through 64".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+    if !class_sets_supported {
+        return ownership_discovery(
+            &probe,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "ownership-chain discovery requires exact captured World, GameInstance, LocalPlayer, and PlayerController class identities".into(),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+    if !is_exact_instance(
+        probe.objects,
+        probe.world_address,
+        probe.world_class_addresses,
+    ) || !retained_outer_chain_is_acyclic(probe.objects, probe.world_address)
+    {
+        return ownership_discovery(
+            &probe,
+            DiscoveryOutcome::Missing {
+                diagnostic: format!(
+                    "selected GWorld address 0x{:016X} is not a retained exact World instance with a bounded acyclic outer chain",
+                    probe.world_address
+                ),
+            },
+            Vec::new(),
+            0,
+        );
+    }
+
+    let mut examined = 0u32;
+    let mut candidates = BTreeSet::new();
+    let mut read_failure = None;
+    let world_bytes = match read_member_window(
+        memory,
+        probe.world_address,
+        probe.world_window,
+        "World directly declared member window",
+    ) {
+        Ok(bytes) => bytes,
+        Err(diagnostic) => {
+            return ownership_discovery(
+                &probe,
+                DiscoveryOutcome::ReadFailed { diagnostic },
+                Vec::new(),
+                0,
+            );
+        }
+    };
+    let mut game_instance_windows = BTreeMap::<u64, Vec<u8>>::new();
+    let mut local_player_windows = BTreeMap::<u64, Vec<u8>>::new();
+
+    'world_fields: for game_instance_offset in pointer_offsets(probe.world_window) {
+        let raw_game_instance = read_u64(
+            &world_bytes,
+            (game_instance_offset - probe.world_window.start) as usize,
+        );
+        for (game_instance_recipe, game_instance_address) in
+            pointer_decodings(decrypt, raw_game_instance)
+        {
+            if !is_exact_instance(
+                probe.objects,
+                game_instance_address,
+                probe.game_instance_class_addresses,
+            ) || !retained_outer_chain_is_acyclic(probe.objects, game_instance_address)
+            {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                game_instance_windows.entry(game_instance_address)
+            {
+                let bytes = match read_member_window(
+                    memory,
+                    game_instance_address,
+                    probe.game_instance_window,
+                    "GameInstance directly declared member window",
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        read_failure = Some(error);
+                        break 'world_fields;
+                    }
+                };
+                entry.insert(bytes);
+            }
+            let game_instance_bytes = &game_instance_windows[&game_instance_address];
+
+            for local_players_field_offset in pointer_offsets(probe.game_instance_window) {
+                let field_base =
+                    (local_players_field_offset - probe.game_instance_window.start) as usize;
+                for (data_member_offset, count_member_offset, capacity_member_offset) in
+                    array_layout_candidates(probe.array_layout_span)
+                {
+                    let layout_end = data_member_offset
+                        .saturating_add(8)
+                        .max(count_member_offset.saturating_add(4))
+                        .max(capacity_member_offset.saturating_add(4));
+                    let Some(field_end) = local_players_field_offset.checked_add(layout_end) else {
+                        continue;
+                    };
+                    if field_end > probe.game_instance_window.end_exclusive {
+                        continue;
+                    }
+                    let raw_data = read_u64(
+                        game_instance_bytes,
+                        field_base + data_member_offset as usize,
+                    );
+                    let count = read_u32(
+                        game_instance_bytes,
+                        field_base + count_member_offset as usize,
+                    );
+                    let capacity = read_u32(
+                        game_instance_bytes,
+                        field_base + capacity_member_offset as usize,
+                    );
+                    for (data_recipe, data) in pointer_decodings(decrypt, raw_data) {
+                        if !is_canonical_user_address(data)
+                            || count == 0
+                            || count > capacity
+                            || capacity > MAX_RUNTIME_ARRAY_ELEMENTS
+                        {
+                            continue;
+                        }
+                        let Some(byte_count) = (count as usize).checked_mul(8) else {
+                            continue;
+                        };
+                        let elements = match read_candidate_exact(
+                            memory,
+                            data,
+                            byte_count,
+                            &format!(
+                                "LocalPlayers elements for GameInstance field 0x{local_players_field_offset:X}"
+                            ),
+                        ) {
+                            Ok(Some(bytes)) => bytes,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                read_failure = Some(error);
+                                break 'world_fields;
+                            }
+                        };
+                        let raw_local_players = elements
+                            .chunks_exact(8)
+                            .map(|bytes| {
+                                u64::from_le_bytes(bytes.try_into().expect("exact qword chunk"))
+                            })
+                            .collect::<Vec<_>>();
+                        for (element_recipe, local_player_addresses) in
+                            pointer_cohort_decodings(decrypt, &raw_local_players)
+                        {
+                            if !local_player_addresses.iter().all(|address| {
+                                is_exact_instance(
+                                    probe.objects,
+                                    *address,
+                                    probe.local_player_class_addresses,
+                                ) && retained_outer_chain_is_acyclic(probe.objects, *address)
+                            }) {
+                                continue;
+                            }
+                            for &local_player_address in &local_player_addresses {
+                                if let std::collections::btree_map::Entry::Vacant(entry) =
+                                    local_player_windows.entry(local_player_address)
+                                {
+                                    let bytes = match read_member_window(
+                                        memory,
+                                        local_player_address,
+                                        probe.local_player_window,
+                                        "LocalPlayer directly declared member window",
+                                    ) {
+                                        Ok(bytes) => bytes,
+                                        Err(error) => {
+                                            read_failure = Some(error);
+                                            break 'world_fields;
+                                        }
+                                    };
+                                    entry.insert(bytes);
+                                }
+                            }
+
+                            for player_controller_offset in
+                                pointer_offsets(probe.local_player_window)
+                            {
+                                let raw_controllers = local_player_addresses
+                                    .iter()
+                                    .map(|local_player_address| {
+                                        let bytes = &local_player_windows[local_player_address];
+                                        read_u64(
+                                            bytes,
+                                            (player_controller_offset
+                                                - probe.local_player_window.start)
+                                                as usize,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                for (player_controller_recipe, player_controller_addresses) in
+                                    pointer_cohort_decodings(decrypt, &raw_controllers)
+                                {
+                                    examined = examined.saturating_add(1);
+                                    if player_controller_addresses.iter().all(|address| {
+                                        is_exact_instance(
+                                            probe.objects,
+                                            *address,
+                                            probe.player_controller_class_addresses,
+                                        ) && retained_outer_chain_is_acyclic(
+                                            probe.objects,
+                                            *address,
+                                        )
+                                    }) {
+                                        candidates.insert(OwnershipChainCandidate {
+                                            game_instance_offset,
+                                            game_instance_recipe,
+                                            game_instance_address,
+                                            local_players_field_offset,
+                                            data_member_offset,
+                                            data_recipe,
+                                            count_member_offset,
+                                            capacity_member_offset,
+                                            element_recipe,
+                                            local_player_addresses: local_player_addresses.clone(),
+                                            player_controller_offset,
+                                            player_controller_recipe,
+                                            player_controller_addresses,
+                                            local_player_count: count,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let candidates = candidates.into_iter().collect::<Vec<_>>();
+    let viable = candidates.len().try_into().unwrap_or(u32::MAX);
+    let outcome = if let Some(diagnostic) = read_failure {
+        DiscoveryOutcome::ReadFailed { diagnostic }
+    } else if candidates.is_empty() {
+        DiscoveryOutcome::Missing {
+            diagnostic: format!(
+                "no complete bounded World -> GameInstance -> LocalPlayers -> PlayerController forward-reference chain survived across {examined} terminal field/layout/pointer-recipe candidates"
+            ),
+        }
+    } else if candidates.len() > 1 {
+        DiscoveryOutcome::Ambiguous {
+            diagnostic: format!(
+                "{} complete ownership-chain field/layout/pointer-recipe candidates survived: {}",
+                candidates.len(),
+                candidates
+                    .iter()
+                    .map(|candidate| format!(
+                        "game_instance=0x{:X}({:?})/local_players=0x{:X}[data=0x{:X}({:?}),count=0x{:X},capacity=0x{:X},elements={:?}]/player_controller=0x{:X}({:?})",
+                        candidate.game_instance_offset,
+                        candidate.game_instance_recipe,
+                        candidate.local_players_field_offset,
+                        candidate.data_member_offset,
+                        candidate.data_recipe,
+                        candidate.count_member_offset,
+                        candidate.capacity_member_offset,
+                        candidate.element_recipe,
+                        candidate.player_controller_offset,
+                        candidate.player_controller_recipe,
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    } else {
+        DiscoveryOutcome::Unique {
+            value: RuntimeDiscoveryValue::MemberOffset {
+                offset: candidates[0].game_instance_offset,
+            },
+        }
+    };
+    ownership_discovery(&probe, outcome, candidates, examined.max(viable))
+}
+
+fn ownership_discovery(
+    probe: &WorldOwnershipProbe<'_>,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+    candidates: Vec<OwnershipChainCandidate>,
+    examined: u32,
+) -> WorldOwnershipDiscovery {
+    let viable = candidates.len().try_into().unwrap_or(u32::MAX);
+    let accepted = u32::from(
+        candidates.len() == 1 && outcome.status() == crate::sdk_snapshot::DiscoveryStatus::Unique,
+    );
+    let accounting = CandidateAccounting {
+        examined,
+        viable,
+        accepted,
+    };
+    let anchors = |exact_class: &str| {
+        vec![
+            SemanticAnchor::ExactClassName {
+                full_name: exact_class.into(),
+            },
+            SemanticAnchor::RuntimeValueInvariant {
+                description: "one complete bounded ownership chain must survive; partial links and equal-valued alternatives are not selected independently".into(),
+            },
+        ]
+    };
+
+    let common_validations = candidates.first().filter(|_| accepted == 1).map_or_else(
+        Vec::new,
+        |candidate| {
+            let local_player_count = candidate.local_player_count;
+            vec![
+                ValidationEvidence {
+                    predicate: ValidationPredicate::CanonicalPointer,
+                    sample_count: local_player_count.saturating_mul(2).saturating_add(2),
+                    passed_count: local_player_count.saturating_mul(2).saturating_add(2),
+                    detail: "the selected GameInstance, LocalPlayers storage and elements, and PlayerController pointers decode through one recipe per semantic role to canonical user addresses".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::BoundedCount,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: format!(
+                        "the selected LocalPlayers count {local_player_count} is positive, does not exceed capacity, and is within the runtime bound"
+                    ),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::ExactClassMembership,
+                    sample_count: local_player_count.saturating_mul(2).saturating_add(2),
+                    passed_count: local_player_count.saturating_mul(2).saturating_add(2),
+                    detail: "the selected World and GameInstance and every LocalPlayer and PlayerController resolve through the retained GObjects Walk to exact captured class identities".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::OuterChainAcyclic,
+                    sample_count: local_player_count.saturating_mul(2).saturating_add(2),
+                    passed_count: local_player_count.saturating_mul(2).saturating_add(2),
+                    detail: "the selected World, GameInstance, and every selected LocalPlayer and PlayerController have independently retained bounded acyclic outer chains; forward references do not assume reverse UObject ownership".into(),
+                },
+            ]
+        },
+    );
+    let outcome_for = |id| match (&outcome, candidates.as_slice(), id) {
+        (DiscoveryOutcome::Unique { .. }, [candidate], RuntimeOffsetId::GameInstance) => {
+            DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::MemberOffset {
+                    offset: candidate.game_instance_offset,
+                },
+            }
+        }
+        (DiscoveryOutcome::Unique { .. }, [candidate], RuntimeOffsetId::LocalPlayers) => {
+            DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::ArrayField {
+                    field_offset: candidate.local_players_field_offset,
+                    data_member_offset: candidate.data_member_offset,
+                    count_member_offset: candidate.count_member_offset,
+                    capacity_member_offset: candidate.capacity_member_offset,
+                },
+            }
+        }
+        (DiscoveryOutcome::Unique { .. }, [candidate], RuntimeOffsetId::PlayerController) => {
+            DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::MemberOffset {
+                    offset: candidate.player_controller_offset,
+                },
+            }
+        }
+        (DiscoveryOutcome::Missing { diagnostic }, _, _) => DiscoveryOutcome::Missing {
+            diagnostic: diagnostic.clone(),
+        },
+        (DiscoveryOutcome::Ambiguous { diagnostic }, _, _) => DiscoveryOutcome::Ambiguous {
+            diagnostic: diagnostic.clone(),
+        },
+        (DiscoveryOutcome::Unsupported { diagnostic }, _, _) => DiscoveryOutcome::Unsupported {
+            diagnostic: diagnostic.clone(),
+        },
+        (DiscoveryOutcome::ReadFailed { diagnostic }, _, _) => DiscoveryOutcome::ReadFailed {
+            diagnostic: diagnostic.clone(),
+        },
+        _ => DiscoveryOutcome::Unsupported {
+            diagnostic: "ownership discovery produced inconsistent internal candidate state".into(),
+        },
+    };
+    let record = |id| RuntimeDiscoveryRecord {
+        id,
+        outcome: outcome_for(id),
+        build: probe.build.clone(),
+        capture_id: probe.capture_id.clone(),
+        accounting,
+        anchors: anchors(ownership_class_name(id)),
+        validations: common_validations.clone(),
+        dependencies: Vec::new(),
+    };
+    WorldOwnershipDiscovery {
+        game_instance: record(RuntimeOffsetId::GameInstance),
+        local_players: record(RuntimeOffsetId::LocalPlayers),
+        player_controller: record(RuntimeOffsetId::PlayerController),
+    }
+}
+
+fn ownership_class_name(id: RuntimeOffsetId) -> &'static str {
+    match id {
+        RuntimeOffsetId::GameInstance => "/Script/Engine.GameInstance",
+        RuntimeOffsetId::LocalPlayers => "/Script/Engine.LocalPlayer",
+        RuntimeOffsetId::PlayerController => "/Script/Engine.PlayerController",
+        _ => "/Script/Engine.World",
+    }
+}
+
+fn unresolved_world_ownership(
+    snapshot: &SdkSnapshot,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+) -> WorldOwnershipDiscovery {
+    let empty = BTreeSet::new();
+    ownership_discovery(
+        &WorldOwnershipProbe {
+            world_address: 0,
+            objects: &ObjectSnapshot::from_entries(Vec::new()),
+            world_class_addresses: &empty,
+            game_instance_class_addresses: &empty,
+            local_player_class_addresses: &empty,
+            player_controller_class_addresses: &empty,
+            world_window: CandidateWindow {
+                start: 0,
+                end_exclusive: 0,
+                alignment: 8,
+            },
+            game_instance_window: CandidateWindow {
+                start: 0,
+                end_exclusive: 0,
+                alignment: 8,
+            },
+            local_player_window: CandidateWindow {
+                start: 0,
+                end_exclusive: 0,
+                alignment: 8,
+            },
+            array_layout_span: 0,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+        },
+        outcome,
+        Vec::new(),
+        0,
+    )
+}
+
+fn runtime_dependency(snapshot: &SdkSnapshot, id: RuntimeOffsetId) -> DiscoveryDependency {
+    DiscoveryDependency {
+        discovery: DiscoveryReference::Runtime(id),
+        build: snapshot.provenance.build.clone(),
+        capture_id: snapshot.provenance.capture_id.clone(),
+    }
+}
+
+fn supported_pointer_window(window: CandidateWindow) -> bool {
+    window.start < window.end_exclusive
+        && window.alignment.is_power_of_two()
+        && window.alignment >= 8
+        && window.end_exclusive - window.start >= 8
+}
+
+fn pointer_offsets(window: CandidateWindow) -> impl Iterator<Item = u32> {
+    let first = align_up(window.start, window.alignment);
+    let end = window.end_exclusive.saturating_sub(8).saturating_add(1);
+    (first..end).step_by(window.alignment as usize)
+}
+
+fn is_exact_instance(
+    objects: &ObjectSnapshot,
+    address: u64,
+    class_addresses: &BTreeSet<u64>,
+) -> bool {
+    is_canonical_user_address(address)
+        && objects
+            .get(address)
+            .is_some_and(|object| class_addresses.contains(&object.class_ptr))
+}
+
+fn retained_outer_chain_reaches(
+    objects: &ObjectSnapshot,
+    address: u64,
+    expected_outer: u64,
+) -> bool {
+    let mut current = address;
+    let mut seen = BTreeSet::new();
+    for _ in 0..128 {
+        if current == expected_outer {
+            return true;
+        }
+        if current == 0 || !seen.insert(current) {
+            return false;
+        }
+        let Some(object) = objects.get(current) else {
+            return false;
+        };
+        current = object.outer_ptr;
+    }
+    false
+}
+
+fn retained_outer_chain_is_acyclic(objects: &ObjectSnapshot, address: u64) -> bool {
+    let mut current = address;
+    let mut seen = BTreeSet::new();
+    for _ in 0..128 {
+        if current == 0 {
+            return true;
+        }
+        if !seen.insert(current) {
+            return false;
+        }
+        let Some(object) = objects.get(current) else {
+            return false;
+        };
+        current = object.outer_ptr;
+    }
+    false
+}
+
+fn read_member_window(
+    memory: &impl MemoryReader,
+    base: u64,
+    window: CandidateWindow,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let address = base
+        .checked_add(window.start as u64)
+        .ok_or_else(|| format!("{label} address overflowed"))?;
+    read_exact(
+        memory,
+        address,
+        (window.end_exclusive - window.start) as usize,
+        label,
+    )
+}
+
+fn read_exact(
+    memory: &impl MemoryReader,
+    address: u64,
+    size: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    match memory.read_bytes(address, size) {
+        Ok(bytes) if bytes.len() == size => Ok(bytes),
+        Ok(bytes) => Err(format!(
+            "{label} at 0x{address:016X} returned {} of {size} bytes",
+            bytes.len()
+        )),
+        Err(error) => Err(format!("read {label} at 0x{address:016X}: {error:#}")),
+    }
+}
+
+fn read_candidate_exact(
+    memory: &impl MemoryReader,
+    address: u64,
+    size: usize,
+    label: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let result = memory.read_outcome(address, size);
+    if result.is_full_success() {
+        return Ok(Some(result.bytes));
+    }
+    match result.outcome {
+        crate::memory::MemoryReadOutcome::Invalid
+        | crate::memory::MemoryReadOutcome::NonResident
+        | crate::memory::MemoryReadOutcome::Partial
+        | crate::memory::MemoryReadOutcome::MappingChanged
+        | crate::memory::MemoryReadOutcome::Failed => Ok(None),
+        crate::memory::MemoryReadOutcome::PageTableReadFailed
+        | crate::memory::MemoryReadOutcome::ProcessUnavailable
+        | crate::memory::MemoryReadOutcome::TransportFailed => {
+            Err(format!("read {label}: {}", result.diagnostic()))
+        }
+        crate::memory::MemoryReadOutcome::Success => Err(format!(
+            "{label} at 0x{address:016X} returned {} of {size} bytes",
+            result.bytes.len()
+        )),
+    }
+}
+
+pub fn captured_class_addresses(
+    snapshot: &SdkSnapshot,
+    objects: &ObjectSnapshot,
+    base_package: &str,
+    base_class: &str,
+) -> anyhow::Result<BTreeSet<u64>> {
+    let base = snapshot
+        .aggregate(&AggregateIdentity {
+            package: base_package.into(),
+            owner_kind: AggregateKind::Class,
+            owner: base_class.into(),
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("SDK Snapshot does not contain exact class {base_package}.{base_class}")
+        })?;
+    let classes = snapshot
+        .aggregates()
+        .filter(|aggregate| aggregate.kind == AggregateKind::Class)
+        .collect::<Vec<_>>();
+    let mut classes_by_cpp_name = BTreeMap::<&str, Vec<_>>::new();
+    for &aggregate in &classes {
+        classes_by_cpp_name
+            .entry(aggregate.cpp_name.as_str())
+            .or_default()
+            .push(aggregate);
+    }
+
+    let mut identities = BTreeSet::new();
+    for &aggregate in &classes {
+        let mut current = Some(aggregate);
+        let mut seen = BTreeSet::new();
+        while let Some(candidate) = current {
+            if !seen.insert((candidate.package.as_str(), candidate.name.as_str())) {
+                anyhow::bail!(
+                    "captured class inheritance contains a cycle while resolving {}.{}",
+                    aggregate.package,
+                    aggregate.name
+                );
+            }
+            if candidate.package == base.package && candidate.name == base.name {
+                identities.insert(format!("/Script/{}.{}", aggregate.package, aggregate.name));
+                break;
+            }
+            let Some(super_cpp) = candidate.super_cpp_name.as_deref() else {
+                current = None;
+                continue;
+            };
+            match classes_by_cpp_name.get(super_cpp).map(Vec::as_slice) {
+                None | Some([]) => current = None,
+                Some([super_candidate]) => current = Some(super_candidate),
+                Some(super_candidates) => anyhow::bail!(
+                    "captured superclass C++ identity {super_cpp} is ambiguous across {} aggregates",
+                    super_candidates.len()
+                ),
+            }
+        }
+    }
+
+    let addresses = retained_class_addresses(&objects.objects, &identities, |object| {
+        objects.full_name(object)
+    })?;
+    if addresses.is_empty() {
+        anyhow::bail!(
+            "retained GObjects Walk contains no class objects for {base_package}.{base_class} or its captured subclasses"
+        );
+    }
+    Ok(addresses)
+}
+
+fn retained_class_addresses<F>(
+    objects: &[crate::objects::ObjectInfo],
+    identities: &BTreeSet<String>,
+    mut exact_identity: F,
+) -> anyhow::Result<BTreeSet<u64>>
+where
+    F: FnMut(&crate::objects::ObjectInfo) -> String,
+{
+    let mut matches = BTreeMap::<String, (u64, usize)>::new();
+    for object in objects {
+        let identity = exact_identity(object);
+        if identities.contains(&identity) {
+            let entry = matches.entry(identity).or_insert((object.addr, 0));
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    let mut addresses = BTreeSet::new();
+    for identity in identities {
+        match matches.get(identity) {
+            None => {}
+            Some((address, 1)) => {
+                addresses.insert(*address);
+            }
+            Some((_, count)) => anyhow::bail!(
+                "retained GObjects Walk contains {count} objects with exact class identity {identity}"
+            ),
+        }
+    }
+    Ok(addresses)
+}
+
+fn unresolved_actor_array(
+    snapshot: &SdkSnapshot,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+) -> RuntimeDiscoveryRecord {
+    RuntimeDiscoveryRecord {
+        id: RuntimeOffsetId::ActorsArray,
+        outcome,
+        build: snapshot.provenance.build.clone(),
+        capture_id: snapshot.provenance.capture_id.clone(),
+        accounting: CandidateAccounting {
+            examined: 0,
+            viable: 0,
+            accepted: 0,
+        },
+        anchors: vec![SemanticAnchor::ExactClassName {
+            full_name: "/Script/Engine.Actor".into(),
+        }],
+        validations: Vec::new(),
+        dependencies: Vec::new(),
+    }
+}
+
+fn unresolved_actor_array_discovery(
+    snapshot: &SdkSnapshot,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+) -> ActorArrayDiscovery {
+    ActorArrayDiscovery {
+        record: unresolved_actor_array(snapshot, outcome),
+        actor_addresses: Vec::new(),
+    }
+}
+
+pub fn discover_actor_array(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    probe: ActorArrayProbe<'_>,
+) -> RuntimeDiscoveryRecord {
+    discover_actor_array_candidate(memory, decrypt, probe).0
+}
+
+fn discover_actor_array_candidate(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    probe: ActorArrayProbe<'_>,
+) -> (RuntimeDiscoveryRecord, Vec<u64>) {
+    let mut examined = 0u32;
+    let mut viable_layouts = BTreeSet::new();
+    let mut read_failure = None;
+    let window_supported = probe.window.start < probe.window.end_exclusive
+        && probe.window.alignment.is_power_of_two()
+        && probe.window.alignment >= 8
+        && probe.window.end_exclusive - probe.window.start >= 16
+        && probe.array_layout_span >= 16
+        && probe.array_layout_span <= 64
+        && probe.array_layout_span % 8 == 0;
+
+    if window_supported && !probe.actor_class_addresses.is_empty() {
+        let first_offset = align_up(probe.window.start, probe.window.alignment);
+        let last_start_exclusive = probe
+            .window
+            .end_exclusive
+            .saturating_sub(16)
+            .saturating_add(1);
+        for offset in (first_offset..last_start_exclusive).step_by(probe.window.alignment as usize)
+        {
+            let Some(header_address) = probe.level_address.checked_add(offset as u64) else {
+                read_failure = Some(format!(
+                    "actor-array header address overflowed at member offset 0x{offset:X}"
+                ));
+                break;
+            };
+            let layout_span = probe
+                .array_layout_span
+                .min(probe.window.end_exclusive - offset)
+                & !7;
+            let header_size = layout_span as usize;
+            let header = match memory.read_bytes(header_address, header_size) {
+                Ok(header) if header.len() == header_size => header,
+                Ok(header) => {
+                    read_failure = Some(format!(
+                        "actor-array layout window at offset 0x{offset:X} returned {} of {header_size} bytes",
+                        header.len(),
+                    ));
+                    break;
+                }
+                Err(error) => {
+                    read_failure = Some(format!(
+                        "actor-array header read failed at offset 0x{offset:X}: {error:#}"
+                    ));
+                    break;
+                }
+            };
+            for (data_member_offset, count_member_offset, capacity_member_offset) in
+                array_layout_candidates(layout_span)
+            {
+                let raw_data = read_u64(&header, data_member_offset as usize);
+                let count = read_u32(&header, count_member_offset as usize);
+                let capacity = read_u32(&header, capacity_member_offset as usize);
+                for (data_recipe, data) in pointer_decodings(decrypt, raw_data) {
+                    if !is_canonical_user_address(data)
+                        || count == 0
+                        || count > capacity
+                        || capacity > MAX_RUNTIME_ARRAY_ELEMENTS
+                    {
+                        examined = examined.saturating_add(1);
+                        continue;
+                    }
+                    let Some(byte_count) = (count as usize).checked_mul(8) else {
+                        continue;
+                    };
+                    let elements = match read_candidate_exact(
+                        memory,
+                        data,
+                        byte_count,
+                        &format!(
+                            "actor-array elements for field 0x{offset:X} layout data=0x{data_member_offset:X}, count=0x{count_member_offset:X}, capacity=0x{capacity_member_offset:X}"
+                        ),
+                    ) {
+                        Ok(Some(elements)) => elements,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            read_failure = Some(error);
+                            break;
+                        }
+                    };
+                    let raw_elements = elements
+                        .chunks_exact(8)
+                        .map(|bytes| {
+                            u64::from_le_bytes(bytes.try_into().expect("exact qword chunk"))
+                        })
+                        .collect::<Vec<_>>();
+                    for (element_recipe, pointers) in
+                        pointer_cohort_decodings(decrypt, &raw_elements)
+                    {
+                        examined = examined.saturating_add(1);
+                        let all_are_captured_actors = pointers.iter().all(|pointer| {
+                            is_canonical_user_address(*pointer)
+                                && probe.objects.get(*pointer).is_some_and(|object| {
+                                    probe.actor_class_addresses.contains(&object.class_ptr)
+                                })
+                        });
+                        if all_are_captured_actors {
+                            viable_layouts.insert(ActorArrayCandidate {
+                                field_offset: offset,
+                                data_member_offset,
+                                data_recipe,
+                                count_member_offset,
+                                capacity_member_offset,
+                                element_recipe,
+                                count,
+                                actor_addresses: pointers,
+                            });
+                        }
+                    }
+                    if read_failure.is_some() {
+                        break;
+                    }
+                }
+                if read_failure.is_some() {
+                    break;
+                }
+            }
+            if read_failure.is_some() {
+                break;
+            }
+        }
+    }
+
+    let viable = viable_layouts.len().try_into().unwrap_or(u32::MAX);
+    let (outcome, accepted, validations) = if !window_supported {
+        (
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "actor-array field window must be nonempty with power-of-two alignment of at least eight bytes, and its array-layout span must be an eight-byte-aligned value from 16 through 64".into(),
+            },
+            0,
+            Vec::new(),
+        )
+    } else if probe.actor_class_addresses.is_empty() {
+        (
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "actor-array discovery requires at least one exact captured Actor class identity".into(),
+            },
+            0,
+            Vec::new(),
+        )
+    } else if let Some(diagnostic) = read_failure {
+        (DiscoveryOutcome::ReadFailed { diagnostic }, 0, Vec::new())
+    } else if viable_layouts.is_empty() {
+        (
+            DiscoveryOutcome::Missing {
+                diagnostic: format!(
+                    "no bounded ULevel field formed a readable TArray of exact captured Actor instances across {examined} candidates"
+                ),
+            },
+            0,
+            Vec::new(),
+        )
+    } else if viable_layouts.len() > 1 {
+        (
+            DiscoveryOutcome::Ambiguous {
+                diagnostic: format!(
+                    "{} bounded ULevel field/layout/pointer-recipe candidates formed readable TArrays of exact captured Actor instances: {}",
+                    viable_layouts.len(),
+                    viable_layouts
+                        .iter()
+                        .map(|candidate| format!(
+                            "field=0x{:X}/data=0x{:X}({:?})/count=0x{:X}/capacity=0x{:X}/elements={:?}",
+                            candidate.field_offset,
+                            candidate.data_member_offset,
+                            candidate.data_recipe,
+                            candidate.count_member_offset,
+                            candidate.capacity_member_offset,
+                            candidate.element_recipe,
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            },
+            0,
+            Vec::new(),
+        )
+    } else {
+        let candidate = viable_layouts
+            .first()
+            .expect("one viable Actor-array candidate")
+            .clone();
+        (
+            DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::ActorArrayPath {
+                    level_to_container_offset: 0,
+                    array_field_offset: candidate.field_offset,
+                    data_member_offset: candidate.data_member_offset,
+                    count_member_offset: candidate.count_member_offset,
+                    capacity_member_offset: candidate.capacity_member_offset,
+                },
+            },
+            1,
+            vec![
+                ValidationEvidence {
+                    predicate: ValidationPredicate::CanonicalPointer,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: format!(
+                        "selected TArray data storage at relative member 0x{:X} decoded through one current-invocation recipe to a canonical user pointer",
+                        candidate.data_member_offset
+                    ),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::BoundedCount,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: format!(
+                        "selected TArray count {} at relative member 0x{:X} is positive, does not exceed capacity at relative member 0x{:X}, and is within the runtime bound",
+                        candidate.count,
+                        candidate.count_member_offset,
+                        candidate.capacity_member_offset
+                    ),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::ExactClassMembership,
+                    sample_count: candidate.count,
+                    passed_count: candidate.count,
+                    detail: "every selected TArray element decodes through one current-invocation recipe to a retained object whose exact captured class identity belongs to the Actor class set".into(),
+                },
+            ],
+        )
+    };
+
+    let actor_addresses = viable_layouts
+        .first()
+        .filter(|_| accepted == 1)
+        .map(|candidate| candidate.actor_addresses.clone())
+        .unwrap_or_default();
+    (RuntimeDiscoveryRecord {
+        id: RuntimeOffsetId::ActorsArray,
+        outcome,
+        build: probe.build,
+        capture_id: probe.capture_id,
+        accounting: CandidateAccounting {
+            examined,
+            viable,
+            accepted,
+        },
+        anchors: vec![
+            SemanticAnchor::ExactClassName {
+                full_name: "/Script/Engine.Actor".into(),
+            },
+            SemanticAnchor::RuntimeValueInvariant {
+                description: "bounded ULevel member is a TArray whose elements resolve through the retained GObjects Walk to exact Actor-class identities".into(),
+            },
+        ],
+        validations,
+        dependencies: Vec::new(),
+    }, actor_addresses)
+}
+
+fn align_up(value: u32, alignment: u32) -> u32 {
+    value
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
+        .unwrap_or(u32::MAX)
+}
+
+fn array_layout_candidates(span: u32) -> Vec<(u32, u32, u32)> {
+    let mut candidates = Vec::new();
+    for data in (0..=span - 8).step_by(8) {
+        for count in (0..=span - 4).step_by(4) {
+            for capacity in ((count + 4)..=span - 4).step_by(4) {
+                let data_end = data + 8;
+                let count_end = count + 4;
+                let capacity_end = capacity + 4;
+                let overlaps = data < count_end && count < data_end
+                    || data < capacity_end && capacity < data_end;
+                if overlaps || data.min(count).min(capacity) != 0 {
+                    continue;
+                }
+                candidates.push((data, count, capacity));
+            }
+        }
+    }
+    candidates
+}
+
+fn is_canonical_user_address(address: u64) -> bool {
+    (MIN_CANONICAL_USER_ADDRESS..=MAX_CANONICAL_USER_ADDRESS).contains(&address)
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("bounded u32"))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("bounded u64"))
+}
+
+fn read_float3(bytes: &[u8], offset: usize) -> [f32; 3] {
+    [
+        f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("bounded float")),
+        f32::from_le_bytes(
+            bytes[offset + 4..offset + 8]
+                .try_into()
+                .expect("bounded float"),
+        ),
+        f32::from_le_bytes(
+            bytes[offset + 8..offset + 12]
+                .try_into()
+                .expect("bounded float"),
+        ),
+    ]
+}
+
+fn read_float4(bytes: &[u8], offset: usize) -> [f32; 4] {
+    [
+        f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("bounded float")),
+        f32::from_le_bytes(
+            bytes[offset + 4..offset + 8]
+                .try_into()
+                .expect("bounded float"),
+        ),
+        f32::from_le_bytes(
+            bytes[offset + 8..offset + 12]
+                .try_into()
+                .expect("bounded float"),
+        ),
+        f32::from_le_bytes(
+            bytes[offset + 12..offset + 16]
+                .try_into()
+                .expect("bounded float"),
+        ),
+    ]
+}
+
+fn vectors_agree(left: [f32; 3], right: [f32; 3]) -> bool {
+    left.into_iter()
+        .zip(right)
+        .all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
+fn nondegenerate_quaternion(rotation: [f32; 4]) -> bool {
+    rotation.into_iter().map(|value| value * value).sum::<f32>() > f32::EPSILON
+}
+
+fn nondegenerate_scale(scale: [f32; 3]) -> bool {
+    scale.into_iter().any(|value| value.abs() > f32::EPSILON)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::ModuleIdentity;
+    use crate::memory::FakeMemory;
+    use crate::objects::ObjectInfo;
+    use crate::sdk_snapshot::{
+        NormalizedType, SDK_INDEX_SCHEMA_VERSION, SdkAggregate, SdkPackage, SdkProperty,
+        SdkProvenance,
+    };
+    use std::collections::BTreeMap;
+
+    struct IdentityDecrypt;
+
+    impl PointerDecrypt for IdentityDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            value
+        }
+    }
+
+    const TEST_POINTER_MASK: u64 = 0xA5A5_A5A5_A5A5_A5A5;
+
+    struct TestPointerDecrypt;
+
+    impl PointerDecrypt for TestPointerDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            value ^ TEST_POINTER_MASK
+        }
+    }
+
+    struct AmbiguousPointerDecrypt {
+        raw: u64,
+        decoded: u64,
+    }
+
+    impl PointerDecrypt for AmbiguousPointerDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            if value == self.raw {
+                self.decoded
+            } else {
+                value
+            }
+        }
+    }
+
+    fn encrypt_test_pointer(value: u64) -> u64 {
+        value ^ TEST_POINTER_MASK
+    }
+
+    fn object(addr: u64, class_ptr: u64, name: &str) -> ObjectInfo {
+        ObjectInfo {
+            addr,
+            index: (addr >> 4) as i32,
+            class_ptr,
+            name: name.into(),
+            outer_ptr: 0,
+            field_next: 0,
+        }
+    }
+
+    fn provenance() -> (BuildIdentity, CaptureId) {
+        (
+            BuildIdentity {
+                game_version: "fixture".into(),
+                module: ModuleIdentity {
+                    timestamp: 1,
+                    image_size: 0x1000,
+                },
+            },
+            CaptureId::new("capture-actor-array").unwrap(),
+        )
+    }
+
+    fn actor_fixture(field_offset: u32) -> (FakeMemory, ObjectSnapshot, BTreeSet<u64>, u64) {
+        let actor_class = 0x1_1000;
+        let level = 0x1_2000;
+        let actor_a = 0x1_3000;
+        let actor_b = 0x1_4000;
+        let array_data = 0x1_5000;
+        let objects = ObjectSnapshot::from_objects(vec![
+            object(actor_class, 0, "Actor"),
+            object(actor_a, actor_class, "ActorA"),
+            object(actor_b, actor_class, "ActorB"),
+        ]);
+        let actor_classes = BTreeSet::from([actor_class]);
+        let mut memory = FakeMemory::new();
+        memory.write(level + 0x20, &[0; 0x70]);
+        memory.write_u64(level + field_offset as u64, array_data);
+        memory.write_u32(level + field_offset as u64 + 8, 2);
+        memory.write_u32(level + field_offset as u64 + 12, 2);
+        memory.write_u64(array_data, actor_a);
+        memory.write_u64(array_data + 8, actor_b);
+        (memory, objects, actor_classes, level)
+    }
+
+    fn aggregate(
+        name: &str,
+        cpp_name: &str,
+        super_cpp_name: Option<&str>,
+        super_size: u32,
+        size: u32,
+        properties: Vec<SdkProperty>,
+    ) -> SdkAggregate {
+        SdkAggregate {
+            kind: AggregateKind::Class,
+            package: "Engine".into(),
+            name: name.into(),
+            cpp_name: cpp_name.into(),
+            super_cpp_name: super_cpp_name.map(str::to_owned),
+            super_size,
+            size,
+            alignment: 8,
+            properties,
+            functions: Vec::new(),
+        }
+    }
+
+    fn property(name: &str, offset: u32) -> SdkProperty {
+        SdkProperty {
+            name: name.into(),
+            cpp_type: "class ULevel*".into(),
+            offset,
+            element_size: 8,
+            array_dim: 1,
+            size: 8,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType::default(),
+        }
+    }
+
+    fn typed_property(
+        name: &str,
+        cpp_type: &str,
+        offset: u32,
+        size: u32,
+        boundary: BoundaryKind,
+        target: Option<AggregateIdentity>,
+    ) -> SdkProperty {
+        SdkProperty {
+            name: name.into(),
+            cpp_type: cpp_type.into(),
+            offset,
+            element_size: size,
+            array_dim: 1,
+            size,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType { boundary, target },
+        }
+    }
+
+    struct OwnershipFixture {
+        memory: FakeMemory,
+        objects: ObjectSnapshot,
+        world_classes: BTreeSet<u64>,
+        game_instance_classes: BTreeSet<u64>,
+        local_player_classes: BTreeSet<u64>,
+        player_controller_classes: BTreeSet<u64>,
+        world: u64,
+        game_instance: u64,
+        local_players: [u64; 2],
+        array_data: u64,
+    }
+
+    fn object_with_outer(addr: u64, class_ptr: u64, name: &str, outer_ptr: u64) -> ObjectInfo {
+        ObjectInfo {
+            outer_ptr,
+            ..object(addr, class_ptr, name)
+        }
+    }
+
+    struct TransformFixture {
+        memory: FakeMemory,
+        objects: ObjectSnapshot,
+        actor_classes: BTreeSet<u64>,
+        scene_component_classes: BTreeSet<u64>,
+        samples: Vec<(u64, u64)>,
+    }
+
+    fn write_float3(memory: &mut FakeMemory, address: u64, value: [f32; 3]) {
+        for (index, value) in value.into_iter().enumerate() {
+            memory.write(address + (index * 4) as u64, &value.to_le_bytes());
+        }
+    }
+
+    fn write_float4(memory: &mut FakeMemory, address: u64, value: [f32; 4]) {
+        for (index, value) in value.into_iter().enumerate() {
+            memory.write(address + (index * 4) as u64, &value.to_le_bytes());
+        }
+    }
+
+    fn write_transform(
+        memory: &mut FakeMemory,
+        component: u64,
+        transform_offset: u32,
+        rotation_member_offset: u32,
+        translation_member_offset: u32,
+        scale_member_offset: u32,
+        location: [f32; 3],
+    ) {
+        write_float4(
+            memory,
+            component + transform_offset as u64 + rotation_member_offset as u64,
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        write_float3(
+            memory,
+            component + transform_offset as u64 + translation_member_offset as u64,
+            location,
+        );
+        write_float3(
+            memory,
+            component + transform_offset as u64 + scale_member_offset as u64,
+            [1.0, 1.0, 1.0],
+        );
+    }
+
+    fn transform_fixture(
+        transform_offset: u32,
+        translation_member_offset: u32,
+        reflected_location_offset: u32,
+    ) -> TransformFixture {
+        let actor_class = 0x1_1000;
+        let scene_component_class = 0x1_2000;
+        let actors = [0x2_0000, 0x2_1000, 0x2_2000];
+        let components = [0x3_0000, 0x3_1000, 0x3_2000];
+        let locations = [
+            [125.5, -4.25, 1.0],
+            [-62.0, 18.75, 44.0],
+            [7.5, 90.0, -13.25],
+        ];
+        let mut retained = vec![
+            object(actor_class, 0, "Actor"),
+            object(scene_component_class, 0, "SceneComponent"),
+        ];
+        for index in 0..actors.len() {
+            retained.push(object(actors[index], actor_class, "FixtureActor"));
+            retained.push(object_with_outer(
+                components[index],
+                scene_component_class,
+                "FixtureRootComponent",
+                actors[index],
+            ));
+        }
+        let mut memory = FakeMemory::new();
+        for index in 0..components.len() {
+            memory.write(components[index], &[0; 0x180]);
+            write_transform(
+                &mut memory,
+                components[index],
+                transform_offset,
+                0,
+                translation_member_offset,
+                32,
+                locations[index],
+            );
+            write_float3(
+                &mut memory,
+                components[index] + reflected_location_offset as u64,
+                locations[index],
+            );
+        }
+        TransformFixture {
+            memory,
+            objects: ObjectSnapshot::from_objects(retained),
+            actor_classes: BTreeSet::from([actor_class]),
+            scene_component_classes: BTreeSet::from([scene_component_class]),
+            samples: actors.into_iter().zip(components).collect(),
+        }
+    }
+
+    fn discover_fixture_transform(fixture: &TransformFixture) -> ComponentTransformDiscovery {
+        let (build, capture_id) = provenance();
+        discover_component_transform(
+            &fixture.memory,
+            ComponentTransformProbe {
+                samples: &fixture.samples,
+                objects: &fixture.objects,
+                actor_class_addresses: &fixture.actor_classes,
+                scene_component_class_addresses: &fixture.scene_component_classes,
+                component_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x180,
+                    alignment: 16,
+                },
+                reflected_location_offsets: &[0x140],
+                transform_size: 48,
+                transform_alignment: 16,
+                transform_rotation_member_offset: 0,
+                transform_translation_member_offset: 16,
+                transform_scale_member_offset: 32,
+                build,
+                capture_id,
+            },
+        )
+    }
+
+    struct VelocityFixture {
+        first: FakeMemory,
+        second: FakeMemory,
+        objects: ObjectSnapshot,
+        actor_classes: BTreeSet<u64>,
+        scene_component_classes: BTreeSet<u64>,
+        samples: Vec<ActorComponentPair>,
+    }
+
+    fn velocity_fixture(velocity_offset: u32) -> VelocityFixture {
+        let actor_class = 0x1_1000;
+        let scene_component_class = 0x1_2000;
+        let actors = [0x2_0000, 0x2_1000, 0x2_2000];
+        let components = [0x3_0000, 0x3_1000, 0x3_2000];
+        let first_locations = [[10.0, 20.0, 30.0], [-4.0, 8.0, 12.0], [5.0, 6.0, 7.0]];
+        let second_locations = [[20.0, 20.0, 30.0], [-4.0, 28.0, 12.0], [5.0, 6.0, 7.0]];
+        let velocities = [[10.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 0.0]];
+        let mut retained = vec![
+            object(actor_class, 0, "Actor"),
+            object(scene_component_class, 0, "SceneComponent"),
+        ];
+        let mut first = FakeMemory::new();
+        let mut second = FakeMemory::new();
+        for index in 0..components.len() {
+            retained.push(object(actors[index], actor_class, "FixtureActor"));
+            retained.push(object_with_outer(
+                components[index],
+                scene_component_class,
+                "FixtureRootComponent",
+                actors[index],
+            ));
+            first.write(components[index], &[0; 0x180]);
+            second.write(components[index], &[0; 0x180]);
+            first.write_u64(actors[index] + 0x40, components[index]);
+            second.write_u64(actors[index] + 0x40, components[index]);
+            write_float3(&mut first, components[index] + 0x90, first_locations[index]);
+            write_float3(
+                &mut second,
+                components[index] + 0x90,
+                second_locations[index],
+            );
+            write_float3(
+                &mut first,
+                components[index] + velocity_offset as u64,
+                velocities[index],
+            );
+            write_float3(
+                &mut second,
+                components[index] + velocity_offset as u64,
+                velocities[index],
+            );
+        }
+        VelocityFixture {
+            first,
+            second,
+            objects: ObjectSnapshot::from_objects(retained),
+            actor_classes: BTreeSet::from([actor_class]),
+            scene_component_classes: BTreeSet::from([scene_component_class]),
+            samples: actors
+                .into_iter()
+                .zip(components)
+                .map(|(actor_address, component_address)| ActorComponentPair {
+                    actor_address,
+                    component_address,
+                })
+                .collect(),
+        }
+    }
+
+    fn discover_fixture_velocity(
+        fixture: &VelocityFixture,
+        elapsed_nanos: u64,
+    ) -> RuntimeDiscoveryRecord {
+        let (build, capture_id) = provenance();
+        discover_component_velocity(
+            &fixture.first,
+            &fixture.second,
+            ComponentVelocityProbe {
+                samples: &fixture.samples,
+                objects: &fixture.objects,
+                actor_class_addresses: &fixture.actor_classes,
+                scene_component_class_addresses: &fixture.scene_component_classes,
+                root_component_offset: 0x40,
+                root_component_storage_size: 8,
+                component_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x180,
+                    alignment: 4,
+                },
+                transform_offset: 0x80,
+                translation_member_offset: 0x10,
+                elapsed_nanos,
+                build,
+                capture_id,
+            },
+        )
+    }
+
+    fn ownership_fixture(
+        game_instance_offset: u32,
+        local_players_offset: u32,
+        player_controller_offset: u32,
+    ) -> OwnershipFixture {
+        let world_class = 0x1_1000;
+        let game_instance_class = 0x1_2000;
+        let local_player_class = 0x1_3000;
+        let player_controller_class = 0x1_4000;
+        let world = 0x2_0000;
+        let game_instance = 0x2_1000;
+        let local_players = [0x2_2000, 0x2_3000];
+        let controllers = [0x2_4000, 0x2_5000];
+        let array_data = 0x3_0000;
+        let objects = ObjectSnapshot::from_objects(vec![
+            object(world_class, 0, "World"),
+            object(game_instance_class, 0, "GameInstance"),
+            object(local_player_class, 0, "LocalPlayer"),
+            object(player_controller_class, 0, "PlayerController"),
+            object(world, world_class, "FixtureWorld"),
+            object_with_outer(
+                game_instance,
+                game_instance_class,
+                "FixtureGameInstance",
+                world,
+            ),
+            object_with_outer(
+                local_players[0],
+                local_player_class,
+                "FixtureLocalPlayerA",
+                game_instance,
+            ),
+            object_with_outer(
+                local_players[1],
+                local_player_class,
+                "FixtureLocalPlayerB",
+                game_instance,
+            ),
+            object_with_outer(
+                controllers[0],
+                player_controller_class,
+                "FixtureControllerA",
+                world,
+            ),
+            object_with_outer(
+                controllers[1],
+                player_controller_class,
+                "FixtureControllerB",
+                world,
+            ),
+        ]);
+        let mut memory = FakeMemory::new();
+        memory.write(world, &[0; 0x80]);
+        memory.write(game_instance, &[0; 0x80]);
+        for local_player in local_players {
+            memory.write(local_player, &[0; 0x80]);
+        }
+        memory.write_u64(world + game_instance_offset as u64, game_instance);
+        memory.write_u64(game_instance + local_players_offset as u64, array_data);
+        memory.write_u32(game_instance + local_players_offset as u64 + 8, 2);
+        memory.write_u32(game_instance + local_players_offset as u64 + 12, 2);
+        memory.write_u64(array_data, local_players[0]);
+        memory.write_u64(array_data + 8, local_players[1]);
+        memory.write_u64(
+            local_players[0] + player_controller_offset as u64,
+            controllers[0],
+        );
+        memory.write_u64(
+            local_players[1] + player_controller_offset as u64,
+            controllers[1],
+        );
+        OwnershipFixture {
+            memory,
+            objects,
+            world_classes: BTreeSet::from([world_class]),
+            game_instance_classes: BTreeSet::from([game_instance_class]),
+            local_player_classes: BTreeSet::from([local_player_class]),
+            player_controller_classes: BTreeSet::from([player_controller_class]),
+            world,
+            game_instance,
+            local_players,
+            array_data,
+        }
+    }
+
+    fn discover_fixture_ownership(fixture: &OwnershipFixture) -> WorldOwnershipDiscovery {
+        let (build, capture_id) = provenance();
+        discover_world_ownership(
+            &fixture.memory,
+            &IdentityDecrypt,
+            WorldOwnershipProbe {
+                world_address: fixture.world,
+                objects: &fixture.objects,
+                world_class_addresses: &fixture.world_classes,
+                game_instance_class_addresses: &fixture.game_instance_classes,
+                local_player_class_addresses: &fixture.local_player_classes,
+                player_controller_class_addresses: &fixture.player_controller_classes,
+                world_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                game_instance_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                local_player_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                array_layout_span: 32,
+                build,
+                capture_id,
+            },
+        )
+    }
+
+    #[test]
+    fn actor_array_discovers_the_unique_bounded_tarray_of_captured_actor_instances() {
+        let (memory, objects, actor_classes, level) = actor_fixture(0x38);
+        let (build, capture_id) = provenance();
+
+        let record = discover_actor_array(
+            &memory,
+            &IdentityDecrypt,
+            ActorArrayProbe {
+                level_address: level,
+                objects: &objects,
+                actor_class_addresses: &actor_classes,
+                window: CandidateWindow {
+                    start: 0x20,
+                    end_exclusive: 0x60,
+                    alignment: 8,
+                },
+                array_layout_span: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        assert_eq!(
+            record.outcome,
+            DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::ActorArrayPath {
+                    level_to_container_offset: 0,
+                    array_field_offset: 0x38,
+                    data_member_offset: 0,
+                    count_member_offset: 8,
+                    capacity_member_offset: 12,
+                }
+            }
+        );
+        assert_eq!(record.accounting.viable, 1);
+        assert_eq!(record.accounting.accepted, 1);
+        assert!(record.accounting.examined > 0);
+    }
+
+    #[test]
+    fn actor_array_discovers_encrypted_data_with_raw_actor_elements() {
+        let (mut memory, objects, actor_classes, level) = actor_fixture(0x38);
+        memory.write_u64(level + 0x38, encrypt_test_pointer(0x1_5000));
+        let (build, capture_id) = provenance();
+
+        let record = discover_actor_array(
+            &memory,
+            &TestPointerDecrypt,
+            ActorArrayProbe {
+                level_address: level,
+                objects: &objects,
+                actor_class_addresses: &actor_classes,
+                window: CandidateWindow {
+                    start: 0x20,
+                    end_exclusive: 0x60,
+                    alignment: 8,
+                },
+                array_layout_span: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        assert_eq!(
+            record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0,
+                array_field_offset: 0x38,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(record.accounting.viable, 1);
+        assert_eq!(record.accounting.accepted, 1);
+    }
+
+    #[test]
+    fn actor_array_discovers_raw_data_with_encrypted_actor_elements() {
+        let (mut memory, objects, actor_classes, level) = actor_fixture(0x38);
+        memory.write_u64(0x1_5000, encrypt_test_pointer(0x1_3000));
+        memory.write_u64(0x1_5008, encrypt_test_pointer(0x1_4000));
+        let (build, capture_id) = provenance();
+
+        let record = discover_actor_array(
+            &memory,
+            &TestPointerDecrypt,
+            ActorArrayProbe {
+                level_address: level,
+                objects: &objects,
+                actor_class_addresses: &actor_classes,
+                window: CandidateWindow {
+                    start: 0x20,
+                    end_exclusive: 0x60,
+                    alignment: 8,
+                },
+                array_layout_span: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        assert_eq!(
+            record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0,
+                array_field_offset: 0x38,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(record.accounting.viable, 1);
+        assert_eq!(record.accounting.accepted, 1);
+    }
+
+    #[test]
+    fn actor_array_omits_a_value_when_no_candidate_has_actor_semantics() {
+        let actor_class = 0x1_1000;
+        let level = 0x1_2000;
+        let objects = ObjectSnapshot::from_objects(vec![object(actor_class, 0, "Actor")]);
+        let actor_classes = BTreeSet::from([actor_class]);
+        let mut memory = FakeMemory::new();
+        memory.write(level + 0x20, &[0; 0x40]);
+        let (build, capture_id) = provenance();
+
+        let record = discover_actor_array(
+            &memory,
+            &IdentityDecrypt,
+            ActorArrayProbe {
+                level_address: level,
+                objects: &objects,
+                actor_class_addresses: &actor_classes,
+                window: CandidateWindow {
+                    start: 0x20,
+                    end_exclusive: 0x50,
+                    alignment: 8,
+                },
+                array_layout_span: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        assert_eq!(record.accounting.viable, 0);
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn actor_array_keeps_duplicate_semantic_arrays_ambiguous_even_when_they_share_storage() {
+        let (mut memory, objects, actor_classes, level) = actor_fixture(0x38);
+        memory.write_u64(level + 0x58, 0x1_5000);
+        memory.write_u32(level + 0x60, 2);
+        memory.write_u32(level + 0x64, 2);
+        let (build, capture_id) = provenance();
+
+        let record = discover_actor_array(
+            &memory,
+            &IdentityDecrypt,
+            ActorArrayProbe {
+                level_address: level,
+                objects: &objects,
+                actor_class_addresses: &actor_classes,
+                window: CandidateWindow {
+                    start: 0x20,
+                    end_exclusive: 0x70,
+                    alignment: 8,
+                },
+                array_layout_span: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Ambiguous { .. }));
+        assert_eq!(record.accounting.viable, 2);
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn actor_array_reports_read_failed_instead_of_selecting_from_incomplete_memory() {
+        let actor_class = 0x1_1000;
+        let objects = ObjectSnapshot::from_objects(vec![object(actor_class, 0, "Actor")]);
+        let actor_classes = BTreeSet::from([actor_class]);
+        let (build, capture_id) = provenance();
+
+        let record = discover_actor_array(
+            &FakeMemory::new(),
+            &IdentityDecrypt,
+            ActorArrayProbe {
+                level_address: 0x1_2000,
+                objects: &objects,
+                actor_class_addresses: &actor_classes,
+                window: CandidateWindow {
+                    start: 0x20,
+                    end_exclusive: 0x30,
+                    alignment: 8,
+                },
+                array_layout_span: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        assert!(matches!(
+            record.outcome,
+            DiscoveryOutcome::ReadFailed { .. }
+        ));
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn actor_array_discovery_follows_member_relocation_without_an_oracle_input() {
+        for expected_offset in [0x30, 0x68] {
+            let (memory, objects, actor_classes, level) = actor_fixture(expected_offset);
+            let (build, capture_id) = provenance();
+            let record = discover_actor_array(
+                &memory,
+                &IdentityDecrypt,
+                ActorArrayProbe {
+                    level_address: level,
+                    objects: &objects,
+                    actor_class_addresses: &actor_classes,
+                    window: CandidateWindow {
+                        start: 0x20,
+                        end_exclusive: 0x80,
+                        alignment: 8,
+                    },
+                    array_layout_span: 16,
+                    build,
+                    capture_id,
+                },
+            );
+
+            assert_eq!(
+                record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                    level_to_container_offset: 0,
+                    array_field_offset: expected_offset,
+                    data_member_offset: 0,
+                    count_member_offset: 8,
+                    capacity_member_offset: 12,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn old_direct_level_actor_array_is_rejected_as_an_incompatible_path() {
+        let package = object(0x1_0000, 0, "/Script/Engine");
+        let world_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_1000, 0, "World")
+        };
+        let level_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_2000, 0, "Level")
+        };
+        let actor_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_3000, 0, "Actor")
+        };
+        let derived_actor_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_4000, 0, "FixtureActor")
+        };
+        let world = object(0x2_0000, world_class.addr, "FixtureWorld");
+        let level = object(0x2_1000, level_class.addr, "FixtureLevel");
+        let actor_a = object(0x2_2000, derived_actor_class.addr, "ActorA");
+        let actor_b = object(0x2_3000, derived_actor_class.addr, "ActorB");
+        let objects = ObjectSnapshot::from_objects(vec![
+            package,
+            world_class,
+            level_class,
+            actor_class,
+            derived_actor_class,
+            world.clone(),
+            level.clone(),
+            actor_a.clone(),
+            actor_b.clone(),
+        ]);
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate(
+                            "World",
+                            "UWorld",
+                            None,
+                            0x20,
+                            0x80,
+                            vec![property("CurrentLevel", 0x28)],
+                        ),
+                        aggregate("Level", "ULevel", None, 0x20, 0xA0, Vec::new()),
+                        aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                        aggregate(
+                            "FixtureActor",
+                            "AFixtureActor",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                    ],
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+        };
+        let mut memory = FakeMemory::new();
+        memory.write_u64(world.addr + 0x28, level.addr);
+        memory.write(level.addr + 0x20, &[0; 0x80]);
+        memory.write_u64(level.addr + 0x48, 0x3_0000);
+        memory.write_u32(level.addr + 0x50, 2);
+        memory.write_u32(level.addr + 0x54, 3);
+        memory.write_u64(0x3_0000, actor_a.addr);
+        memory.write_u64(0x3_0008, actor_b.addr);
+
+        let record = discover_actor_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+        );
+
+        assert!(matches!(
+            record.record.outcome,
+            DiscoveryOutcome::Missing { .. }
+        ));
+        assert!(record.actor_addresses.is_empty());
+    }
+
+    #[test]
+    fn actor_container_path_uses_reflection_and_returns_the_selected_actor_cohort() {
+        let package = object(0x1_0000, 0, "/Script/Engine");
+        let class_object = |addr, name| ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(addr, 0, name)
+        };
+        let world_class = class_object(0x1_1000, "World");
+        let level_class = class_object(0x1_2000, "Level");
+        let actor_class = class_object(0x1_3000, "Actor");
+        let derived_actor_class = class_object(0x1_4000, "FixtureActor");
+        let cluster_class = class_object(0x1_5000, "ActorCluster");
+        let world = object(0x2_0000, world_class.addr, "FixtureWorld");
+        let level = object(0x2_1000, level_class.addr, "FixtureLevel");
+        let cluster = ObjectInfo {
+            outer_ptr: level.addr,
+            ..object(0x2_1800, cluster_class.addr, "RuntimeActorCluster")
+        };
+        let actor_a = object(0x2_2000, derived_actor_class.addr, "ActorA");
+        let actor_b = object(0x2_3000, derived_actor_class.addr, "ActorB");
+        let objects = ObjectSnapshot::from_objects(vec![
+            package,
+            world_class,
+            level_class,
+            actor_class,
+            derived_actor_class,
+            cluster_class,
+            world.clone(),
+            level.clone(),
+            cluster.clone(),
+            actor_a.clone(),
+            actor_b.clone(),
+        ]);
+        let identity = |owner: &str| AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: owner.into(),
+        };
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate(
+                            "World",
+                            "UWorld",
+                            None,
+                            0x20,
+                            0x80,
+                            vec![property("CurrentLevel", 0x28)],
+                        ),
+                        aggregate(
+                            "Level",
+                            "ULevel",
+                            None,
+                            0x20,
+                            0x80,
+                            vec![typed_property(
+                                "RuntimeBucket",
+                                "UActorCluster*",
+                                0x40,
+                                8,
+                                BoundaryKind::UObjectReference,
+                                Some(identity("ActorCluster")),
+                            )],
+                        ),
+                        aggregate(
+                            "ActorCluster",
+                            "UActorCluster",
+                            None,
+                            0x20,
+                            0x60,
+                            vec![typed_property(
+                                "LiveEntries",
+                                "TArray<AActor*>",
+                                0x18,
+                                16,
+                                BoundaryKind::Array,
+                                Some(identity("Actor")),
+                            )],
+                        ),
+                        aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                        aggregate(
+                            "FixtureActor",
+                            "AFixtureActor",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                    ],
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+        };
+        let mut memory = FakeMemory::new();
+        memory.write_u64(world.addr + 0x28, level.addr);
+        memory.write(level.addr + 0x20, &[0; 0x60]);
+        memory.write_u64(level.addr + 0x40, cluster.addr);
+        memory.write(cluster.addr + 0x18, &[0; 16]);
+        memory.write_u64(cluster.addr + 0x18, 0x3_0000);
+        memory.write_u32(cluster.addr + 0x20, 2);
+        memory.write_u32(cluster.addr + 0x24, 2);
+        memory.write_u64(0x3_0000, actor_a.addr);
+        memory.write_u64(0x3_0008, actor_b.addr);
+
+        let discovery = discover_actor_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+        );
+
+        assert_eq!(
+            discovery.record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0x40,
+                array_field_offset: 0x18,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(discovery.actor_addresses, vec![actor_a.addr, actor_b.addr]);
+        assert_eq!(discovery.record.dependencies.len(), 4);
+    }
+
+    #[test]
+    fn ownership_chain_discovers_mixed_pointer_recipes_without_reverse_outer_ownership() {
+        let mut fixture = ownership_fixture(0x38, 0x48, 0x58);
+        let world = fixture.world;
+        let game_instance = fixture.game_instance;
+        let local_players = fixture.local_players;
+        fixture
+            .memory
+            .write_u64(world + 0x38, encrypt_test_pointer(game_instance));
+        fixture.memory.write_u64(
+            fixture.game_instance + 0x48,
+            encrypt_test_pointer(fixture.array_data),
+        );
+        fixture
+            .memory
+            .write_u64(fixture.array_data, encrypt_test_pointer(local_players[0]));
+        fixture.memory.write_u64(
+            fixture.array_data + 8,
+            encrypt_test_pointer(local_players[1]),
+        );
+        fixture
+            .memory
+            .write_u64(local_players[0] + 0x58, encrypt_test_pointer(0x2_4000));
+        fixture
+            .memory
+            .write_u64(local_players[1] + 0x58, encrypt_test_pointer(0x2_5000));
+        let mut objects = fixture.objects.objects.clone();
+        let transient = object(0x1_5000, 0, "Transient");
+        let engine = object(0x1_6000, 0, "Engine");
+        for address in [game_instance, local_players[0], local_players[1]] {
+            objects
+                .iter_mut()
+                .find(|object| object.addr == address)
+                .unwrap()
+                .outer_ptr = transient.addr;
+        }
+        for address in [0x2_4000, 0x2_5000] {
+            objects
+                .iter_mut()
+                .find(|object| object.addr == address)
+                .unwrap()
+                .outer_ptr = engine.addr;
+        }
+        objects.push(transient);
+        objects.push(engine);
+        fixture.objects = ObjectSnapshot::from_objects(objects);
+        let (build, capture_id) = provenance();
+
+        let discovery = discover_world_ownership(
+            &fixture.memory,
+            &TestPointerDecrypt,
+            WorldOwnershipProbe {
+                world_address: fixture.world,
+                objects: &fixture.objects,
+                world_class_addresses: &fixture.world_classes,
+                game_instance_class_addresses: &fixture.game_instance_classes,
+                local_player_class_addresses: &fixture.local_player_classes,
+                player_controller_class_addresses: &fixture.player_controller_classes,
+                world_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                game_instance_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                local_player_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                array_layout_span: 32,
+                build,
+                capture_id,
+            },
+        );
+
+        let (game_instance_record, local_players_record, player_controller_record) =
+            discovery.records();
+        assert_eq!(
+            game_instance_record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x38 }),
+            "{:?}",
+            game_instance_record.outcome
+        );
+        assert_eq!(
+            local_players_record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x48,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(
+            player_controller_record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x58 })
+        );
+    }
+
+    #[test]
+    fn ownership_chain_emits_three_typed_records_from_one_unique_complete_candidate() {
+        let fixture = ownership_fixture(0x38, 0x48, 0x58);
+
+        let discovery = discover_fixture_ownership(&fixture);
+
+        let (game_instance, local_players, player_controller) = discovery.records();
+        assert_eq!(
+            game_instance.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x38 })
+        );
+        assert_eq!(
+            local_players.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x48,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(
+            player_controller.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x58 })
+        );
+        for record in discovery.into_records() {
+            assert!(record.accounting.examined > 0);
+            assert_eq!(record.accounting.viable, 1);
+            assert_eq!(record.accounting.accepted, 1);
+            assert!(!record.validations.is_empty());
+        }
+    }
+
+    #[test]
+    fn ownership_chain_missing_partial_link_omits_all_three_values() {
+        let mut fixture = ownership_fixture(0x38, 0x48, 0x58);
+        fixture.memory.write_u64(fixture.local_players[1] + 0x58, 0);
+
+        let discovery = discover_fixture_ownership(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+            assert_eq!(record.accounting.viable, 0);
+            assert_eq!(record.accounting.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn ownership_chain_equal_valued_alternative_fields_remain_ambiguous() {
+        let mut fixture = ownership_fixture(0x38, 0x48, 0x58);
+        fixture
+            .memory
+            .write_u64(fixture.world + 0x68, fixture.game_instance);
+
+        let discovery = discover_fixture_ownership(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Ambiguous { .. }));
+            assert_eq!(record.accounting.viable, 2);
+            assert_eq!(record.accounting.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn ownership_chain_read_failure_omits_all_three_values() {
+        let fixture = ownership_fixture(0x38, 0x48, 0x58);
+        let (build, capture_id) = provenance();
+
+        let discovery = discover_world_ownership(
+            &FakeMemory::new(),
+            &IdentityDecrypt,
+            WorldOwnershipProbe {
+                world_address: fixture.world,
+                objects: &fixture.objects,
+                world_class_addresses: &fixture.world_classes,
+                game_instance_class_addresses: &fixture.game_instance_classes,
+                local_player_class_addresses: &fixture.local_player_classes,
+                player_controller_class_addresses: &fixture.player_controller_classes,
+                world_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                game_instance_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                local_player_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x80,
+                    alignment: 8,
+                },
+                array_layout_span: 32,
+                build,
+                capture_id,
+            },
+        );
+
+        for record in discovery.into_records() {
+            assert!(matches!(
+                record.outcome,
+                DiscoveryOutcome::ReadFailed { .. }
+            ));
+            assert_eq!(record.accounting.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn ownership_chain_discovery_follows_every_relocated_member_and_array_component() {
+        for (game_instance, local_players, controller) in [(0x08, 0x10, 0x18), (0x60, 0x58, 0x68)] {
+            let fixture = ownership_fixture(game_instance, local_players, controller);
+
+            let discovery = discover_fixture_ownership(&fixture);
+
+            let (game_instance_record, local_players_record, player_controller_record) =
+                discovery.records();
+            assert_eq!(
+                game_instance_record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::MemberOffset {
+                    offset: game_instance
+                })
+            );
+            assert_eq!(
+                local_players_record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::ArrayField {
+                    field_offset: local_players,
+                    data_member_offset: 0,
+                    count_member_offset: 8,
+                    capacity_member_offset: 12,
+                })
+            );
+            assert_eq!(
+                player_controller_record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::MemberOffset { offset: controller })
+            );
+        }
+    }
+
+    #[test]
+    fn ownership_chain_enumerates_relocated_tarray_component_layout() {
+        let mut fixture = ownership_fixture(0x38, 0x48, 0x58);
+        fixture.memory.write(fixture.game_instance + 0x48, &[0; 32]);
+        fixture.memory.write_u32(fixture.game_instance + 0x48, 2);
+        fixture.memory.write_u32(fixture.game_instance + 0x4C, 3);
+        fixture
+            .memory
+            .write_u64(fixture.game_instance + 0x50, fixture.array_data);
+
+        let discovery = discover_fixture_ownership(&fixture);
+
+        let (_, local_players, _) = discovery.records();
+        assert_eq!(
+            local_players.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x48,
+                data_member_offset: 8,
+                count_member_offset: 0,
+                capacity_member_offset: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn ownership_chain_accepts_unrelated_acyclic_game_instance_outer() {
+        let mut fixture = ownership_fixture(0x38, 0x48, 0x58);
+        let mut objects = fixture.objects.objects.clone();
+        objects
+            .iter_mut()
+            .find(|object| object.addr == fixture.game_instance)
+            .unwrap()
+            .outer_ptr = 0;
+        fixture.objects = ObjectSnapshot::from_objects(objects);
+
+        let discovery = discover_fixture_ownership(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Unique { .. }));
+        }
+    }
+
+    #[test]
+    fn ownership_chain_accepts_unrelated_acyclic_local_player_outer() {
+        let mut fixture = ownership_fixture(0x38, 0x48, 0x58);
+        let mut objects = fixture.objects.objects.clone();
+        objects
+            .iter_mut()
+            .find(|object| object.addr == fixture.local_players[1])
+            .unwrap()
+            .outer_ptr = fixture.world;
+        fixture.objects = ObjectSnapshot::from_objects(objects);
+
+        let discovery = discover_fixture_ownership(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Unique { .. }));
+        }
+    }
+
+    #[test]
+    fn ownership_chain_rejects_a_cyclic_retained_outer_chain() {
+        let mut fixture = ownership_fixture(0x38, 0x48, 0x58);
+        let mut objects = fixture.objects.objects.clone();
+        let local_player = fixture.local_players[1];
+        objects
+            .iter_mut()
+            .find(|object| object.addr == local_player)
+            .unwrap()
+            .outer_ptr = local_player;
+        fixture.objects = ObjectSnapshot::from_objects(objects);
+
+        let discovery = discover_fixture_ownership(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        }
+    }
+
+    #[test]
+    fn component_transform_emits_two_typed_records_from_one_common_multi_object_layout() {
+        let fixture = transform_fixture(0x80, 0x10, 0x140);
+
+        let discovery = discover_fixture_transform(&fixture);
+
+        let (component_to_world, root_translation) = discovery.records();
+        let expected = RuntimeDiscoveryValue::TransformField {
+            transform_offset: 0x80,
+            translation_member_offset: 0x10,
+        };
+        assert_eq!(component_to_world.outcome.value(), Some(&expected));
+        assert_eq!(root_translation.outcome.value(), Some(&expected));
+        for record in discovery.into_records() {
+            assert_eq!(record.accounting.viable, 1);
+            assert_eq!(record.accounting.accepted, 1);
+            assert_eq!(record.validations.len(), 3);
+        }
+    }
+
+    #[test]
+    fn component_transform_requires_diverse_location_samples() {
+        let mut fixture = transform_fixture(0x80, 0x10, 0x140);
+        for &(_, component) in &fixture.samples {
+            write_transform(
+                &mut fixture.memory,
+                component,
+                0x80,
+                0,
+                0x10,
+                0x20,
+                [8.0, 8.0, 8.0],
+            );
+            write_float3(&mut fixture.memory, component + 0x140, [8.0, 8.0, 8.0]);
+        }
+
+        let discovery = discover_fixture_transform(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+            assert_eq!(record.accounting.viable, 0);
+        }
+    }
+
+    #[test]
+    fn component_transform_omits_both_values_when_no_layout_agrees() {
+        let mut fixture = transform_fixture(0x80, 0x10, 0x140);
+        for &(_, component) in &fixture.samples {
+            write_float3(&mut fixture.memory, component + 0x140, [3.0, 4.0, 5.0]);
+        }
+
+        let discovery = discover_fixture_transform(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+            assert_eq!(record.accounting.viable, 0);
+            assert_eq!(record.accounting.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn component_transform_equal_semantic_regions_remain_ambiguous() {
+        let mut fixture = transform_fixture(0x80, 0x10, 0x140);
+        let locations = [
+            [125.5, -4.25, 1.0],
+            [-62.0, 18.75, 44.0],
+            [7.5, 90.0, -13.25],
+        ];
+        for (index, &(_, component)) in fixture.samples.iter().enumerate() {
+            write_transform(
+                &mut fixture.memory,
+                component,
+                0xC0,
+                0,
+                0x10,
+                0x20,
+                locations[index],
+            );
+        }
+
+        let discovery = discover_fixture_transform(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Ambiguous { .. }));
+            assert_eq!(record.accounting.viable, 2);
+            assert_eq!(record.accounting.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn component_transform_reports_read_failed_without_selecting_partial_samples() {
+        let fixture = transform_fixture(0x80, 0x10, 0x140);
+        let (build, capture_id) = provenance();
+
+        let discovery = discover_component_transform(
+            &FakeMemory::new(),
+            ComponentTransformProbe {
+                samples: &fixture.samples,
+                objects: &fixture.objects,
+                actor_class_addresses: &fixture.actor_classes,
+                scene_component_class_addresses: &fixture.scene_component_classes,
+                component_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x180,
+                    alignment: 16,
+                },
+                reflected_location_offsets: &[0x140],
+                transform_size: 48,
+                transform_alignment: 16,
+                transform_rotation_member_offset: 0,
+                transform_translation_member_offset: 16,
+                transform_scale_member_offset: 32,
+                build,
+                capture_id,
+            },
+        );
+
+        for record in discovery.into_records() {
+            assert!(matches!(
+                record.outcome,
+                DiscoveryOutcome::ReadFailed { .. }
+            ));
+            assert_eq!(record.accounting.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn component_transform_requires_one_common_layout_across_all_objects() {
+        let mut fixture = transform_fixture(0x80, 0x10, 0x140);
+        let (_, component) = fixture.samples[2];
+        fixture.memory.write(component + 0x80, &[0; 48]);
+        write_transform(
+            &mut fixture.memory,
+            component,
+            0xC0,
+            0,
+            0x10,
+            0x20,
+            [7.5, 90.0, -13.25],
+        );
+
+        let discovery = discover_fixture_transform(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+            assert_eq!(record.accounting.viable, 0);
+        }
+    }
+
+    #[test]
+    fn component_transform_follows_relocated_layout_without_oracle_input() {
+        for expected_offset in [0x20, 0x100] {
+            let fixture = transform_fixture(expected_offset, 0x10, 0x140);
+
+            let discovery = discover_fixture_transform(&fixture);
+
+            for record in discovery.into_records() {
+                assert_eq!(
+                    record.outcome.value(),
+                    Some(&RuntimeDiscoveryValue::TransformField {
+                        transform_offset: expected_offset,
+                        translation_member_offset: 0x10,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn component_transform_follows_relocated_translation_member_grammar() {
+        let mut fixture = transform_fixture(0x80, 0x20, 0x140);
+        let locations = [
+            [125.5, -4.25, 1.0],
+            [-62.0, 18.75, 44.0],
+            [7.5, 90.0, -13.25],
+        ];
+        for (index, &(_, component)) in fixture.samples.iter().enumerate() {
+            fixture.memory.write(component + 0x80, &[0; 48]);
+            write_transform(
+                &mut fixture.memory,
+                component,
+                0x80,
+                0,
+                0x20,
+                0x10,
+                locations[index],
+            );
+        }
+        let (build, capture_id) = provenance();
+
+        let discovery = discover_component_transform(
+            &fixture.memory,
+            ComponentTransformProbe {
+                samples: &fixture.samples,
+                objects: &fixture.objects,
+                actor_class_addresses: &fixture.actor_classes,
+                scene_component_class_addresses: &fixture.scene_component_classes,
+                component_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x180,
+                    alignment: 16,
+                },
+                reflected_location_offsets: &[0x140],
+                transform_size: 48,
+                transform_alignment: 16,
+                transform_rotation_member_offset: 0,
+                transform_translation_member_offset: 32,
+                transform_scale_member_offset: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        for record in discovery.into_records() {
+            assert_eq!(
+                record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::TransformField {
+                    transform_offset: 0x80,
+                    translation_member_offset: 0x20,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn component_transform_requires_exact_owned_scene_component_samples() {
+        let mut fixture = transform_fixture(0x80, 0x10, 0x140);
+        let component = fixture.samples[1].1;
+        let mut objects = fixture.objects.objects.clone();
+        objects
+            .iter_mut()
+            .find(|object| object.addr == component)
+            .unwrap()
+            .outer_ptr = 0;
+        fixture.objects = ObjectSnapshot::from_objects(objects);
+
+        let discovery = discover_fixture_transform(&fixture);
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        }
+    }
+
+    #[test]
+    fn component_velocity_discovers_one_common_two_epoch_member_with_moving_and_stationary_samples()
+    {
+        let fixture = velocity_fixture(0x120);
+
+        let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+        assert_eq!(
+            record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x120 })
+        );
+        assert_eq!(record.accounting.viable, 1);
+        assert_eq!(record.accounting.accepted, 1);
+        assert_eq!(record.validations.len(), 3);
+        assert!(
+            record
+                .validations
+                .iter()
+                .any(|validation| validation.predicate == ValidationPredicate::TemporalAgreement)
+        );
+    }
+
+    #[test]
+    fn component_velocity_omits_when_no_vector_agrees_with_temporal_displacement() {
+        let mut fixture = velocity_fixture(0x120);
+        for sample in &fixture.samples {
+            write_float3(
+                &mut fixture.second,
+                sample.component_address + 0x120,
+                [99.0, 99.0, 99.0],
+            );
+        }
+
+        let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        assert_eq!(record.accounting.viable, 0);
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn component_velocity_equal_semantic_members_remain_ambiguous() {
+        let mut fixture = velocity_fixture(0x120);
+        for (index, sample) in fixture.samples.iter().enumerate() {
+            let velocities = [[10.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 0.0]];
+            write_float3(
+                &mut fixture.first,
+                sample.component_address + 0x140,
+                velocities[index],
+            );
+            write_float3(
+                &mut fixture.second,
+                sample.component_address + 0x140,
+                velocities[index],
+            );
+        }
+
+        let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Ambiguous { .. }));
+        assert_eq!(record.accounting.viable, 2);
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn component_velocity_reports_read_failed_for_an_incomplete_epoch() {
+        let fixture = velocity_fixture(0x120);
+        let (build, capture_id) = provenance();
+
+        let record = discover_component_velocity(
+            &fixture.first,
+            &FakeMemory::new(),
+            ComponentVelocityProbe {
+                samples: &fixture.samples,
+                objects: &fixture.objects,
+                actor_class_addresses: &fixture.actor_classes,
+                scene_component_class_addresses: &fixture.scene_component_classes,
+                root_component_offset: 0x40,
+                root_component_storage_size: 8,
+                component_window: CandidateWindow {
+                    start: 0,
+                    end_exclusive: 0x180,
+                    alignment: 4,
+                },
+                transform_offset: 0x80,
+                translation_member_offset: 0x10,
+                elapsed_nanos: 1_000_000_000,
+                build,
+                capture_id,
+            },
+        );
+
+        assert!(matches!(
+            record.outcome,
+            DiscoveryOutcome::ReadFailed { .. }
+        ));
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn component_velocity_rejects_a_stale_actor_component_identity() {
+        let mut fixture = velocity_fixture(0x120);
+        fixture.samples[1].actor_address = fixture.samples[0].actor_address;
+
+        let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn component_velocity_rejects_root_component_identity_change_between_epochs() {
+        let mut fixture = velocity_fixture(0x120);
+        let sample = fixture.samples[1];
+        fixture.second.write_u64(
+            sample.actor_address + 0x40,
+            fixture.samples[0].component_address,
+        );
+
+        let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn component_velocity_follows_member_relocation_without_oracle_input() {
+        for expected_offset in [0x20, 0x15C] {
+            let fixture = velocity_fixture(expected_offset);
+
+            let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+            assert_eq!(
+                record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::MemberOffset {
+                    offset: expected_offset
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn component_velocity_rejects_insufficient_or_unbounded_elapsed_time() {
+        let fixture = velocity_fixture(0x120);
+
+        for elapsed_nanos in [
+            0,
+            MIN_COMPONENT_VELOCITY_ELAPSED_NANOS - 1,
+            MAX_COMPONENT_VELOCITY_ELAPSED_NANOS + 1,
+        ] {
+            let record = discover_fixture_velocity(&fixture, elapsed_nanos);
+            assert!(matches!(
+                record.outcome,
+                DiscoveryOutcome::Unsupported { .. }
+            ));
+            assert_eq!(record.accounting.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn component_velocity_requires_at_least_one_moving_sample() {
+        let mut fixture = velocity_fixture(0x120);
+        for sample in &fixture.samples {
+            write_float3(
+                &mut fixture.second,
+                sample.component_address + 0x90,
+                read_float3(
+                    &fixture
+                        .first
+                        .read_bytes(sample.component_address, 0x180)
+                        .unwrap(),
+                    0x90,
+                ),
+            );
+            write_float3(
+                &mut fixture.first,
+                sample.component_address + 0x120,
+                [0.0, 0.0, 0.0],
+            );
+            write_float3(
+                &mut fixture.second,
+                sample.component_address + 0x120,
+                [0.0, 0.0, 0.0],
+            );
+        }
+
+        let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        assert_eq!(record.accounting.viable, 0);
+    }
+
+    #[test]
+    fn component_velocity_requires_one_common_member_across_all_components() {
+        let mut fixture = velocity_fixture(0x120);
+        let sample = fixture.samples[1];
+        write_float3(
+            &mut fixture.second,
+            sample.component_address + 0x120,
+            [0.0, 99.0, 0.0],
+        );
+
+        let record = discover_fixture_velocity(&fixture, 1_000_000_000);
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Missing { .. }));
+        assert_eq!(record.accounting.viable, 0);
+    }
+
+    #[test]
+    fn retained_class_identity_resolution_visits_each_object_once() {
+        let objects = (0..128)
+            .map(|index| object(0x1_0000 + index * 0x100, 0, &format!("Class{index}")))
+            .collect::<Vec<_>>();
+        let identities = (0..96)
+            .map(|index| format!("/Script/Engine.Class{index}"))
+            .collect::<BTreeSet<_>>();
+        let visits = std::cell::Cell::new(0usize);
+
+        let addresses = retained_class_addresses(&objects, &identities, |object| {
+            visits.set(visits.get() + 1);
+            format!("/Script/Engine.{}", object.name)
+        })
+        .unwrap();
+
+        assert_eq!(visits.get(), objects.len());
+        assert_eq!(addresses.len(), identities.len());
+    }
+
+    #[test]
+    fn captured_class_addresses_include_exact_subclasses_and_exclude_unrelated_classes() {
+        let package = object(0x1_0000, 0, "/Script/Engine");
+        let actor_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_1000, 0, "Actor")
+        };
+        let pawn_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_2000, 0, "Pawn")
+        };
+        let component_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_3000, 0, "ActorComponent")
+        };
+        let objects = ObjectSnapshot::from_objects(vec![
+            package,
+            actor_class.clone(),
+            pawn_class.clone(),
+            component_class,
+        ]);
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                        aggregate("Pawn", "APawn", Some("AActor"), 0x80, 0x90, Vec::new()),
+                        aggregate(
+                            "ActorComponent",
+                            "UActorComponent",
+                            None,
+                            0x20,
+                            0x60,
+                            Vec::new(),
+                        ),
+                    ],
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+        };
+
+        let addresses = captured_class_addresses(&snapshot, &objects, "Engine", "Actor").unwrap();
+
+        assert_eq!(
+            addresses,
+            BTreeSet::from([actor_class.addr, pawn_class.addr])
+        );
+    }
+
+    #[test]
+    fn duplicate_captured_class_identity_is_not_selected_by_object_order() {
+        let package = object(0x1_0000, 0, "/Script/Engine");
+        let actor_a = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_1000, 0, "Actor")
+        };
+        let actor_b = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_2000, 0, "Actor")
+        };
+        let objects = ObjectSnapshot::from_objects(vec![package, actor_a, actor_b]);
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new())],
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+        };
+
+        let error = captured_class_addresses(&snapshot, &objects, "Engine", "Actor")
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("2 objects with exact class identity"));
+    }
+}

@@ -1,0 +1,1444 @@
+use crate::sdk_snapshot::{
+    AggregateIdentity, BootstrapDiscoveryId, BootstrapDiscoveryRecord, BoundaryKind, BuildIdentity,
+    CandidateAccounting, CaptureId, DiscoveryDependency, DiscoveryOutcome, DiscoveryStatus,
+    RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot,
+    SemanticAnchor, ValidationEvidence,
+};
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+pub const SELECTION_SCHEMA_VERSION: u32 = 3;
+pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 2;
+
+const RESERVED_AUTOMATIC_ALIASES: [&str; 21] = [
+    "XENUINE_DECRYPT",
+    "GOBJECTS",
+    "GNAMES",
+    "GNAMES_PTR_READ",
+    "CHUNK_SIZE",
+    "GNAMES_CHUNK_SIZE",
+    "OBJECT_ID",
+    "OBJECT_ID_2",
+    "ENABLE_DECRYPT_C_INDEX_2",
+    "UWORLD",
+    "ACTOR_CONTAINER",
+    "ACTORS_ARRAY",
+    "ACTORS_ARRAY_DATA",
+    "ACTORS_ARRAY_COUNT",
+    "ACTORS_ARRAY_CAPACITY",
+    "GAME_INSTANCE",
+    "LOCAL_PLAYER",
+    "PLAYER_CONTROLLER",
+    "COMPONENT_TO_WORLD",
+    "ACTOR_ROOT_COMPONENT_POSITION",
+    "COMPONENT_VELOCITY",
+];
+
+const REQUIRED_BOOTSTRAP: [BootstrapDiscoveryId; 5] = [
+    BootstrapDiscoveryId::Decrypt,
+    BootstrapDiscoveryId::GNames,
+    BootstrapDiscoveryId::GObjects,
+    BootstrapDiscoveryId::UObjectLayout,
+    BootstrapDiscoveryId::ReflectionLayout,
+];
+
+const REQUIRED_RUNTIME: [RuntimeOffsetId; 10] = [
+    RuntimeOffsetId::GWorld,
+    RuntimeOffsetId::ActorsArray,
+    RuntimeOffsetId::GameInstance,
+    RuntimeOffsetId::LocalPlayers,
+    RuntimeOffsetId::PlayerController,
+    RuntimeOffsetId::ComponentToWorld,
+    RuntimeOffsetId::RootComponentTranslation,
+    RuntimeOffsetId::ComponentVelocity,
+    RuntimeOffsetId::BoneArray,
+    RuntimeOffsetId::TrajectoryGravityZ,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionManifest {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub reflection: Vec<ReflectionSelection>,
+}
+
+impl Default for SelectionManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: SELECTION_SCHEMA_VERSION,
+            reflection: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReflectionSelection {
+    pub name: String,
+    pub selector: ReflectionSelector,
+}
+
+impl ReflectionSelection {
+    pub fn exact_path(&self) -> Option<&[SdkSelector]> {
+        match &self.selector {
+            ReflectionSelector::ExactPath { path } => Some(path),
+            ReflectionSelector::SemanticAlias { .. } => None,
+        }
+    }
+
+    pub fn exact_path_mut(&mut self) -> Option<&mut Vec<SdkSelector>> {
+        match &mut self.selector {
+            ReflectionSelector::ExactPath { path } => Some(path),
+            ReflectionSelector::SemanticAlias { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReflectionSelector {
+    ExactPath { path: Vec<SdkSelector> },
+    SemanticAlias { selector: SemanticAliasSelector },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticAliasSelector {
+    pub owner: AggregateIdentity,
+    pub reflected_type: TypePredicate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
+    #[serde(default)]
+    pub required_flags: u64,
+    #[serde(default)]
+    pub neighborhood: Vec<NeighborPredicate>,
+    pub runtime_validator: RuntimeInvariantId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TypePredicate {
+    CppType {
+        exact: String,
+    },
+    Boundary {
+        boundary: BoundaryKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<AggregateIdentity>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeighborPredicate {
+    pub relative_index: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpp_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
+    #[serde(default)]
+    pub required_flags: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeInvariantId {
+    WorldOwnership,
+    ExactClassMembership,
+    TemporalVelocity,
+    TransformTranslationAgreement,
+    SkeletalBoneBounds,
+    TrajectorySemantics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionStatus {
+    New,
+    Missing,
+    Ambiguous,
+    Unsupported,
+    Invalid,
+}
+
+impl std::fmt::Display for SelectionStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::New => "new",
+            Self::Missing => "missing",
+            Self::Ambiguous => "ambiguous",
+            Self::Unsupported => "unsupported",
+            Self::Invalid => "invalid",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionResolution {
+    pub status: SelectionStatus,
+    pub current_offset: Option<u64>,
+    pub component_offsets: Vec<u32>,
+    pub reason: Option<String>,
+}
+
+impl SelectionResolution {
+    pub fn can_generate(&self) -> bool {
+        self.status == SelectionStatus::New && self.current_offset.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedOffsetCatalog {
+    pub schema_version: u32,
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+    pub constants: Vec<GeneratedConstant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedConstant {
+    pub name: String,
+    pub value: GeneratedValue,
+    pub provenance: GeneratedProvenance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum GeneratedValue {
+    U64(u64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GeneratedProvenance {
+    Reflection {
+        path: Vec<SdkSelector>,
+        component_offsets: Vec<u32>,
+    },
+    RuntimeDiscovery {
+        id: RuntimeOffsetId,
+        accounting: CandidateAccounting,
+        anchors: Vec<SemanticAnchor>,
+        validations: Vec<ValidationEvidence>,
+        dependencies: Vec<DiscoveryDependency>,
+    },
+    Bootstrap {
+        id: BootstrapDiscoveryId,
+        accounting: CandidateAccounting,
+        anchors: Vec<SemanticAnchor>,
+        validations: Vec<ValidationEvidence>,
+        dependencies: Vec<DiscoveryDependency>,
+    },
+}
+
+pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("read selection manifest {}", path.display()))?;
+    let manifest: SelectionManifest = toml::from_str(&contents)
+        .with_context(|| format!("parse selection manifest {}", path.display()))?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+pub fn load_or_new_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
+    if path.exists() {
+        load_manifest(path)
+    } else {
+        Ok(SelectionManifest::default())
+    }
+}
+
+pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
+    if manifest.schema_version != SELECTION_SCHEMA_VERSION {
+        anyhow::bail!(
+            "unsupported selection manifest schema {} (expected {}); schema 2 numeric history cannot be promoted",
+            manifest.schema_version,
+            SELECTION_SCHEMA_VERSION
+        );
+    }
+    let mut names = BTreeMap::<&str, usize>::new();
+    for (index, entry) in manifest.reflection.iter().enumerate() {
+        validate_alias(&entry.name)
+            .with_context(|| format!("invalid alias for reflection entry {}", index + 1))?;
+        if RESERVED_AUTOMATIC_ALIASES.contains(&entry.name.as_str())
+            || matches!(entry.name.as_str(), "BONE_ARRAY" | "TRAJECTORY_GRAVITY_Z")
+        {
+            anyhow::bail!(
+                "reflection alias '{}' is reserved for automatic semantic discovery",
+                entry.name
+            );
+        }
+        if let Some(previous) = names.insert(&entry.name, index + 1) {
+            anyhow::bail!(
+                "duplicate reflection alias '{}' in entries {} and {}",
+                entry.name,
+                previous,
+                index + 1
+            );
+        }
+        match &entry.selector {
+            ReflectionSelector::ExactPath { path } => validate_exact_path(&entry.name, path)?,
+            ReflectionSelector::SemanticAlias { selector } => {
+                validate_semantic_alias(&entry.name, selector)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_exact_path(name: &str, path: &[SdkSelector]) -> anyhow::Result<()> {
+    if path.is_empty() {
+        anyhow::bail!("reflection selector '{name}' must contain at least one declaration step");
+    }
+    for (step_index, step) in path.iter().enumerate() {
+        if step.package.trim().is_empty()
+            || step.owner.trim().is_empty()
+            || step.property.trim().is_empty()
+        {
+            anyhow::bail!(
+                "reflection selector '{name}' path step {} must contain package, owner kind, directly declaring owner, and property",
+                step_index + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_semantic_alias(name: &str, selector: &SemanticAliasSelector) -> anyhow::Result<()> {
+    if selector.owner.package.trim().is_empty() || selector.owner.owner.trim().is_empty() {
+        anyhow::bail!("semantic alias '{name}' has an incomplete owner identity");
+    }
+    if let TypePredicate::CppType { exact } = &selector.reflected_type
+        && exact.trim().is_empty()
+    {
+        anyhow::bail!("semantic alias '{name}' has an empty exact C++ type");
+    }
+    if selector.size == Some(0) {
+        anyhow::bail!("semantic alias '{name}' size cannot be zero");
+    }
+    Ok(())
+}
+
+pub fn validate_alias(alias: &str) -> anyhow::Result<()> {
+    let mut chars = alias.chars();
+    let Some(first) = chars.next() else {
+        anyhow::bail!("alias cannot be empty");
+    };
+    if !first.is_ascii_uppercase()
+        || !chars.all(|character| {
+            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+        })
+    {
+        anyhow::bail!("alias must match ^[A-Z][A-Z0-9_]*$");
+    }
+    Ok(())
+}
+
+pub fn classify_manifest(
+    index: &SdkSnapshot,
+    manifest: &SelectionManifest,
+) -> Vec<SelectionResolution> {
+    let mut alias_counts = BTreeMap::<&str, usize>::new();
+    for entry in &manifest.reflection {
+        *alias_counts.entry(&entry.name).or_default() += 1;
+    }
+    manifest
+        .reflection
+        .iter()
+        .map(|entry| {
+            if validate_alias(&entry.name).is_err() {
+                return invalid("alias must match ^[A-Z][A-Z0-9_]*$");
+            }
+            if alias_counts.get(entry.name.as_str()).copied().unwrap_or(0) > 1 {
+                return invalid("alias is duplicated in the manifest");
+            }
+            resolve_selection(index, entry)
+        })
+        .collect()
+}
+
+pub fn resolve_selection(index: &SdkSnapshot, entry: &ReflectionSelection) -> SelectionResolution {
+    match &entry.selector {
+        ReflectionSelector::ExactPath { path } => resolve_exact_path(index, path),
+        ReflectionSelector::SemanticAlias { .. } => SelectionResolution {
+            status: SelectionStatus::Unsupported,
+            current_offset: None,
+            component_offsets: Vec::new(),
+            reason: Some(
+                "typed semantic aliases fail closed until current-invocation runtime validators are implemented"
+                    .into(),
+            ),
+        },
+    }
+}
+
+fn resolve_exact_path(index: &SdkSnapshot, path: &[SdkSelector]) -> SelectionResolution {
+    if path.is_empty() {
+        return invalid("declaration path is empty");
+    }
+    let mut component_offsets = Vec::with_capacity(path.len());
+    let mut expected_owner: Option<AggregateIdentity> = None;
+    let mut sum = 0u64;
+    for (step_index, step) in path.iter().enumerate() {
+        if step.package.trim().is_empty()
+            || step.owner.trim().is_empty()
+            || step.property.trim().is_empty()
+        {
+            return invalid(&format!("path step {} is incomplete", step_index + 1));
+        }
+        if let Some(expected) = &expected_owner {
+            let observed = AggregateIdentity {
+                package: step.package.clone(),
+                owner_kind: step.owner_kind,
+                owner: step.owner.clone(),
+            };
+            if &observed != expected {
+                return invalid(&format!(
+                    "path step {} must declare {}::{} ({}) reached by the preceding inline struct",
+                    step_index + 1,
+                    expected.package,
+                    expected.owner,
+                    expected.owner_kind
+                ));
+            }
+        }
+        let matches = index.exact_matches(step);
+        if matches.is_empty() {
+            return SelectionResolution {
+                status: SelectionStatus::Missing,
+                current_offset: None,
+                component_offsets,
+                reason: Some(format!(
+                    "exact declaration is missing at path step {}: {}::{}::{}",
+                    step_index + 1,
+                    step.package,
+                    step.owner,
+                    step.property
+                )),
+            };
+        }
+        if matches.len() > 1 {
+            return SelectionResolution {
+                status: SelectionStatus::Ambiguous,
+                current_offset: None,
+                component_offsets,
+                reason: Some(format!(
+                    "path step {} resolved to {} declarations",
+                    step_index + 1,
+                    matches.len()
+                )),
+            };
+        }
+        let property = matches[0].property;
+        component_offsets.push(property.offset);
+        let Some(next_sum) = sum.checked_add(u64::from(property.offset)) else {
+            return invalid("composed offset overflowed u64");
+        };
+        sum = next_sum;
+        if step_index + 1 < path.len() {
+            if property.normalized_type.boundary != BoundaryKind::InlineStruct {
+                return invalid(
+                    property
+                        .normalized_type
+                        .boundary
+                        .composition_block_reason()
+                        .unwrap_or("property cannot be composed"),
+                );
+            }
+            let Some(target) = property.normalized_type.target.clone() else {
+                return invalid("inline struct boundary has no exact target identity");
+            };
+            expected_owner = Some(target);
+        }
+    }
+    SelectionResolution {
+        status: SelectionStatus::New,
+        current_offset: Some(sum),
+        component_offsets,
+        reason: None,
+    }
+}
+
+fn invalid(reason: &str) -> SelectionResolution {
+    SelectionResolution {
+        status: SelectionStatus::Invalid,
+        current_offset: None,
+        component_offsets: Vec::new(),
+        reason: Some(reason.to_owned()),
+    }
+}
+
+pub fn save_manifest(path: &Path, manifest: &SelectionManifest) -> anyhow::Result<()> {
+    validate_manifest(manifest)?;
+    let contents = toml::to_string_pretty(manifest).context("serialize selection manifest")?;
+    crate::sdk_snapshot::atomic_write(path, contents.as_bytes())
+        .with_context(|| format!("write selection manifest {}", path.display()))
+}
+
+pub fn resolve_catalog(
+    index: &SdkSnapshot,
+    manifest: &SelectionManifest,
+) -> anyhow::Result<GeneratedOffsetCatalog> {
+    index.verify()?;
+    validate_manifest(manifest)?;
+
+    let resolutions = classify_manifest(index, manifest);
+    let blocked = manifest
+        .reflection
+        .iter()
+        .zip(&resolutions)
+        .filter(|(_, resolution)| !resolution.can_generate())
+        .map(|(entry, resolution)| {
+            format!(
+                "{} ({}): {}",
+                entry.name,
+                resolution.status,
+                resolution.reason.as_deref().unwrap_or("unresolved")
+            )
+        })
+        .collect::<Vec<_>>();
+    if !blocked.is_empty() {
+        anyhow::bail!(
+            "offset generation is blocked because required reflection selectors did not resolve exactly once:\n{}",
+            blocked.join("\n")
+        );
+    }
+
+    let mut by_name = BTreeMap::<String, GeneratedConstant>::new();
+    for (entry, resolution) in manifest.reflection.iter().zip(resolutions) {
+        let path = entry
+            .exact_path()
+            .context("resolved reflection selection did not contain an exact path")?
+            .to_vec();
+        insert_constant(
+            &mut by_name,
+            GeneratedConstant {
+                name: entry.name.clone(),
+                value: GeneratedValue::U64(
+                    resolution
+                        .current_offset
+                        .context("resolved offset is absent")?,
+                ),
+                provenance: GeneratedProvenance::Reflection {
+                    path,
+                    component_offsets: resolution.component_offsets,
+                },
+            },
+        )?;
+    }
+
+    for id in REQUIRED_BOOTSTRAP {
+        let record = index
+            .bootstrap_discoveries
+            .iter()
+            .find(|record| record.id() == id)
+            .with_context(|| {
+                format!(
+                    "required bootstrap semantic discovery {id:?} is missing; run a new live semantic capture"
+                )
+            })?;
+        add_bootstrap_constants(record, &mut by_name)?;
+    }
+
+    for id in REQUIRED_RUNTIME {
+        let record = index
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == id)
+            .with_context(|| {
+                format!(
+                    "required runtime semantic discovery {id:?} is missing; run a new live capture in suitable gameplay state"
+                )
+            })?;
+        add_runtime_constant(record, &mut by_name)?;
+    }
+
+    let catalog = GeneratedOffsetCatalog {
+        schema_version: OFFSETS_PROVENANCE_SCHEMA_VERSION,
+        build: index.provenance.build.clone(),
+        capture_id: index.provenance.capture_id.clone(),
+        constants: by_name.into_values().collect(),
+    };
+    validate_catalog(&catalog)?;
+    Ok(catalog)
+}
+
+fn automatic_bootstrap_provenance(
+    id: BootstrapDiscoveryId,
+    accounting: CandidateAccounting,
+    anchors: &[SemanticAnchor],
+    validations: &[ValidationEvidence],
+    dependencies: &[DiscoveryDependency],
+) -> GeneratedProvenance {
+    GeneratedProvenance::Bootstrap {
+        id,
+        accounting,
+        anchors: anchors.to_vec(),
+        validations: validations.to_vec(),
+        dependencies: dependencies.to_vec(),
+    }
+}
+
+fn add_bootstrap_constants(
+    record: &BootstrapDiscoveryRecord,
+    output: &mut BTreeMap<String, GeneratedConstant>,
+) -> anyhow::Result<()> {
+    macro_rules! add {
+        ($name:literal, $value:expr, $id:expr, $record:expr) => {{
+            let evidence = $record;
+            insert_constant(
+                output,
+                GeneratedConstant {
+                    name: $name.into(),
+                    value: $value,
+                    provenance: automatic_bootstrap_provenance(
+                        $id,
+                        evidence.accounting,
+                        &evidence.anchors,
+                        &evidence.validations,
+                        &evidence.dependencies,
+                    ),
+                },
+            )?;
+        }};
+    }
+
+    match record {
+        BootstrapDiscoveryRecord::Decrypt(evidence) => {
+            let value = require_unique(&evidence.outcome, "decrypt bootstrap")?;
+            add!(
+                "XENUINE_DECRYPT",
+                GeneratedValue::U64(u64::from(value.routine_storage_rva)),
+                BootstrapDiscoveryId::Decrypt,
+                evidence
+            );
+        }
+        BootstrapDiscoveryRecord::GNames(evidence) => {
+            let value = require_unique(&evidence.outcome, "GNames bootstrap")?;
+            add!(
+                "GNAMES",
+                GeneratedValue::U64(u64::from(value.storage_rva)),
+                BootstrapDiscoveryId::GNames,
+                evidence
+            );
+            add!(
+                "GNAMES_PTR_READ",
+                GeneratedValue::U64(u64::from(value.pointer_read_offset)),
+                BootstrapDiscoveryId::GNames,
+                evidence
+            );
+            add!(
+                "CHUNK_SIZE",
+                GeneratedValue::U64(u64::from(value.chunk_size)),
+                BootstrapDiscoveryId::GNames,
+                evidence
+            );
+            add!(
+                "GNAMES_CHUNK_SIZE",
+                GeneratedValue::U64(u64::from(value.chunk_size)),
+                BootstrapDiscoveryId::GNames,
+                evidence
+            );
+        }
+        BootstrapDiscoveryRecord::GObjects(evidence) => {
+            let value = require_unique(&evidence.outcome, "GObjects bootstrap")?;
+            add!(
+                "GOBJECTS",
+                GeneratedValue::U64(u64::from(value.array_storage_rva)),
+                BootstrapDiscoveryId::GObjects,
+                evidence
+            );
+        }
+        BootstrapDiscoveryRecord::UObjectLayout(evidence) => {
+            let value = require_unique(&evidence.outcome, "UObject layout bootstrap")?;
+            add!(
+                "OBJECT_ID",
+                GeneratedValue::U64(u64::from(value.name_index_offset)),
+                BootstrapDiscoveryId::UObjectLayout,
+                evidence
+            );
+            add!(
+                "OBJECT_ID_2",
+                GeneratedValue::U64(u64::from(value.name_number_offset)),
+                BootstrapDiscoveryId::UObjectLayout,
+                evidence
+            );
+            add!(
+                "ENABLE_DECRYPT_C_INDEX_2",
+                GeneratedValue::Bool(value.secondary_name_enabled),
+                BootstrapDiscoveryId::UObjectLayout,
+                evidence
+            );
+        }
+        BootstrapDiscoveryRecord::ReflectionLayout(evidence) => {
+            let _ = require_unique(&evidence.outcome, "reflection layout bootstrap")?;
+        }
+    }
+    Ok(())
+}
+
+fn add_runtime_constant(
+    record: &RuntimeDiscoveryRecord,
+    output: &mut BTreeMap<String, GeneratedConstant>,
+) -> anyhow::Result<()> {
+    let value = require_unique(
+        &record.outcome,
+        &format!("runtime discovery {:?}", record.id),
+    )?;
+    if let (
+        RuntimeOffsetId::ActorsArray,
+        RuntimeDiscoveryValue::ActorArrayPath {
+            level_to_container_offset,
+            array_field_offset,
+            data_member_offset,
+            count_member_offset,
+            capacity_member_offset,
+        },
+    ) = (record.id, value)
+    {
+        for (name, value) in [
+            ("ACTOR_CONTAINER", *level_to_container_offset),
+            ("ACTORS_ARRAY", *array_field_offset),
+            ("ACTORS_ARRAY_DATA", *data_member_offset),
+            ("ACTORS_ARRAY_COUNT", *count_member_offset),
+            ("ACTORS_ARRAY_CAPACITY", *capacity_member_offset),
+        ] {
+            insert_constant(
+                output,
+                GeneratedConstant {
+                    name: name.into(),
+                    value: GeneratedValue::U64(u64::from(value)),
+                    provenance: GeneratedProvenance::RuntimeDiscovery {
+                        id: record.id,
+                        accounting: record.accounting,
+                        anchors: record.anchors.clone(),
+                        validations: record.validations.clone(),
+                        dependencies: record.dependencies.clone(),
+                    },
+                },
+            )?;
+        }
+        return Ok(());
+    }
+    let (name, value) = match (record.id, value) {
+        (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => {
+            ("UWORLD", GeneratedValue::U64(u64::from(*rva)))
+        }
+        (RuntimeOffsetId::GameInstance, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+            ("GAME_INSTANCE", GeneratedValue::U64(u64::from(*offset)))
+        }
+        (RuntimeOffsetId::LocalPlayers, RuntimeDiscoveryValue::ArrayField { field_offset, .. }) => {
+            (
+                "LOCAL_PLAYER",
+                GeneratedValue::U64(u64::from(*field_offset)),
+            )
+        }
+        (RuntimeOffsetId::PlayerController, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+            ("PLAYER_CONTROLLER", GeneratedValue::U64(u64::from(*offset)))
+        }
+        (
+            RuntimeOffsetId::ComponentToWorld,
+            RuntimeDiscoveryValue::TransformField {
+                transform_offset, ..
+            },
+        ) => (
+            "COMPONENT_TO_WORLD",
+            GeneratedValue::U64(u64::from(*transform_offset)),
+        ),
+        (
+            RuntimeOffsetId::RootComponentTranslation,
+            RuntimeDiscoveryValue::TransformField {
+                transform_offset,
+                translation_member_offset,
+            },
+        ) => (
+            "ACTOR_ROOT_COMPONENT_POSITION",
+            GeneratedValue::U64(
+                u64::from(*transform_offset)
+                    .checked_add(u64::from(*translation_member_offset))
+                    .context("root-component translation offset overflow")?,
+            ),
+        ),
+        (RuntimeOffsetId::ComponentVelocity, RuntimeDiscoveryValue::MemberOffset { offset }) => (
+            "COMPONENT_VELOCITY",
+            GeneratedValue::U64(u64::from(*offset)),
+        ),
+        (RuntimeOffsetId::BoneArray, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+            ("BONE_ARRAY", GeneratedValue::U64(u64::from(*offset)))
+        }
+        (RuntimeOffsetId::TrajectoryGravityZ, RuntimeDiscoveryValue::MemberOffset { offset }) => (
+            "TRAJECTORY_GRAVITY_Z",
+            GeneratedValue::U64(u64::from(*offset)),
+        ),
+        _ => anyhow::bail!(
+            "runtime discovery {:?} contained an incompatible typed value",
+            record.id
+        ),
+    };
+    insert_constant(
+        output,
+        GeneratedConstant {
+            name: name.into(),
+            value,
+            provenance: GeneratedProvenance::RuntimeDiscovery {
+                id: record.id,
+                accounting: record.accounting,
+                anchors: record.anchors.clone(),
+                validations: record.validations.clone(),
+                dependencies: record.dependencies.clone(),
+            },
+        },
+    )
+}
+
+fn require_unique<'a, T>(outcome: &'a DiscoveryOutcome<T>, label: &str) -> anyhow::Result<&'a T> {
+    match outcome {
+        DiscoveryOutcome::Unique { value } => Ok(value),
+        DiscoveryOutcome::Missing { diagnostic } => {
+            anyhow::bail!("required {label} is missing: {diagnostic}")
+        }
+        DiscoveryOutcome::Ambiguous { diagnostic } => {
+            anyhow::bail!("required {label} is ambiguous: {diagnostic}")
+        }
+        DiscoveryOutcome::Unsupported { diagnostic } => {
+            anyhow::bail!("required {label} is unsupported: {diagnostic}")
+        }
+        DiscoveryOutcome::ReadFailed { diagnostic } => {
+            anyhow::bail!("required {label} could not be read: {diagnostic}")
+        }
+    }
+}
+
+fn insert_constant(
+    output: &mut BTreeMap<String, GeneratedConstant>,
+    constant: GeneratedConstant,
+) -> anyhow::Result<()> {
+    validate_alias(&constant.name)?;
+    if output.insert(constant.name.clone(), constant).is_some() {
+        anyhow::bail!("generated constant name is duplicated");
+    }
+    Ok(())
+}
+
+pub fn validate_catalog(catalog: &GeneratedOffsetCatalog) -> anyhow::Result<()> {
+    if catalog.schema_version != OFFSETS_PROVENANCE_SCHEMA_VERSION {
+        anyhow::bail!(
+            "unsupported offsets provenance schema {} (expected {})",
+            catalog.schema_version,
+            OFFSETS_PROVENANCE_SCHEMA_VERSION
+        );
+    }
+    if catalog.build.game_version.trim().is_empty()
+        || catalog.build.module.timestamp == 0
+        || catalog.build.module.image_size == 0
+        || catalog.capture_id.as_str().trim().is_empty()
+    {
+        anyhow::bail!("generated offset catalog has an incomplete build/capture identity");
+    }
+    let mut names = BTreeMap::<&str, &GeneratedValue>::new();
+    for constant in &catalog.constants {
+        validate_alias(&constant.name)?;
+        if names.insert(&constant.name, &constant.value).is_some() {
+            anyhow::bail!(
+                "generated offset catalog does not have a name/value bijection: duplicate {}",
+                constant.name
+            );
+        }
+    }
+    if catalog.constants.is_empty() {
+        anyhow::bail!("generated offset catalog cannot be empty");
+    }
+    Ok(())
+}
+
+pub fn render_rust(catalog: &GeneratedOffsetCatalog) -> anyhow::Result<String> {
+    validate_catalog(catalog)?;
+    let mut output = String::new();
+    writeln!(
+        output,
+        "// Generated by Dumper from TslGame {}.",
+        catalog.build.game_version
+    )?;
+    writeln!(
+        output,
+        "// Source module: timestamp 0x{:08X}, image size 0x{:08X}.",
+        catalog.build.module.timestamp, catalog.build.module.image_size
+    )?;
+    writeln!(output, "// Capture ID: {}.\n", catalog.capture_id.as_str())?;
+
+    for constant in &catalog.constants {
+        let (label, detail) = provenance_comment(&constant.provenance);
+        match constant.value {
+            GeneratedValue::U64(value) => {
+                writeln!(
+                    output,
+                    "pub const {}: u64 = 0x{value:X}; // {label}: {detail}",
+                    constant.name
+                )?;
+            }
+            GeneratedValue::Bool(value) => {
+                writeln!(
+                    output,
+                    "pub const {}: bool = {value}; // {label}: {detail}",
+                    constant.name
+                )?;
+            }
+        }
+    }
+    validate_rendered_rust(&output, catalog)?;
+    Ok(output)
+}
+
+fn provenance_comment(provenance: &GeneratedProvenance) -> (&'static str, String) {
+    match provenance {
+        GeneratedProvenance::Reflection {
+            path,
+            component_offsets,
+        } => {
+            let path = path
+                .iter()
+                .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let addition = if component_offsets.len() > 1 {
+                format!(
+                    " [{}]",
+                    component_offsets
+                        .iter()
+                        .map(|value| format!("0x{value:X}"))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                )
+            } else {
+                String::new()
+            };
+            ("GObjects reflection", format!("{path}{addition}"))
+        }
+        GeneratedProvenance::RuntimeDiscovery { id, .. } => {
+            ("Runtime semantic discovery", format!("{id:?}"))
+        }
+        GeneratedProvenance::Bootstrap { id, .. } => {
+            ("Bootstrap semantic discovery", format!("{id:?}"))
+        }
+    }
+}
+
+fn validate_rendered_rust(output: &str, catalog: &GeneratedOffsetCatalog) -> anyhow::Result<()> {
+    if !output.ends_with('\n') {
+        anyhow::bail!("generated Rust must end with a newline");
+    }
+    let constant_lines = output
+        .lines()
+        .filter(|line| line.starts_with("pub const "))
+        .collect::<Vec<_>>();
+    if constant_lines.len() != catalog.constants.len() {
+        anyhow::bail!("generated Rust and provenance do not have a name/value bijection");
+    }
+    for constant in &catalog.constants {
+        let declaration = match constant.value {
+            GeneratedValue::U64(value) => {
+                format!("pub const {}: u64 = 0x{value:X};", constant.name)
+            }
+            GeneratedValue::Bool(value) => {
+                format!("pub const {}: bool = {value};", constant.name)
+            }
+        };
+        let matching = constant_lines
+            .iter()
+            .filter(|line| line.starts_with(&declaration))
+            .count();
+        if matching != 1 {
+            anyhow::bail!(
+                "generated Rust does not contain exactly one name/value declaration for {}",
+                constant.name
+            );
+        }
+    }
+    for line in constant_lines {
+        let valid = [
+            "// GObjects reflection:",
+            "// Runtime semantic discovery:",
+            "// Bootstrap semantic discovery:",
+        ]
+        .iter()
+        .any(|label| line.contains(label));
+        if !valid {
+            anyhow::bail!("generated Rust contains a forbidden or unknown provenance label");
+        }
+    }
+    Ok(())
+}
+
+pub fn render_provenance_json(catalog: &GeneratedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
+    validate_catalog(catalog)?;
+    serde_json::to_vec_pretty(catalog).context("serialize offsets provenance catalog")
+}
+
+pub fn provenance_path_for(output_path: &Path) -> PathBuf {
+    let stem = output_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("offsets");
+    output_path.with_file_name(format!("{stem}-provenance.json"))
+}
+
+pub fn generate_artifacts(
+    index: &SdkSnapshot,
+    manifest: &SelectionManifest,
+    output_path: &Path,
+) -> anyhow::Result<PathBuf> {
+    let catalog = resolve_catalog(index, manifest)?;
+    let rust = render_rust(&catalog)?;
+    let provenance = render_provenance_json(&catalog)?;
+    let provenance_path = provenance_path_for(output_path);
+    write_artifact_pair(output_path, rust.as_bytes(), &provenance_path, &provenance)?;
+    Ok(provenance_path)
+}
+
+#[cfg(test)]
+pub fn generate_rust(
+    index: &SdkSnapshot,
+    manifest: &SelectionManifest,
+    output_path: &Path,
+) -> anyhow::Result<()> {
+    generate_artifacts(index, manifest, output_path).map(|_| ())
+}
+
+pub fn save_and_generate(
+    index: &SdkSnapshot,
+    manifest: &SelectionManifest,
+    manifest_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<PathBuf> {
+    let catalog = resolve_catalog(index, manifest)?;
+    let rust = render_rust(&catalog)?;
+    let provenance = render_provenance_json(&catalog)?;
+    let manifest_contents =
+        toml::to_string_pretty(manifest).context("serialize selection manifest")?;
+    save_manifest_bytes(manifest_path, manifest_contents.as_bytes())?;
+    let provenance_path = provenance_path_for(output_path);
+    write_artifact_pair(output_path, rust.as_bytes(), &provenance_path, &provenance)?;
+    Ok(provenance_path)
+}
+
+fn save_manifest_bytes(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    crate::sdk_snapshot::atomic_write(path, contents)
+        .with_context(|| format!("write selection manifest {}", path.display()))
+}
+
+fn write_artifact_pair(
+    rust_path: &Path,
+    rust: &[u8],
+    provenance_path: &Path,
+    provenance: &[u8],
+) -> anyhow::Result<()> {
+    let old_rust = std::fs::read(rust_path).ok();
+    crate::sdk_snapshot::atomic_write(rust_path, rust)
+        .with_context(|| format!("atomically replace Rust constants {}", rust_path.display()))?;
+    if let Err(error) = crate::sdk_snapshot::atomic_write(provenance_path, provenance) {
+        let rollback = match old_rust {
+            Some(bytes) => crate::sdk_snapshot::atomic_write(rust_path, &bytes),
+            None => std::fs::remove_file(rust_path).map_err(anyhow::Error::from),
+        };
+        if let Err(rollback_error) = rollback {
+            return Err(error).with_context(|| {
+                format!(
+                    "write provenance {} and roll back Rust {} ({rollback_error})",
+                    provenance_path.display(),
+                    rust_path.display()
+                )
+            });
+        }
+        return Err(error).with_context(|| {
+            format!(
+                "atomically replace provenance {}",
+                provenance_path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+pub fn suggested_alias(property: &str) -> String {
+    let mut alias = String::new();
+    let mut previous_was_lower = false;
+    for character in property.chars() {
+        if character.is_ascii_alphanumeric() {
+            if character.is_ascii_uppercase() && previous_was_lower && !alias.ends_with('_') {
+                alias.push('_');
+            }
+            alias.push(character.to_ascii_uppercase());
+            previous_was_lower = character.is_ascii_lowercase();
+        } else if !alias.is_empty() && !alias.ends_with('_') {
+            alias.push('_');
+            previous_was_lower = false;
+        }
+    }
+    alias.trim_matches('_').to_owned()
+}
+
+pub fn discovery_status<T>(outcome: &DiscoveryOutcome<T>) -> DiscoveryStatus {
+    outcome.status()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk_snapshot::{
+        AggregateKind, NormalizedType, SdkAggregate, SdkPackage, SdkProperty,
+    };
+
+    fn property(
+        name: &str,
+        offset: u32,
+        boundary: BoundaryKind,
+        target: Option<AggregateIdentity>,
+    ) -> SdkProperty {
+        SdkProperty {
+            name: name.into(),
+            cpp_type: "fixture".into(),
+            offset,
+            element_size: 8,
+            array_dim: 1,
+            size: 8,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType { boundary, target },
+        }
+    }
+
+    fn aggregate(
+        package: &str,
+        kind: AggregateKind,
+        name: &str,
+        properties: Vec<SdkProperty>,
+    ) -> SdkAggregate {
+        SdkAggregate {
+            kind,
+            package: package.into(),
+            name: name.into(),
+            cpp_name: name.into(),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x100,
+            alignment: 8,
+            properties,
+            functions: vec![],
+        }
+    }
+
+    fn fixture() -> SdkSnapshot {
+        let vector_id = AggregateIdentity {
+            package: "Core".into(),
+            owner_kind: AggregateKind::Struct,
+            owner: "Vector".into(),
+        };
+        let provenance = crate::sdk_snapshot::test_provenance("v2", 0x12, 0x2000_0000);
+        let (bootstrap_discoveries, runtime_discoveries) =
+            crate::sdk_snapshot::test_required_discoveries(
+                &provenance,
+                0x1000,
+                0x2000,
+                0x3000,
+                0x4000,
+            );
+        SdkSnapshot {
+            schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            provenance,
+            packages: BTreeMap::from([
+                (
+                    "Engine".into(),
+                    SdkPackage {
+                        classes: vec![aggregate(
+                            "Engine",
+                            AggregateKind::Class,
+                            "Actor",
+                            vec![
+                                property(
+                                    "Location",
+                                    0x20,
+                                    BoundaryKind::InlineStruct,
+                                    Some(vector_id),
+                                ),
+                                property("Owner", 0x30, BoundaryKind::UObjectReference, None),
+                            ],
+                        )],
+                        ..SdkPackage::default()
+                    },
+                ),
+                (
+                    "Core".into(),
+                    SdkPackage {
+                        structs: vec![aggregate(
+                            "Core",
+                            AggregateKind::Struct,
+                            "Vector",
+                            vec![property("X", 0x8, BoundaryKind::Scalar, None)],
+                        )],
+                        ..SdkPackage::default()
+                    },
+                ),
+            ]),
+            bootstrap_discoveries,
+            runtime_discoveries,
+        }
+    }
+
+    fn step(package: &str, kind: AggregateKind, owner: &str, property: &str) -> SdkSelector {
+        SdkSelector {
+            package: package.into(),
+            owner_kind: kind,
+            owner: owner.into(),
+            property: property.into(),
+        }
+    }
+
+    fn selection(name: &str, path: Vec<SdkSelector>) -> ReflectionSelection {
+        ReflectionSelection {
+            name: name.into(),
+            selector: ReflectionSelector::ExactPath { path },
+        }
+    }
+
+    #[test]
+    fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
+        assert_eq!(SELECTION_SCHEMA_VERSION, 3);
+        for legacy in [
+            "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
+            "last_generated_sdk={game_version='old'}",
+            "[[offsets]]\nname='OLD'\naccepted_offset=16",
+            "[[reflection]]\nname='OLD'\nfallback='manual'",
+        ] {
+            let source = format!("schema_version=3\n{legacy}\n");
+            assert!(
+                toml::from_str::<SelectionManifest>(&source).is_err(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn relocated_exact_reflection_values_generate_without_numeric_acceptance() {
+        let mut index = fixture();
+        let manifest = SelectionManifest {
+            schema_version: SELECTION_SCHEMA_VERSION,
+            reflection: vec![selection(
+                "LOCATION_X",
+                vec![
+                    step("Engine", AggregateKind::Class, "Actor", "Location"),
+                    step("Core", AggregateKind::Struct, "Vector", "X"),
+                ],
+            )],
+        };
+        assert_eq!(
+            resolve_selection(&index, &manifest.reflection[0]).current_offset,
+            Some(0x28)
+        );
+        index.packages.get_mut("Engine").unwrap().classes[0].properties[0].offset = 0x90;
+        assert_eq!(
+            resolve_selection(&index, &manifest.reflection[0]).current_offset,
+            Some(0x98)
+        );
+        assert!(resolve_catalog(&index, &manifest).is_ok());
+    }
+
+    #[test]
+    fn duplicate_exact_declarations_are_ambiguous_even_when_numbers_match() {
+        let mut index = fixture();
+        let duplicate = index.packages["Engine"].classes[0].properties[0].clone();
+        index.packages.get_mut("Engine").unwrap().classes[0]
+            .properties
+            .push(duplicate);
+        index.verify().unwrap();
+        let entry = selection(
+            "LOCATION",
+            vec![step("Engine", AggregateKind::Class, "Actor", "Location")],
+        );
+        let resolution = resolve_selection(&index, &entry);
+        assert_eq!(resolution.status, SelectionStatus::Ambiguous);
+        assert!(
+            resolve_catalog(
+                &index,
+                &SelectionManifest {
+                    schema_version: SELECTION_SCHEMA_VERSION,
+                    reflection: vec![entry],
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn semantic_alias_framework_is_typed_and_fails_closed_without_runtime_validator() {
+        let entry = ReflectionSelection {
+            name: "VELOCITY_ALIAS".into(),
+            selector: ReflectionSelector::SemanticAlias {
+                selector: SemanticAliasSelector {
+                    owner: AggregateIdentity {
+                        package: "Engine".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "SceneComponent".into(),
+                    },
+                    reflected_type: TypePredicate::CppType {
+                        exact: "FVector".into(),
+                    },
+                    size: Some(12),
+                    required_flags: 0,
+                    neighborhood: vec![],
+                    runtime_validator: RuntimeInvariantId::TemporalVelocity,
+                },
+            },
+        };
+        let resolution = resolve_selection(&fixture(), &entry);
+        assert_eq!(resolution.status, SelectionStatus::Unsupported);
+        assert!(resolution.reason.unwrap().contains("fail closed"));
+    }
+
+    #[test]
+    fn stale_build_capture_and_ambiguous_required_discoveries_preserve_old_artifacts() {
+        let manifest = SelectionManifest::default();
+        let root = std::env::temp_dir().join(format!(
+            "offset_generator_preserve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let output = root.join("offsets.rs");
+        let provenance = provenance_path_for(&output);
+        std::fs::write(&output, b"old rust\n").unwrap();
+        std::fs::write(&provenance, b"old provenance\n").unwrap();
+
+        let mut stale = fixture();
+        match &mut stale.bootstrap_discoveries[0] {
+            BootstrapDiscoveryRecord::Decrypt(record) => {
+                record.capture_id = CaptureId::new("stale").unwrap()
+            }
+            _ => unreachable!(),
+        }
+        assert!(generate_artifacts(&stale, &manifest, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old rust\n");
+        assert_eq!(std::fs::read(&provenance).unwrap(), b"old provenance\n");
+
+        let mut ambiguous = fixture();
+        ambiguous.runtime_discoveries[0].outcome = DiscoveryOutcome::Ambiguous {
+            diagnostic: "two live worlds survived".into(),
+        };
+        ambiguous.runtime_discoveries[0].accounting = CandidateAccounting {
+            examined: 2,
+            viable: 2,
+            accepted: 0,
+        };
+        assert!(generate_artifacts(&ambiguous, &manifest, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old rust\n");
+        assert_eq!(std::fs::read(&provenance).unwrap(), b"old provenance\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn catalog_and_rust_have_exact_name_value_bijection_and_fixed_labels() {
+        let manifest = SelectionManifest {
+            schema_version: SELECTION_SCHEMA_VERSION,
+            reflection: vec![selection(
+                "LOCATION_X",
+                vec![
+                    step("Engine", AggregateKind::Class, "Actor", "Location"),
+                    step("Core", AggregateKind::Struct, "Vector", "X"),
+                ],
+            )],
+        };
+        let catalog = resolve_catalog(&fixture(), &manifest).unwrap();
+        let json = render_provenance_json(&catalog).unwrap();
+        let decoded: GeneratedOffsetCatalog = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded, catalog);
+        let rust = render_rust(&catalog).unwrap();
+        assert_eq!(
+            rust.lines()
+                .filter(|line| line.starts_with("pub const "))
+                .count(),
+            catalog.constants.len()
+        );
+        for constant in &catalog.constants {
+            assert_eq!(
+                rust.matches(&format!("pub const {}:", constant.name))
+                    .count(),
+                1
+            );
+        }
+        for line in rust.lines().filter(|line| line.starts_with("pub const ")) {
+            assert!(
+                line.contains("// GObjects reflection:")
+                    || line.contains("// Runtime semantic discovery:")
+                    || line.contains("// Bootstrap semantic discovery:")
+            );
+            let lower = line.to_ascii_lowercase();
+            assert!(!lower.contains("build-verified:"));
+            assert!(!lower.contains("manual:"));
+            assert!(!lower.contains("aob:"));
+        }
+    }
+
+    #[test]
+    fn actor_array_path_generates_separate_pointer_and_array_components() {
+        let catalog = resolve_catalog(&fixture(), &SelectionManifest::default()).unwrap();
+        let values = catalog
+            .constants
+            .iter()
+            .filter_map(|constant| match constant.value {
+                GeneratedValue::U64(value) => Some((constant.name.as_str(), value)),
+                GeneratedValue::Bool(_) => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(values["ACTOR_CONTAINER"], 0x80);
+        assert_eq!(values["ACTORS_ARRAY"], 0x20);
+        assert_eq!(values["ACTORS_ARRAY_DATA"], 0);
+        assert_eq!(values["ACTORS_ARRAY_COUNT"], 8);
+        assert_eq!(values["ACTORS_ARRAY_CAPACITY"], 12);
+        assert_ne!(values["ACTORS_ARRAY"], 0xA0);
+    }
+
+    #[test]
+    fn second_artifact_failure_rolls_back_rust() {
+        let root = std::env::temp_dir().join(format!(
+            "offset_generator_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let output = root.join("offsets.rs");
+        let provenance = provenance_path_for(&output);
+        std::fs::write(&output, b"old rust\n").unwrap();
+        std::fs::create_dir_all(&provenance).unwrap();
+
+        assert!(generate_artifacts(&fixture(), &SelectionManifest::default(), &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old rust\n");
+        assert!(provenance.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn aliases_are_validated_and_suggested_without_silent_deduplication() {
+        assert!(validate_alias("ROOT_COMPONENT").is_ok());
+        assert!(validate_alias("root").is_err());
+        assert_eq!(suggested_alias("RootComponent"), "ROOT_COMPONENT");
+        assert_eq!(suggested_alias("bIsAlive"), "B_IS_ALIVE");
+    }
+}

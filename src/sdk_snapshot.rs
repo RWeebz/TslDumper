@@ -1,0 +1,2439 @@
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildIdentity {
+    pub game_version: String,
+    pub module: crate::engine::ModuleIdentity,
+}
+
+impl BuildIdentity {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.game_version.trim().is_empty()
+            || self.module.timestamp == 0
+            || self.module.image_size == 0
+        {
+            anyhow::bail!("SDK index build identity is incomplete");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CaptureId(String);
+
+impl CaptureId {
+    pub fn new(value: impl Into<String>) -> anyhow::Result<Self> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            anyhow::bail!("capture ID cannot be empty");
+        }
+        Ok(Self(value))
+    }
+
+    pub fn for_current_invocation() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self(format!("capture-{}-{nanos}", std::process::id()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.0.trim().is_empty() {
+            anyhow::bail!("SDK index capture ID is empty");
+        }
+        Ok(())
+    }
+}
+
+impl Default for CaptureId {
+    fn default() -> Self {
+        Self("unbound".into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryKind {
+    BootstrapSemantic,
+    GObjectsReflection,
+    RuntimeSemantic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryStatus {
+    Unique,
+    Missing,
+    Ambiguous,
+    Unsupported,
+    ReadFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateAccounting {
+    pub examined: u32,
+    pub viable: u32,
+    pub accepted: u32,
+}
+
+impl CandidateAccounting {
+    fn validate(self, status: DiscoveryStatus, label: &str) -> anyhow::Result<()> {
+        if self.viable > self.examined || self.accepted > self.viable {
+            anyhow::bail!(
+                "{label} candidate accounting is inconsistent: examined={}, viable={}, accepted={}",
+                self.examined,
+                self.viable,
+                self.accepted
+            );
+        }
+        match status {
+            DiscoveryStatus::Unique if self.viable != 1 || self.accepted != 1 => {
+                anyhow::bail!(
+                    "{label} unique outcome requires exactly one viable and accepted candidate"
+                );
+            }
+            DiscoveryStatus::Missing if self.viable != 0 || self.accepted != 0 => {
+                anyhow::bail!("{label} missing outcome must have no viable or accepted candidate");
+            }
+            DiscoveryStatus::Ambiguous if self.viable < 2 || self.accepted != 0 => {
+                anyhow::bail!(
+                    "{label} ambiguous outcome requires at least two viable and no accepted candidates"
+                );
+            }
+            DiscoveryStatus::Unsupported | DiscoveryStatus::ReadFailed if self.accepted != 0 => {
+                anyhow::bail!("{label} unresolved outcome cannot accept a candidate");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SemanticAnchor {
+    ExactObjectName {
+        full_name: String,
+    },
+    ExactClassName {
+        full_name: String,
+    },
+    PatternCandidate {
+        pattern_id: String,
+        raw_match_count: u32,
+        decoded_target_count: u32,
+    },
+    NamePoolAnchors {
+        names: Vec<String>,
+    },
+    SlotIndexAgreement,
+    MetaclassClosure,
+    AcyclicOuterChain,
+    AggregateGraphConsistency,
+    PropertyBoundaryConsistency,
+    RuntimeOwnershipChain {
+        description: String,
+    },
+    RuntimeValueInvariant {
+        description: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationPredicate {
+    CanonicalPointer,
+    BoundedCount,
+    CandidateExecutableStructure,
+    ChildProcessCompleted,
+    CrossCandidateConsistency,
+    NameAnchorCoverage,
+    SlotMatchesInternalIndex,
+    ClassClosure,
+    OuterChainAcyclic,
+    LinkedListAcyclic,
+    PropertyInsideAggregate,
+    ExactClassMembership,
+    TransformTranslationAgreement,
+    TemporalAgreement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidationEvidence {
+    pub predicate: ValidationPredicate,
+    pub sample_count: u32,
+    pub passed_count: u32,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapDiscoveryId {
+    Decrypt,
+    GNames,
+    GObjects,
+    UObjectLayout,
+    ReflectionLayout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeOffsetId {
+    GWorld,
+    ActorsArray,
+    GameInstance,
+    LocalPlayers,
+    PlayerController,
+    ComponentToWorld,
+    RootComponentTranslation,
+    ComponentVelocity,
+    BoneArray,
+    TrajectoryGravityZ,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "identity",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum DiscoveryReference {
+    Bootstrap(BootstrapDiscoveryId),
+    Runtime(RuntimeOffsetId),
+    ExactDeclaration(SdkSelector),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryDependency {
+    pub discovery: DiscoveryReference,
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    content = "detail",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum DiscoveryOutcome<T> {
+    Unique { value: T },
+    Missing { diagnostic: String },
+    Ambiguous { diagnostic: String },
+    Unsupported { diagnostic: String },
+    ReadFailed { diagnostic: String },
+}
+
+impl<T> DiscoveryOutcome<T> {
+    pub fn status(&self) -> DiscoveryStatus {
+        match self {
+            Self::Unique { .. } => DiscoveryStatus::Unique,
+            Self::Missing { .. } => DiscoveryStatus::Missing,
+            Self::Ambiguous { .. } => DiscoveryStatus::Ambiguous,
+            Self::Unsupported { .. } => DiscoveryStatus::Unsupported,
+            Self::ReadFailed { .. } => DiscoveryStatus::ReadFailed,
+        }
+    }
+
+    pub fn value(&self) -> Option<&T> {
+        match self {
+            Self::Unique { value } => Some(value),
+            _ => None,
+        }
+    }
+
+    fn diagnostic(&self) -> Option<&str> {
+        match self {
+            Self::Unique { .. } => None,
+            Self::Missing { diagnostic }
+            | Self::Ambiguous { diagnostic }
+            | Self::Unsupported { diagnostic }
+            | Self::ReadFailed { diagnostic } => Some(diagnostic),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecryptValue {
+    pub routine_storage_rva: u32,
+    pub supports_primary_keyed: bool,
+    pub supports_secondary_keyed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GNamesValue {
+    pub storage_rva: u32,
+    pub pointer_read_offset: u32,
+    pub chunk_size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GObjectsValue {
+    pub array_storage_rva: u32,
+    pub item_stride: u32,
+    pub item_object_offset: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordDecoder32 {
+    pub xor_key: u32,
+    pub rotate_right: u32,
+    pub shift_left: u32,
+    pub left_mask: u32,
+    pub shift_right: u32,
+    pub right_mask: u32,
+    pub final_xor: u32,
+}
+
+impl From<crate::engine::BitMix32> for WordDecoder32 {
+    fn from(value: crate::engine::BitMix32) -> Self {
+        Self {
+            xor_key: value.xor_key,
+            rotate_right: value.rotate_right,
+            shift_left: value.shift_left,
+            left_mask: value.left_mask,
+            shift_right: value.shift_right,
+            right_mask: value.right_mask,
+            final_xor: value.final_xor,
+        }
+    }
+}
+
+impl From<WordDecoder32> for crate::engine::BitMix32 {
+    fn from(value: WordDecoder32) -> Self {
+        Self {
+            xor_key: value.xor_key,
+            rotate_right: value.rotate_right,
+            shift_left: value.shift_left,
+            left_mask: value.left_mask,
+            shift_right: value.shift_right,
+            right_mask: value.right_mask,
+            final_xor: value.final_xor,
+        }
+    }
+}
+
+/// A detached, reproducible 64-bit UObject pointer decoder.  Pointer decoder
+/// programs are part of the evidence that authorizes a GObjects walk; storing
+/// only their resulting invocation-local pointers would be circular.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordDecoder64 {
+    pub xor_key: u64,
+    pub rotate_right: u32,
+    pub shift_left: u32,
+    pub left_mask: u64,
+    pub shift_right: u32,
+    pub right_mask: u64,
+    pub final_xor: u64,
+}
+
+impl From<crate::engine::BitMix64> for WordDecoder64 {
+    fn from(value: crate::engine::BitMix64) -> Self {
+        Self {
+            xor_key: value.xor_key,
+            rotate_right: value.rotate_right,
+            shift_left: value.shift_left,
+            left_mask: value.left_mask,
+            shift_right: value.shift_right,
+            right_mask: value.right_mask,
+            final_xor: value.final_xor,
+        }
+    }
+}
+
+impl From<WordDecoder64> for crate::engine::BitMix64 {
+    fn from(value: WordDecoder64) -> Self {
+        Self {
+            xor_key: value.xor_key,
+            rotate_right: value.rotate_right,
+            shift_left: value.shift_left,
+            left_mask: value.left_mask,
+            shift_right: value.shift_right,
+            right_mask: value.right_mask,
+            final_xor: value.final_xor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UObjectLayoutValue {
+    pub object_size: u32,
+    pub internal_index_offset: u32,
+    pub class_offset: u32,
+    pub name_index_offset: u32,
+    pub name_number_offset: u32,
+    pub outer_offset: u32,
+    pub name_index_high: bool,
+    pub secondary_name_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_index_decoder: Option<WordDecoder32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_index_decoder: Option<WordDecoder32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_number_decoder: Option<WordDecoder32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_decoder: Option<WordDecoder64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_decoder: Option<WordDecoder64>,
+}
+
+impl UObjectLayoutValue {
+    /// Reconstruct only the persisted UObject transforms. Field displacements
+    /// are deliberately kept separate from reflection layout discovery.
+    pub fn transforms(&self) -> crate::engine::UObjectTransforms {
+        crate::engine::UObjectTransforms {
+            internal_index: self.internal_index_decoder.map(Into::into),
+            name_low: if self.name_index_high {
+                self.name_number_decoder.map(Into::into)
+            } else {
+                self.name_index_decoder.map(Into::into)
+            },
+            name_high: if self.name_index_high {
+                self.name_index_decoder.map(Into::into)
+            } else {
+                self.name_number_decoder.map(Into::into)
+            },
+            name_index_high: self.name_index_high,
+            name_secondary_index: self.secondary_name_enabled,
+            class: self.class_decoder.map(Into::into),
+            outer: self.outer_decoder.map(Into::into),
+            ..crate::engine::UObjectTransforms::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReflectionLayoutValue {
+    pub ufield_next: u32,
+    pub ustruct_children: u32,
+    pub ustruct_child_properties: u32,
+    pub ustruct_properties_size: u32,
+    pub ustruct_min_alignment: u32,
+    pub ustruct_super: u32,
+    pub uproperty_array_dim: u32,
+    pub uproperty_element_size: u32,
+    pub uproperty_flags: u32,
+    pub property_offset_storage: u32,
+    pub property_offset_encoding: crate::engine::PropertyOffsetEncoding,
+    pub uproperty_type_data: u32,
+    pub uproperty_type_data_2: u32,
+    pub bool_byte_offset: u32,
+    pub bool_byte_mask: u32,
+    pub bool_field_mask: u32,
+    pub uenum_names: u32,
+    pub uenum_name_index: u32,
+    pub ufunction_flags: u32,
+}
+
+impl ReflectionLayoutValue {
+    pub fn apply_to_uobject(&self, uobject: &UObjectLayoutValue) -> crate::engine::Ue4Layout {
+        crate::engine::Ue4Layout {
+            gnames_chunks: 0,
+            fuobject_item_size: 0,
+            fuobject_item_object: 0,
+            uobject_size: uobject.object_size as usize,
+            uobject_internal_index: uobject.internal_index_offset.into(),
+            uobject_class: uobject.class_offset.into(),
+            uobject_name_number: uobject.name_number_offset.into(),
+            uobject_name_index: uobject.name_index_offset.into(),
+            uobject_outer: uobject.outer_offset.into(),
+            uobject_decrypt: uobject.transforms(),
+            ufield_next: self.ufield_next.into(),
+            ustruct_children: self.ustruct_children.into(),
+            ustruct_child_properties: self.ustruct_child_properties.into(),
+            ustruct_properties_size: self.ustruct_properties_size.into(),
+            ustruct_min_alignment: self.ustruct_min_alignment.into(),
+            ustruct_super: self.ustruct_super.into(),
+            uproperty_array_dim: self.uproperty_array_dim.into(),
+            uproperty_element_size: self.uproperty_element_size.into(),
+            uproperty_flags: self.uproperty_flags.into(),
+            uproperty_offset: self.property_offset_storage.into(),
+            uproperty_offset_encoding: self.property_offset_encoding,
+            uproperty_type_data: self.uproperty_type_data.into(),
+            uproperty_type_data_2: self.uproperty_type_data_2.into(),
+            bool_byte_offset: self.bool_byte_offset.into(),
+            bool_byte_mask: self.bool_byte_mask.into(),
+            bool_field_mask: self.bool_field_mask.into(),
+            uenum_names: self.uenum_names.into(),
+            uenum_name_index: self.uenum_name_index.into(),
+            ufunction_flags: self.ufunction_flags.into(),
+        }
+    }
+}
+
+macro_rules! evidence_record {
+    ($name:ident, $value:ty) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            pub outcome: DiscoveryOutcome<$value>,
+            pub build: BuildIdentity,
+            pub capture_id: CaptureId,
+            pub accounting: CandidateAccounting,
+            pub anchors: Vec<SemanticAnchor>,
+            pub validations: Vec<ValidationEvidence>,
+            pub dependencies: Vec<DiscoveryDependency>,
+        }
+    };
+}
+
+evidence_record!(DecryptEvidence, DecryptValue);
+evidence_record!(GNamesEvidence, GNamesValue);
+evidence_record!(GObjectsEvidence, GObjectsValue);
+evidence_record!(UObjectLayoutEvidence, UObjectLayoutValue);
+evidence_record!(ReflectionLayoutEvidence, ReflectionLayoutValue);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "id",
+    content = "evidence",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum BootstrapDiscoveryRecord {
+    Decrypt(DecryptEvidence),
+    GNames(GNamesEvidence),
+    GObjects(GObjectsEvidence),
+    UObjectLayout(UObjectLayoutEvidence),
+    ReflectionLayout(ReflectionLayoutEvidence),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuntimeDiscoveryValue {
+    ModuleRva {
+        rva: u32,
+    },
+    MemberOffset {
+        offset: u32,
+    },
+    ArrayField {
+        field_offset: u32,
+        data_member_offset: u32,
+        count_member_offset: u32,
+        capacity_member_offset: u32,
+    },
+    /// A pointer-bearing Level member followed by a container-local TArray.
+    /// The two offsets are intentionally separate: crossing the UObject
+    /// reference is an address-space transition, not inline composition.
+    ActorArrayPath {
+        level_to_container_offset: u32,
+        array_field_offset: u32,
+        data_member_offset: u32,
+        count_member_offset: u32,
+        capacity_member_offset: u32,
+    },
+    TransformField {
+        transform_offset: u32,
+        translation_member_offset: u32,
+    },
+}
+
+pub type RuntimeDiscoveryOutcome = DiscoveryOutcome<RuntimeDiscoveryValue>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeDiscoveryRecord {
+    pub id: RuntimeOffsetId,
+    pub outcome: RuntimeDiscoveryOutcome,
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+    pub accounting: CandidateAccounting,
+    pub anchors: Vec<SemanticAnchor>,
+    pub validations: Vec<ValidationEvidence>,
+    pub dependencies: Vec<DiscoveryDependency>,
+}
+
+fn validate_evidence<T>(
+    label: &str,
+    outcome: &DiscoveryOutcome<T>,
+    build: &BuildIdentity,
+    capture_id: &CaptureId,
+    accounting: CandidateAccounting,
+    anchors: &[SemanticAnchor],
+    validations: &[ValidationEvidence],
+    dependencies: &[DiscoveryDependency],
+    root: &SdkProvenance,
+) -> anyhow::Result<()> {
+    if build != &root.build || capture_id != &root.capture_id {
+        anyhow::bail!("{label} build/capture identity does not match the SDK index root");
+    }
+    accounting.validate(outcome.status(), label)?;
+    for dependency in dependencies {
+        if dependency.build != root.build || dependency.capture_id != root.capture_id {
+            anyhow::bail!("{label} dependency has a stale or mismatched build/capture identity");
+        }
+    }
+    if outcome.status() == DiscoveryStatus::Unique {
+        if anchors.is_empty() || validations.is_empty() {
+            anyhow::bail!(
+                "{label} unique outcome requires semantic anchors and validation evidence"
+            );
+        }
+        for validation in validations {
+            if validation.sample_count == 0
+                || validation.passed_count != validation.sample_count
+                || validation.detail.trim().is_empty()
+            {
+                anyhow::bail!("{label} contains incomplete or failing validation evidence");
+            }
+        }
+    } else if outcome
+        .diagnostic()
+        .is_none_or(|diagnostic| diagnostic.trim().is_empty())
+    {
+        anyhow::bail!("{label} unresolved outcome requires an actionable diagnostic");
+    }
+    Ok(())
+}
+
+fn validate_rva(label: &str, rva: u32, build: &BuildIdentity) -> anyhow::Result<()> {
+    if rva == 0 || rva >= build.module.image_size {
+        anyhow::bail!(
+            "{label} RVA 0x{rva:X} is zero or outside image size 0x{:X}",
+            build.module.image_size
+        );
+    }
+    Ok(())
+}
+
+fn require_bootstrap_shape(
+    label: &str,
+    outcome_is_unique: bool,
+    anchors: &[SemanticAnchor],
+    validations: &[ValidationEvidence],
+    dependencies: &[DiscoveryDependency],
+    required_anchors: &[fn(&SemanticAnchor) -> bool],
+    required_validations: &[ValidationPredicate],
+    required_dependencies: &[BootstrapDiscoveryId],
+) -> anyhow::Result<()> {
+    if !outcome_is_unique {
+        return Ok(());
+    }
+    if required_anchors
+        .iter()
+        .any(|required| !anchors.iter().any(required))
+        || required_validations.iter().any(|required| {
+            !validations
+                .iter()
+                .any(|validation| validation.predicate == *required)
+        })
+        || dependencies.len() != required_dependencies.len()
+        || required_dependencies.iter().any(|required| {
+            !dependencies
+                .iter()
+                .any(|dependency| dependency.discovery == DiscoveryReference::Bootstrap(*required))
+        })
+    {
+        anyhow::bail!(
+            "{label} unique evidence does not prove its stage-specific decoded structure, live semantics, and prerequisite set before consumption"
+        );
+    }
+    Ok(())
+}
+
+fn pattern_anchor(anchor: &SemanticAnchor) -> bool {
+    matches!(
+        anchor,
+        SemanticAnchor::PatternCandidate {
+            pattern_id,
+            decoded_target_count,
+            ..
+        } if !pattern_id.trim().is_empty() && *decoded_target_count > 0
+    )
+}
+
+impl BootstrapDiscoveryRecord {
+    pub fn id(&self) -> BootstrapDiscoveryId {
+        match self {
+            Self::Decrypt(_) => BootstrapDiscoveryId::Decrypt,
+            Self::GNames(_) => BootstrapDiscoveryId::GNames,
+            Self::GObjects(_) => BootstrapDiscoveryId::GObjects,
+            Self::UObjectLayout(_) => BootstrapDiscoveryId::UObjectLayout,
+            Self::ReflectionLayout(_) => BootstrapDiscoveryId::ReflectionLayout,
+        }
+    }
+
+    pub fn kind(&self) -> DiscoveryKind {
+        DiscoveryKind::BootstrapSemantic
+    }
+
+    fn dependencies(&self) -> &[DiscoveryDependency] {
+        match self {
+            Self::Decrypt(record) => &record.dependencies,
+            Self::GNames(record) => &record.dependencies,
+            Self::GObjects(record) => &record.dependencies,
+            Self::UObjectLayout(record) => &record.dependencies,
+            Self::ReflectionLayout(record) => &record.dependencies,
+        }
+    }
+
+    fn validate(&self, root: &SdkProvenance) -> anyhow::Result<()> {
+        macro_rules! common {
+            ($label:literal, $record:expr) => {{
+                let record = $record;
+                validate_evidence(
+                    $label,
+                    &record.outcome,
+                    &record.build,
+                    &record.capture_id,
+                    record.accounting,
+                    &record.anchors,
+                    &record.validations,
+                    &record.dependencies,
+                    root,
+                )?;
+                record
+            }};
+        }
+        match self {
+            Self::Decrypt(record) => {
+                let record = common!("decrypt discovery", record);
+                require_bootstrap_shape(
+                    "decrypt discovery",
+                    record.outcome.value().is_some(),
+                    &record.anchors,
+                    &record.validations,
+                    &record.dependencies,
+                    &[pattern_anchor],
+                    &[ValidationPredicate::CandidateExecutableStructure],
+                    &[],
+                )?;
+                if let Some(value) = record.outcome.value() {
+                    validate_rva(
+                        "decrypt routine storage",
+                        value.routine_storage_rva,
+                        &record.build,
+                    )?;
+                }
+            }
+            Self::GNames(record) => {
+                let record = common!("GNames discovery", record);
+                require_bootstrap_shape(
+                    "GNames discovery",
+                    record.outcome.value().is_some(),
+                    &record.anchors,
+                    &record.validations,
+                    &record.dependencies,
+                    &[
+                        |anchor| matches!(anchor, SemanticAnchor::NamePoolAnchors { names } if !names.is_empty()),
+                    ],
+                    &[
+                        ValidationPredicate::BoundedCount,
+                        ValidationPredicate::NameAnchorCoverage,
+                    ],
+                    &[BootstrapDiscoveryId::Decrypt],
+                )?;
+                if let Some(value) = record.outcome.value() {
+                    validate_rva("GNames storage", value.storage_rva, &record.build)?;
+                    if value.chunk_size == 0 {
+                        anyhow::bail!("GNames discovery chunk size cannot be zero");
+                    }
+                }
+            }
+            Self::GObjects(record) => {
+                let record = common!("GObjects discovery", record);
+                require_bootstrap_shape(
+                    "GObjects discovery",
+                    record.outcome.value().is_some(),
+                    &record.anchors,
+                    &record.validations,
+                    &record.dependencies,
+                    &[
+                        pattern_anchor,
+                        |anchor| matches!(anchor, SemanticAnchor::SlotIndexAgreement),
+                        |anchor| matches!(anchor, SemanticAnchor::MetaclassClosure),
+                        |anchor| matches!(anchor, SemanticAnchor::AcyclicOuterChain),
+                    ],
+                    &[
+                        ValidationPredicate::BoundedCount,
+                        ValidationPredicate::ClassClosure,
+                    ],
+                    &[BootstrapDiscoveryId::Decrypt, BootstrapDiscoveryId::GNames],
+                )?;
+                if let Some(value) = record.outcome.value() {
+                    validate_rva(
+                        "GObjects array storage",
+                        value.array_storage_rva,
+                        &record.build,
+                    )?;
+                    if value.item_stride == 0 {
+                        anyhow::bail!("GObjects discovery item stride cannot be zero");
+                    }
+                }
+            }
+            Self::UObjectLayout(record) => {
+                let record = common!("UObject layout discovery", record);
+                require_bootstrap_shape(
+                    "UObject layout discovery",
+                    record.outcome.value().is_some(),
+                    &record.anchors,
+                    &record.validations,
+                    &record.dependencies,
+                    &[
+                        |anchor| matches!(anchor, SemanticAnchor::SlotIndexAgreement),
+                        |anchor| matches!(anchor, SemanticAnchor::NamePoolAnchors { names } if !names.is_empty()),
+                        |anchor| matches!(anchor, SemanticAnchor::MetaclassClosure),
+                        |anchor| matches!(anchor, SemanticAnchor::AcyclicOuterChain),
+                    ],
+                    &[
+                        ValidationPredicate::SlotMatchesInternalIndex,
+                        ValidationPredicate::NameAnchorCoverage,
+                    ],
+                    &[BootstrapDiscoveryId::GNames, BootstrapDiscoveryId::GObjects],
+                )?;
+                if record
+                    .outcome
+                    .value()
+                    .is_some_and(|value| value.object_size == 0)
+                {
+                    anyhow::bail!("UObject layout object size cannot be zero");
+                }
+            }
+            Self::ReflectionLayout(record) => {
+                let record = common!("reflection layout discovery", record);
+                require_bootstrap_shape(
+                    "reflection layout discovery",
+                    record.outcome.value().is_some(),
+                    &record.anchors,
+                    &record.validations,
+                    &record.dependencies,
+                    &[
+                        |anchor| matches!(anchor, SemanticAnchor::AggregateGraphConsistency),
+                        |anchor| matches!(anchor, SemanticAnchor::PropertyBoundaryConsistency),
+                    ],
+                    &[
+                        ValidationPredicate::LinkedListAcyclic,
+                        ValidationPredicate::PropertyInsideAggregate,
+                    ],
+                    &[
+                        BootstrapDiscoveryId::GObjects,
+                        BootstrapDiscoveryId::UObjectLayout,
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_preconsumption_bootstrap(
+    provenance: &SdkProvenance,
+    records: &[BootstrapDiscoveryRecord],
+) -> anyhow::Result<()> {
+    const REQUIRED_ORDER: [BootstrapDiscoveryId; 5] = [
+        BootstrapDiscoveryId::Decrypt,
+        BootstrapDiscoveryId::GNames,
+        BootstrapDiscoveryId::GObjects,
+        BootstrapDiscoveryId::UObjectLayout,
+        BootstrapDiscoveryId::ReflectionLayout,
+    ];
+    if records.len() != REQUIRED_ORDER.len() {
+        anyhow::bail!(
+            "pre-consumption bootstrap requires exactly {} accepted stages, found {}",
+            REQUIRED_ORDER.len(),
+            records.len()
+        );
+    }
+    let mut accepted = BTreeSet::new();
+    for (record, expected) in records.iter().zip(REQUIRED_ORDER) {
+        if record.id() != expected {
+            anyhow::bail!(
+                "pre-consumption bootstrap stage {:?} appeared where {:?} was required",
+                record.id(),
+                expected
+            );
+        }
+        for dependency in record.dependencies() {
+            match &dependency.discovery {
+                DiscoveryReference::Bootstrap(id) if accepted.contains(id) => {}
+                _ => anyhow::bail!(
+                    "bootstrap discovery {:?} dependency {:?} was not accepted before consumption",
+                    record.id(),
+                    dependency.discovery
+                ),
+            }
+        }
+        record.validate(provenance)?;
+        accepted.insert(record.id());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_pre_gnames_bootstrap(
+    provenance: &SdkProvenance,
+    records: &[BootstrapDiscoveryRecord],
+) -> anyhow::Result<()> {
+    const REQUIRED_ORDER: [BootstrapDiscoveryId; 2] =
+        [BootstrapDiscoveryId::Decrypt, BootstrapDiscoveryId::GNames];
+    if records.len() != REQUIRED_ORDER.len() {
+        anyhow::bail!(
+            "pre-GNames bootstrap requires exactly {} accepted stages, found {}",
+            REQUIRED_ORDER.len(),
+            records.len()
+        );
+    }
+    let mut accepted = BTreeSet::new();
+    for (record, expected) in records.iter().zip(REQUIRED_ORDER) {
+        if record.id() != expected {
+            anyhow::bail!(
+                "pre-GNames bootstrap stage {:?} appeared where {:?} was required",
+                record.id(),
+                expected
+            );
+        }
+        for dependency in record.dependencies() {
+            match &dependency.discovery {
+                DiscoveryReference::Bootstrap(id) if accepted.contains(id) => {}
+                _ => anyhow::bail!(
+                    "pre-GNames bootstrap discovery {:?} dependency {:?} was not accepted before consumption",
+                    record.id(),
+                    dependency.discovery
+                ),
+            }
+        }
+        record.validate(provenance)?;
+        accepted.insert(record.id());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_pre_gobjects_bootstrap(
+    provenance: &SdkProvenance,
+    records: &[BootstrapDiscoveryRecord],
+) -> anyhow::Result<()> {
+    const REQUIRED_ORDER: [BootstrapDiscoveryId; 4] = [
+        BootstrapDiscoveryId::Decrypt,
+        BootstrapDiscoveryId::GNames,
+        BootstrapDiscoveryId::GObjects,
+        BootstrapDiscoveryId::UObjectLayout,
+    ];
+    if records.len() != REQUIRED_ORDER.len() {
+        anyhow::bail!(
+            "pre-GObjects bootstrap requires exactly {} accepted stages, found {}",
+            REQUIRED_ORDER.len(),
+            records.len()
+        );
+    }
+    let mut accepted = BTreeSet::new();
+    for (record, expected) in records.iter().zip(REQUIRED_ORDER) {
+        if record.id() != expected {
+            anyhow::bail!(
+                "pre-GObjects bootstrap stage {:?} appeared where {:?} was required",
+                record.id(),
+                expected
+            );
+        }
+        for dependency in record.dependencies() {
+            match &dependency.discovery {
+                DiscoveryReference::Bootstrap(id) if accepted.contains(id) => {}
+                _ => anyhow::bail!(
+                    "pre-GObjects bootstrap discovery {:?} dependency {:?} was not accepted before consumption",
+                    record.id(),
+                    dependency.discovery
+                ),
+            }
+        }
+        record.validate(provenance)?;
+        accepted.insert(record.id());
+    }
+    Ok(())
+}
+
+impl RuntimeDiscoveryRecord {
+    pub fn kind(&self) -> DiscoveryKind {
+        DiscoveryKind::RuntimeSemantic
+    }
+
+    fn validate(&self, root: &SdkProvenance) -> anyhow::Result<()> {
+        validate_evidence(
+            "runtime discovery",
+            &self.outcome,
+            &self.build,
+            &self.capture_id,
+            self.accounting,
+            &self.anchors,
+            &self.validations,
+            &self.dependencies,
+            root,
+        )?;
+        if self.id == RuntimeOffsetId::GWorld
+            && self.outcome.value().is_some()
+            && !self.anchors.iter().any(|anchor| {
+                matches!(
+                    anchor,
+                    SemanticAnchor::PatternCandidate {
+                        pattern_id,
+                        decoded_target_count,
+                        ..
+                    } if pattern_id == crate::bootstrap::GWORLD_STORE_PATTERN_ID
+                        && *decoded_target_count > 0
+                )
+            })
+        {
+            anyhow::bail!(
+                "unique GWorld discovery requires a decoded current-invocation direct-store pattern candidate"
+            );
+        }
+        if let Some(value) = self.outcome.value() {
+            match (self.id, value) {
+                (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => {
+                    validate_rva("GWorld storage", *rva, &self.build)?;
+                }
+                (RuntimeOffsetId::LocalPlayers, RuntimeDiscoveryValue::ArrayField { .. })
+                | (
+                    RuntimeOffsetId::ComponentToWorld | RuntimeOffsetId::RootComponentTranslation,
+                    RuntimeDiscoveryValue::TransformField { .. },
+                )
+                | (RuntimeOffsetId::ActorsArray, RuntimeDiscoveryValue::ActorArrayPath { .. })
+                | (
+                    RuntimeOffsetId::GameInstance
+                    | RuntimeOffsetId::PlayerController
+                    | RuntimeOffsetId::ComponentVelocity
+                    | RuntimeOffsetId::BoneArray
+                    | RuntimeOffsetId::TrajectoryGravityZ,
+                    RuntimeDiscoveryValue::MemberOffset { .. },
+                ) => {}
+                _ => anyhow::bail!(
+                    "runtime discovery {:?} contains a value of the wrong closed variant",
+                    self.id
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateKind {
+    Class,
+    Struct,
+}
+
+impl std::fmt::Display for AggregateKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Class => "class",
+            Self::Struct => "struct",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryKind {
+    Scalar,
+    InlineStruct,
+    Pointer,
+    UObjectReference,
+    Array,
+    Collection,
+    #[default]
+    Unknown,
+}
+
+impl BoundaryKind {
+    pub fn composition_block_reason(self) -> Option<&'static str> {
+        match self {
+            Self::InlineStruct => None,
+            Self::Pointer => Some("raw or smart pointer boundaries cannot be composed"),
+            Self::UObjectReference => Some("UObject/class reference boundaries cannot be composed"),
+            Self::Array => Some("array or indexed access cannot be composed"),
+            Self::Collection => Some("collection boundaries cannot be composed"),
+            Self::Scalar => Some("scalar properties have no reflected child declaration"),
+            Self::Unknown => Some("unknown type boundaries cannot be composed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateIdentity {
+    pub package: String,
+    pub owner_kind: AggregateKind,
+    pub owner: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedType {
+    pub boundary: BoundaryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AggregateIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkProperty {
+    pub name: String,
+    pub cpp_type: String,
+    pub offset: u32,
+    pub element_size: u32,
+    pub array_dim: u32,
+    #[serde(rename = "total_size")]
+    pub size: u32,
+    pub flags: u64,
+    pub bool_mask: Option<u8>,
+    #[serde(default)]
+    pub normalized_type: NormalizedType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkParam {
+    pub property: SdkProperty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkFunction {
+    pub name: String,
+    pub flags: u32,
+    pub params: Vec<SdkParam>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkAggregate {
+    pub kind: AggregateKind,
+    pub package: String,
+    /// Reflection identity without a generated C++ prefix.
+    pub name: String,
+    pub cpp_name: String,
+    pub super_cpp_name: Option<String>,
+    pub super_size: u32,
+    pub size: u32,
+    pub alignment: u32,
+    pub properties: Vec<SdkProperty>,
+    pub functions: Vec<SdkFunction>,
+}
+
+impl SdkAggregate {
+    pub fn identity(&self) -> AggregateIdentity {
+        AggregateIdentity {
+            package: self.package.clone(),
+            owner_kind: self.kind,
+            owner: self.name.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkEnum {
+    pub package: String,
+    pub name: String,
+    pub cpp_name: String,
+    pub variants: Vec<(String, i64)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkPackage {
+    pub classes: Vec<SdkAggregate>,
+    pub structs: Vec<SdkAggregate>,
+    pub enums: Vec<SdkEnum>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdkNameEntry {
+    pub index: i32,
+    pub name: String,
+    pub status: crate::names::NameWalkStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdkObjectEntry {
+    pub index: i32,
+    pub address: u64,
+    pub class: String,
+    pub full_name: String,
+    pub status: crate::objects::ObjectWalkStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkProvenance {
+    pub build: BuildIdentity,
+    pub capture_id: CaptureId,
+}
+
+impl SdkProvenance {
+    pub fn game_version(&self) -> &str {
+        &self.build.game_version
+    }
+
+    pub fn pe_timestamp(&self) -> u32 {
+        self.build.module.timestamp
+    }
+
+    pub fn image_size(&self) -> u32 {
+        self.build.module.image_size
+    }
+}
+
+impl Default for SdkProvenance {
+    fn default() -> Self {
+        Self {
+            build: BuildIdentity {
+                game_version: "unknown".into(),
+                module: crate::engine::ModuleIdentity {
+                    timestamp: 0,
+                    image_size: 0,
+                },
+            },
+            capture_id: CaptureId::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkSnapshot {
+    pub schema_version: u32,
+    pub provenance: SdkProvenance,
+    pub packages: BTreeMap<String, SdkPackage>,
+    #[serde(default)]
+    pub bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
+    #[serde(default)]
+    pub runtime_discoveries: Vec<RuntimeDiscoveryRecord>,
+}
+
+impl Default for SdkSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance::default(),
+            packages: BTreeMap::new(),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapturedRegistries {
+    pub names: Vec<SdkNameEntry>,
+    pub objects: Vec<SdkObjectEntry>,
+}
+
+pub struct CaptureInput {
+    pub provenance: SdkProvenance,
+    pub packages: BTreeMap<String, SdkPackage>,
+    pub bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
+    pub runtime_discoveries: Vec<RuntimeDiscoveryRecord>,
+    pub registries: CapturedRegistries,
+}
+
+#[derive(Debug)]
+pub struct CaptureResult {
+    pub snapshot: SdkSnapshot,
+    pub registries: CapturedRegistries,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkSelector {
+    pub package: String,
+    pub owner_kind: AggregateKind,
+    pub owner: String,
+    pub property: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedProperty<'a> {
+    pub aggregate: &'a SdkAggregate,
+    pub property: &'a SdkProperty,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestedOutputs {
+    pub cpp_directory: Option<PathBuf>,
+    pub index_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Artifacts {
+    pub cpp_directory: Option<PathBuf>,
+    pub index_path: Option<PathBuf>,
+}
+
+impl SdkSnapshot {
+    pub fn capture(mut input: CaptureInput) -> CaptureResult {
+        let mut diagnostics = Vec::new();
+        for (package_name, package) in &mut input.packages {
+            for aggregate in package.classes.iter_mut().chain(package.structs.iter_mut()) {
+                if aggregate.package != *package_name {
+                    diagnostics.push(format!(
+                        "aggregate {} was regrouped from {} to {}",
+                        aggregate.name, aggregate.package, package_name
+                    ));
+                    aggregate.package = package_name.clone();
+                }
+                aggregate.properties.sort_by(|left, right| {
+                    (left.offset, left.bool_mask.unwrap_or(0), &left.name).cmp(&(
+                        right.offset,
+                        right.bool_mask.unwrap_or(0),
+                        &right.name,
+                    ))
+                });
+            }
+            package.classes.sort_by(|a, b| a.cpp_name.cmp(&b.cpp_name));
+            package.structs.sort_by(|a, b| a.cpp_name.cmp(&b.cpp_name));
+            package.enums.sort_by(|a, b| a.cpp_name.cmp(&b.cpp_name));
+        }
+        input.registries.names.sort_by_key(|entry| entry.index);
+        input.registries.objects.sort_by_key(|entry| entry.index);
+        let mut snapshot = Self {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: input.provenance,
+            packages: input.packages,
+            bootstrap_discoveries: input.bootstrap_discoveries,
+            runtime_discoveries: input.runtime_discoveries,
+        };
+        snapshot.normalize_property_types();
+        CaptureResult {
+            snapshot,
+            registries: input.registries,
+            diagnostics,
+        }
+    }
+
+    fn normalize_property_types(&mut self) {
+        let mut by_cpp_name = BTreeMap::<String, Vec<AggregateIdentity>>::new();
+        for aggregate in self.aggregates() {
+            by_cpp_name
+                .entry(aggregate.cpp_name.clone())
+                .or_default()
+                .push(aggregate.identity());
+        }
+        for package in self.packages.values_mut() {
+            for aggregate in package.classes.iter_mut().chain(package.structs.iter_mut()) {
+                for property in &mut aggregate.properties {
+                    property.normalized_type = normalize_type(property, &by_cpp_name);
+                }
+            }
+        }
+    }
+
+    pub fn aggregates(&self) -> impl Iterator<Item = &SdkAggregate> {
+        self.packages
+            .values()
+            .flat_map(|package| package.classes.iter().chain(package.structs.iter()))
+    }
+
+    pub fn aggregate(&self, identity: &AggregateIdentity) -> Option<&SdkAggregate> {
+        let package = self.packages.get(&identity.package)?;
+        let aggregates = match identity.owner_kind {
+            AggregateKind::Class => &package.classes,
+            AggregateKind::Struct => &package.structs,
+        };
+        aggregates
+            .iter()
+            .find(|aggregate| aggregate.name == identity.owner)
+    }
+
+    pub fn exact_matches(&self, selector: &SdkSelector) -> Vec<ResolvedProperty<'_>> {
+        let identity = AggregateIdentity {
+            package: selector.package.clone(),
+            owner_kind: selector.owner_kind,
+            owner: selector.owner.clone(),
+        };
+        self.aggregate(&identity)
+            .into_iter()
+            .flat_map(|aggregate| {
+                aggregate
+                    .properties
+                    .iter()
+                    .filter(|property| property.name == selector.property)
+                    .map(move |property| ResolvedProperty {
+                        aggregate,
+                        property,
+                    })
+            })
+            .collect()
+    }
+
+    pub fn inherited_properties(&self, identity: &AggregateIdentity) -> Vec<ResolvedProperty<'_>> {
+        let mut output = Vec::new();
+        let mut current = self.aggregate(identity);
+        let mut seen = BTreeSet::new();
+        while let Some(aggregate) = current {
+            if !seen.insert(aggregate.identity()) {
+                break;
+            }
+            output.extend(
+                aggregate
+                    .properties
+                    .iter()
+                    .map(|property| ResolvedProperty {
+                        aggregate,
+                        property,
+                    }),
+            );
+            current = aggregate.super_cpp_name.as_deref().and_then(|super_cpp| {
+                self.aggregates()
+                    .find(|candidate| candidate.cpp_name == super_cpp)
+            });
+        }
+        output
+    }
+
+    pub fn write_index(&self, path: &Path) -> anyhow::Result<()> {
+        self.verify()?;
+        let contents = serde_json::to_vec_pretty(self)?;
+        atomic_write(path, &contents).with_context(|| format!("write SDK index {}", path.display()))
+    }
+
+    pub fn load(index: &Path) -> anyhow::Result<Self> {
+        let contents =
+            std::fs::read(index).with_context(|| format!("read SDK index {}", index.display()))?;
+        let schema_version = serde_json::from_slice::<serde_json::Value>(&contents)
+            .with_context(|| format!("parse SDK index {}", index.display()))?
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .context("SDK index does not contain a numeric schema_version")?;
+        if matches!(schema_version, 2 | 3 | 4 | 5) {
+            anyhow::bail!(
+                "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
+                index.display()
+            );
+        }
+        if schema_version != u64::from(SDK_INDEX_SCHEMA_VERSION) {
+            anyhow::bail!(
+                "unsupported SDK index schema {} (expected {})",
+                schema_version,
+                SDK_INDEX_SCHEMA_VERSION
+            );
+        }
+        let snapshot: Self = serde_json::from_slice(&contents)
+            .with_context(|| format!("parse SDK index {}", index.display()))?;
+        snapshot.verify()?;
+        Ok(snapshot)
+    }
+
+    pub fn verify(&self) -> anyhow::Result<()> {
+        if matches!(self.schema_version, 2 | 3 | 4 | 5) {
+            anyhow::bail!(
+                "SDK index schema {} contains legacy or post-hoc bootstrap evidence and cannot be promoted; a new live semantic capture is required",
+                self.schema_version
+            );
+        }
+        if self.schema_version != SDK_INDEX_SCHEMA_VERSION {
+            anyhow::bail!(
+                "unsupported SDK index schema {} (expected {})",
+                self.schema_version,
+                SDK_INDEX_SCHEMA_VERSION
+            );
+        }
+        self.provenance.build.validate()?;
+        self.provenance.capture_id.validate()?;
+        let mut bootstrap_ids = BTreeSet::new();
+        for discovery in &self.bootstrap_discoveries {
+            if bootstrap_ids.contains(&discovery.id()) {
+                anyhow::bail!(
+                    "SDK index contains duplicate bootstrap discovery {:?}",
+                    discovery.id()
+                );
+            }
+            for dependency in discovery.dependencies() {
+                match &dependency.discovery {
+                    DiscoveryReference::Bootstrap(id) if bootstrap_ids.contains(id) => {}
+                    _ => anyhow::bail!(
+                        "bootstrap discovery {:?} dependency {:?} was not accepted before consumption",
+                        discovery.id(),
+                        dependency.discovery
+                    ),
+                }
+            }
+            discovery.validate(&self.provenance)?;
+            bootstrap_ids.insert(discovery.id());
+        }
+        let mut runtime_ids = BTreeSet::new();
+        for discovery in &self.runtime_discoveries {
+            if runtime_ids.contains(&discovery.id) {
+                anyhow::bail!(
+                    "SDK index contains duplicate runtime discovery {:?}",
+                    discovery.id
+                );
+            }
+            for dependency in &discovery.dependencies {
+                let available = match &dependency.discovery {
+                    DiscoveryReference::Bootstrap(id) => bootstrap_ids.contains(id),
+                    DiscoveryReference::Runtime(id) => runtime_ids.contains(id),
+                    DiscoveryReference::ExactDeclaration(selector) => {
+                        self.exact_matches(selector).len() == 1
+                    }
+                };
+                if !available {
+                    anyhow::bail!(
+                        "runtime discovery {:?} dependency {:?} was not accepted before consumption",
+                        discovery.id,
+                        dependency.discovery
+                    );
+                }
+            }
+            discovery.validate(&self.provenance)?;
+            runtime_ids.insert(discovery.id);
+        }
+        let mut owners = BTreeSet::new();
+        for (package_name, package) in &self.packages {
+            if package_name.trim().is_empty() {
+                anyhow::bail!("SDK index contains an empty package name");
+            }
+            for aggregate in package.classes.iter().chain(package.structs.iter()) {
+                if aggregate.package != *package_name {
+                    anyhow::bail!("SDK index aggregate package does not match its package key");
+                }
+                let identity = aggregate.identity();
+                if !owners.insert(identity.clone()) {
+                    anyhow::bail!("SDK index contains duplicate owner identity {identity:?}");
+                }
+                for property in &aggregate.properties {
+                    let property_identity = (identity.clone(), property.name.clone());
+                    if property.name.trim().is_empty()
+                        || property.cpp_type.trim().is_empty()
+                        || property.array_dim == 0
+                        || property.element_size == 0
+                        || property.size == 0
+                    {
+                        anyhow::bail!(
+                            "SDK index contains a malformed property {property_identity:?}"
+                        );
+                    }
+                    if property.normalized_type.boundary == BoundaryKind::InlineStruct
+                        && property
+                            .normalized_type
+                            .target
+                            .as_ref()
+                            .and_then(|target| self.aggregate(target))
+                            .is_none()
+                    {
+                        anyhow::bail!(
+                            "SDK index inline struct target is unresolved for {property_identity:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn emit(&self, requested: RequestedOutputs) -> anyhow::Result<Artifacts> {
+        self.emit_with_registries(requested, None)
+    }
+
+    pub fn emit_with_registries(
+        &self,
+        requested: RequestedOutputs,
+        registries: Option<&CapturedRegistries>,
+    ) -> anyhow::Result<Artifacts> {
+        let mut artifacts = Artifacts::default();
+        if let Some(directory) = requested.cpp_directory {
+            crate::sdk_dump::emit_snapshot(self, registries, &directory)?;
+            artifacts.cpp_directory = Some(directory);
+        }
+        if let Some(path) = requested.index_path {
+            self.write_index(&path)?;
+            artifacts.index_path = Some(path);
+        }
+        Ok(artifacts)
+    }
+}
+
+fn normalize_type(
+    property: &SdkProperty,
+    by_cpp_name: &BTreeMap<String, Vec<AggregateIdentity>>,
+) -> NormalizedType {
+    if property.array_dim > 1 {
+        return NormalizedType {
+            boundary: BoundaryKind::Array,
+            target: None,
+        };
+    }
+    let cpp_type = property.cpp_type.trim();
+    if let Some(element_cpp_type) = cpp_type
+        .strip_prefix("TArray<")
+        .and_then(|value| value.strip_suffix('>'))
+        .map(str::trim)
+    {
+        let element_leaf = element_cpp_type
+            .trim_end_matches('*')
+            .trim()
+            .strip_prefix("struct ")
+            .or_else(|| {
+                element_cpp_type
+                    .trim_end_matches('*')
+                    .trim()
+                    .strip_prefix("class ")
+            })
+            .unwrap_or_else(|| element_cpp_type.trim_end_matches('*').trim());
+        let target = by_cpp_name
+            .get(element_leaf)
+            .filter(|targets| targets.len() == 1)
+            .map(|targets| targets[0].clone());
+        return NormalizedType {
+            boundary: BoundaryKind::Array,
+            target,
+        };
+    }
+    if cpp_type.starts_with("TSet<") || cpp_type.starts_with("TMap<") {
+        return NormalizedType {
+            boundary: BoundaryKind::Collection,
+            target: None,
+        };
+    }
+    if cpp_type.starts_with("TWeakObjectPtr<")
+        || cpp_type.starts_with("TLazyObjectPtr<")
+        || cpp_type.starts_with("TSoftObjectPtr<")
+        || cpp_type.starts_with("TSoftClassPtr<")
+        || cpp_type.starts_with("TSubclassOf<")
+        || cpp_type.starts_with("TScriptInterface<")
+        || cpp_type.starts_with("TEncryptedObjectPtr<")
+    {
+        return NormalizedType {
+            boundary: BoundaryKind::UObjectReference,
+            target: None,
+        };
+    }
+    let leaf = cpp_type
+        .trim_end_matches('*')
+        .trim()
+        .strip_prefix("struct ")
+        .or_else(|| cpp_type.trim_end_matches('*').trim().strip_prefix("class "))
+        .unwrap_or_else(|| cpp_type.trim_end_matches('*').trim());
+    if let Some(targets) = by_cpp_name.get(leaf)
+        && targets.len() == 1
+    {
+        let target = targets[0].clone();
+        let boundary = if cpp_type.ends_with('*') || target.owner_kind == AggregateKind::Class {
+            BoundaryKind::UObjectReference
+        } else {
+            BoundaryKind::InlineStruct
+        };
+        return NormalizedType {
+            boundary,
+            target: Some(target),
+        };
+    }
+    if cpp_type.ends_with('*') {
+        return NormalizedType {
+            boundary: BoundaryKind::Pointer,
+            target: None,
+        };
+    }
+    let boundary = if leaf == "FUnknownStruct" || cpp_type == "uint8_t" && property.element_size > 1
+    {
+        BoundaryKind::Unknown
+    } else {
+        BoundaryKind::Scalar
+    };
+    NormalizedType {
+        boundary,
+        target: None,
+    }
+}
+
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| format!("{value}.tmp-{}", std::process::id()))
+        .unwrap_or_else(|| format!("tmp-{}", std::process::id()));
+    let temporary = path.with_extension(extension);
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::File::create(&temporary)?;
+        std::io::Write::write_all(&mut file, contents)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let flags = MOVE_FILE_FLAGS(MOVEFILE_REPLACE_EXISTING.0 | MOVEFILE_WRITE_THROUGH.0);
+    unsafe {
+        MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(destination.as_ptr()), flags)
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+#[cfg(test)]
+pub(crate) fn test_provenance(
+    game_version: &str,
+    timestamp: u32,
+    image_size: u32,
+) -> SdkProvenance {
+    SdkProvenance {
+        build: BuildIdentity {
+            game_version: game_version.into(),
+            module: crate::engine::ModuleIdentity {
+                timestamp,
+                image_size,
+            },
+        },
+        capture_id: CaptureId::new(format!("fixture-{game_version}-{timestamp:x}")).unwrap(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_required_discoveries(
+    provenance: &SdkProvenance,
+    decrypt_rva: u32,
+    gnames_rva: u32,
+    gobjects_rva: u32,
+    gworld_rva: u32,
+) -> (Vec<BootstrapDiscoveryRecord>, Vec<RuntimeDiscoveryRecord>) {
+    fn validation(predicate: ValidationPredicate) -> ValidationEvidence {
+        ValidationEvidence {
+            predicate,
+            sample_count: 1,
+            passed_count: 1,
+            detail: "test-only semantic fixture passed".into(),
+        }
+    }
+    fn pattern(id: &str) -> SemanticAnchor {
+        SemanticAnchor::PatternCandidate {
+            pattern_id: id.into(),
+            raw_match_count: 1,
+            decoded_target_count: 1,
+        }
+    }
+    fn dependency(provenance: &SdkProvenance, id: BootstrapDiscoveryId) -> DiscoveryDependency {
+        DiscoveryDependency {
+            discovery: DiscoveryReference::Bootstrap(id),
+            build: provenance.build.clone(),
+            capture_id: provenance.capture_id.clone(),
+        }
+    }
+    let common = CandidateAccounting {
+        examined: 1,
+        viable: 1,
+        accepted: 1,
+    };
+    let decrypt = BootstrapDiscoveryRecord::Decrypt(DecryptEvidence {
+        outcome: DiscoveryOutcome::Unique {
+            value: DecryptValue {
+                routine_storage_rva: decrypt_rva,
+                supports_primary_keyed: true,
+                supports_secondary_keyed: false,
+            },
+        },
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+        accounting: common,
+        anchors: vec![pattern("fixture-decrypt-v1")],
+        validations: vec![validation(
+            ValidationPredicate::CandidateExecutableStructure,
+        )],
+        dependencies: vec![],
+    });
+    let gnames = BootstrapDiscoveryRecord::GNames(GNamesEvidence {
+        outcome: DiscoveryOutcome::Unique {
+            value: GNamesValue {
+                storage_rva: gnames_rva,
+                pointer_read_offset: 0x10,
+                chunk_size: 0x3f30,
+            },
+        },
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+        accounting: common,
+        anchors: vec![
+            pattern("fixture-gnames-v1"),
+            SemanticAnchor::NamePoolAnchors {
+                names: vec!["None".into()],
+            },
+        ],
+        validations: vec![
+            validation(ValidationPredicate::BoundedCount),
+            validation(ValidationPredicate::NameAnchorCoverage),
+        ],
+        dependencies: vec![dependency(provenance, BootstrapDiscoveryId::Decrypt)],
+    });
+    let gobjects = BootstrapDiscoveryRecord::GObjects(GObjectsEvidence {
+        outcome: DiscoveryOutcome::Unique {
+            value: GObjectsValue {
+                array_storage_rva: gobjects_rva,
+                item_stride: 8,
+                item_object_offset: 0,
+            },
+        },
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+        accounting: common,
+        anchors: vec![
+            pattern("fixture-gobjects-v1"),
+            SemanticAnchor::SlotIndexAgreement,
+            SemanticAnchor::MetaclassClosure,
+            SemanticAnchor::AcyclicOuterChain,
+        ],
+        validations: vec![
+            validation(ValidationPredicate::BoundedCount),
+            validation(ValidationPredicate::ClassClosure),
+        ],
+        dependencies: vec![
+            dependency(provenance, BootstrapDiscoveryId::Decrypt),
+            dependency(provenance, BootstrapDiscoveryId::GNames),
+        ],
+    });
+    let uobject_layout = BootstrapDiscoveryRecord::UObjectLayout(UObjectLayoutEvidence {
+        outcome: DiscoveryOutcome::Unique {
+            value: UObjectLayoutValue {
+                object_size: 0x40,
+                internal_index_offset: 0,
+                class_offset: 8,
+                name_index_offset: 0x10,
+                name_number_offset: 0x14,
+                outer_offset: 0x20,
+                name_index_high: false,
+                secondary_name_enabled: false,
+                internal_index_decoder: None,
+                name_index_decoder: None,
+                name_number_decoder: None,
+                class_decoder: None,
+                outer_decoder: None,
+            },
+        },
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+        accounting: common,
+        anchors: vec![
+            pattern("fixture-uobject-v1"),
+            SemanticAnchor::SlotIndexAgreement,
+            SemanticAnchor::NamePoolAnchors {
+                names: vec!["Class".into()],
+            },
+            SemanticAnchor::MetaclassClosure,
+            SemanticAnchor::AcyclicOuterChain,
+        ],
+        validations: vec![
+            validation(ValidationPredicate::SlotMatchesInternalIndex),
+            validation(ValidationPredicate::NameAnchorCoverage),
+        ],
+        dependencies: vec![
+            dependency(provenance, BootstrapDiscoveryId::GNames),
+            dependency(provenance, BootstrapDiscoveryId::GObjects),
+        ],
+    });
+    let reflection_layout = BootstrapDiscoveryRecord::ReflectionLayout(ReflectionLayoutEvidence {
+        outcome: DiscoveryOutcome::Unique {
+            value: ReflectionLayoutValue {
+                ufield_next: 0x28,
+                ustruct_children: 0x40,
+                ustruct_child_properties: 0x48,
+                ustruct_properties_size: 0x58,
+                ustruct_min_alignment: 0x5c,
+                ustruct_super: 0x30,
+                uproperty_array_dim: 0x38,
+                uproperty_element_size: 0x3c,
+                uproperty_flags: 0x40,
+                property_offset_storage: 0x4c,
+                property_offset_encoding: crate::engine::PropertyOffsetEncoding::Plain,
+                uproperty_type_data: 0x70,
+                uproperty_type_data_2: 0x78,
+                bool_byte_offset: 0x70,
+                bool_byte_mask: 0x71,
+                bool_field_mask: 0x72,
+                uenum_names: 0x48,
+                uenum_name_index: 4,
+                ufunction_flags: 0x124,
+            },
+        },
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+        accounting: common,
+        anchors: vec![
+            SemanticAnchor::AggregateGraphConsistency,
+            SemanticAnchor::PropertyBoundaryConsistency,
+        ],
+        validations: vec![
+            validation(ValidationPredicate::LinkedListAcyclic),
+            validation(ValidationPredicate::PropertyInsideAggregate),
+        ],
+        dependencies: vec![
+            dependency(provenance, BootstrapDiscoveryId::GObjects),
+            dependency(provenance, BootstrapDiscoveryId::UObjectLayout),
+        ],
+    });
+    let runtime = |id, value| {
+        let mut record_anchors = vec![SemanticAnchor::RuntimeValueInvariant {
+            description: "test-only semantic fixture".into(),
+        }];
+        if id == RuntimeOffsetId::GWorld {
+            record_anchors.push(SemanticAnchor::PatternCandidate {
+                pattern_id: crate::bootstrap::GWORLD_STORE_PATTERN_ID.into(),
+                raw_match_count: 1,
+                decoded_target_count: 1,
+            });
+        }
+        RuntimeDiscoveryRecord {
+            id,
+            outcome: DiscoveryOutcome::Unique { value },
+            build: provenance.build.clone(),
+            capture_id: provenance.capture_id.clone(),
+            accounting: common,
+            anchors: record_anchors,
+            validations: vec![validation(ValidationPredicate::CrossCandidateConsistency)],
+            dependencies: vec![],
+        }
+    };
+    let runtime_discoveries = vec![
+        runtime(
+            RuntimeOffsetId::GWorld,
+            RuntimeDiscoveryValue::ModuleRva { rva: gworld_rva },
+        ),
+        runtime(
+            RuntimeOffsetId::ActorsArray,
+            RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0x80,
+                array_field_offset: 0x20,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            },
+        ),
+        runtime(
+            RuntimeOffsetId::GameInstance,
+            RuntimeDiscoveryValue::MemberOffset { offset: 0x90 },
+        ),
+        runtime(
+            RuntimeOffsetId::LocalPlayers,
+            RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0xa0,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            },
+        ),
+        runtime(
+            RuntimeOffsetId::PlayerController,
+            RuntimeDiscoveryValue::MemberOffset { offset: 0xb0 },
+        ),
+        runtime(
+            RuntimeOffsetId::ComponentToWorld,
+            RuntimeDiscoveryValue::TransformField {
+                transform_offset: 0xc0,
+                translation_member_offset: 0x10,
+            },
+        ),
+        runtime(
+            RuntimeOffsetId::RootComponentTranslation,
+            RuntimeDiscoveryValue::TransformField {
+                transform_offset: 0xc0,
+                translation_member_offset: 0x10,
+            },
+        ),
+        runtime(
+            RuntimeOffsetId::ComponentVelocity,
+            RuntimeDiscoveryValue::MemberOffset { offset: 0xe0 },
+        ),
+        runtime(
+            RuntimeOffsetId::BoneArray,
+            RuntimeDiscoveryValue::MemberOffset { offset: 0xf0 },
+        ),
+        runtime(
+            RuntimeOffsetId::TrajectoryGravityZ,
+            RuntimeDiscoveryValue::MemberOffset { offset: 0x100 },
+        ),
+    ];
+    (
+        vec![decrypt, gnames, gobjects, uobject_layout, reflection_layout],
+        runtime_discoveries,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn property(name: &str, cpp_type: &str, offset: u32) -> SdkProperty {
+        SdkProperty {
+            name: name.into(),
+            cpp_type: cpp_type.into(),
+            offset,
+            element_size: 8,
+            array_dim: 1,
+            size: 8,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType::default(),
+        }
+    }
+
+    fn provenance() -> SdkProvenance {
+        SdkProvenance {
+            build: BuildIdentity {
+                game_version: "v1".into(),
+                module: crate::engine::ModuleIdentity {
+                    timestamp: 1,
+                    image_size: 0x10000,
+                },
+            },
+            capture_id: CaptureId::new("capture-v1").unwrap(),
+        }
+    }
+
+    fn validation() -> ValidationEvidence {
+        ValidationEvidence {
+            predicate: ValidationPredicate::ExactClassMembership,
+            sample_count: 1,
+            passed_count: 1,
+            detail: "one exact current-capture sample passed".into(),
+        }
+    }
+
+    fn runtime_record(
+        provenance: &SdkProvenance,
+        id: RuntimeOffsetId,
+        outcome: RuntimeDiscoveryOutcome,
+        accounting: CandidateAccounting,
+    ) -> RuntimeDiscoveryRecord {
+        RuntimeDiscoveryRecord {
+            id,
+            outcome,
+            build: provenance.build.clone(),
+            capture_id: provenance.capture_id.clone(),
+            accounting,
+            anchors: vec![SemanticAnchor::RuntimeValueInvariant {
+                description: "fixture semantic invariant".into(),
+            }],
+            validations: vec![validation()],
+            dependencies: vec![],
+        }
+    }
+
+    fn fixture() -> SdkSnapshot {
+        let vector = SdkAggregate {
+            kind: AggregateKind::Struct,
+            package: "Core".into(),
+            name: "Vector".into(),
+            cpp_name: "FVector".into(),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0xC,
+            alignment: 4,
+            properties: vec![property("X", "float", 0)],
+            functions: vec![],
+        };
+        let actor = SdkAggregate {
+            kind: AggregateKind::Class,
+            package: "Engine".into(),
+            name: "Actor".into(),
+            cpp_name: "AActor".into(),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x40,
+            alignment: 8,
+            properties: vec![
+                property("Location", "FVector", 0x20),
+                property("Owner", "AActor*", 0x30),
+            ],
+            functions: vec![],
+        };
+        let provenance = provenance();
+        SdkSnapshot::capture(CaptureInput {
+            provenance: provenance.clone(),
+            packages: BTreeMap::from([
+                (
+                    "Core".into(),
+                    SdkPackage {
+                        structs: vec![vector],
+                        ..SdkPackage::default()
+                    },
+                ),
+                (
+                    "Engine".into(),
+                    SdkPackage {
+                        classes: vec![actor],
+                        ..SdkPackage::default()
+                    },
+                ),
+            ]),
+            bootstrap_discoveries: vec![],
+            runtime_discoveries: vec![runtime_record(
+                &provenance,
+                RuntimeOffsetId::ComponentVelocity,
+                DiscoveryOutcome::Unique {
+                    value: RuntimeDiscoveryValue::MemberOffset { offset: 0 },
+                },
+                CandidateAccounting {
+                    examined: 1,
+                    viable: 1,
+                    accepted: 1,
+                },
+            )],
+            registries: CapturedRegistries::default(),
+        })
+        .snapshot
+    }
+
+    fn write_temp(label: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "dumper_sdk_snapshot_{label}_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn current_schema_round_trips_identity_evidence_and_zero_member_offset() {
+        let snapshot = fixture();
+        snapshot.verify().unwrap();
+        let json = serde_json::to_vec(&snapshot).unwrap();
+        let loaded: SdkSnapshot = serde_json::from_slice(&json).unwrap();
+        loaded.verify().unwrap();
+        assert_eq!(loaded, snapshot);
+        assert_eq!(
+            loaded.runtime_discoveries[0].outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0 })
+        );
+        let location = &loaded.exact_matches(&SdkSelector {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Actor".into(),
+            property: "Location".into(),
+        })[0]
+            .property
+            .normalized_type;
+        assert_eq!(location.boundary, BoundaryKind::InlineStruct);
+        assert_eq!(location.target.as_ref().unwrap().owner, "Vector");
+    }
+
+    #[test]
+    fn closed_models_reject_unknown_fields() {
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("fabricated_evidence".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<SdkSnapshot>(value).is_err());
+
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), serde_json::json!(1));
+        assert!(serde_json::from_value::<SdkSnapshot>(value).is_err());
+    }
+
+    #[test]
+    fn schema_two_load_requires_actionable_live_recapture() {
+        let path = write_temp("schema2", br#"{"schema_version":2}"#);
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 2"));
+        assert!(error.contains("new live semantic capture"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn schema_four_load_requires_actionable_live_recapture() {
+        let path = write_temp("schema4", br#"{"schema_version":4}"#);
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 4"));
+        assert!(error.contains("post-hoc bootstrap"));
+        assert!(error.contains("new live semantic capture"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn schema_five_load_requires_a_pointer_decoder_recapture() {
+        let path = write_temp("schema5", br#"{"schema_version":5}"#);
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 5"));
+        assert!(error.contains("new live semantic capture"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn uobject_evidence_round_trips_word_and_pointer_decoders() {
+        let value = UObjectLayoutValue {
+            object_size: 0x40,
+            internal_index_offset: 0x18,
+            class_offset: 0x08,
+            name_index_offset: 0x14,
+            name_number_offset: 0x10,
+            outer_offset: 0x20,
+            name_index_high: true,
+            secondary_name_enabled: true,
+            internal_index_decoder: Some(WordDecoder32 {
+                xor_key: 1,
+                rotate_right: 2,
+                shift_left: 3,
+                left_mask: 4,
+                shift_right: 5,
+                right_mask: 6,
+                final_xor: 7,
+            }),
+            name_index_decoder: None,
+            name_number_decoder: None,
+            class_decoder: Some(WordDecoder64 {
+                xor_key: 1,
+                rotate_right: 2,
+                shift_left: 3,
+                left_mask: 4,
+                shift_right: 5,
+                right_mask: 6,
+                final_xor: 7,
+            }),
+            outer_decoder: None,
+        };
+        let transforms = value.transforms();
+        assert_eq!(transforms.internal_index.unwrap().final_xor, 7);
+        assert_eq!(transforms.class.unwrap().final_xor, 7);
+        assert!(transforms.name_index_high);
+        assert!(transforms.name_secondary_index);
+    }
+
+    #[test]
+    fn actor_array_path_keeps_the_pointer_boundary_typed() {
+        let mut snapshot = fixture();
+        snapshot.runtime_discoveries[0].id = RuntimeOffsetId::ActorsArray;
+        snapshot.runtime_discoveries[0].outcome = DiscoveryOutcome::Unique {
+            value: RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0x40,
+                array_field_offset: 0x18,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            },
+        };
+
+        snapshot.verify().unwrap();
+        let json = serde_json::to_vec(&snapshot).unwrap();
+        let loaded: SdkSnapshot = serde_json::from_slice(&json).unwrap();
+        assert_eq!(loaded, snapshot);
+    }
+
+    #[test]
+    fn stale_build_and_capture_dependencies_are_rejected() {
+        let mut stale_record = fixture();
+        stale_record.runtime_discoveries[0].build.module.timestamp ^= 1;
+        assert!(
+            stale_record
+                .verify()
+                .unwrap_err()
+                .to_string()
+                .contains("build/capture")
+        );
+
+        let mut stale_dependency = fixture();
+        let root = stale_dependency.provenance.clone();
+        stale_dependency.runtime_discoveries[0]
+            .dependencies
+            .push(DiscoveryDependency {
+                discovery: DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+                build: root.build,
+                capture_id: CaptureId::new("other-capture").unwrap(),
+            });
+        assert!(
+            stale_dependency
+                .verify()
+                .unwrap_err()
+                .to_string()
+                .contains("dependency")
+        );
+    }
+
+    #[test]
+    fn missing_and_ambiguous_outcomes_enforce_exactly_one_semantics() {
+        let mut missing = fixture();
+        missing.runtime_discoveries[0].outcome = DiscoveryOutcome::Missing {
+            diagnostic: "no candidates survived".into(),
+        };
+        missing.runtime_discoveries[0].accounting = CandidateAccounting {
+            examined: 4,
+            viable: 0,
+            accepted: 0,
+        };
+        missing.verify().unwrap();
+
+        missing.runtime_discoveries[0].accounting.accepted = 1;
+        assert!(missing.verify().is_err());
+
+        let mut ambiguous = fixture();
+        ambiguous.runtime_discoveries[0].outcome = DiscoveryOutcome::Ambiguous {
+            diagnostic: "two semantic candidates survived".into(),
+        };
+        ambiguous.runtime_discoveries[0].accounting = CandidateAccounting {
+            examined: 4,
+            viable: 2,
+            accepted: 0,
+        };
+        ambiguous.verify().unwrap();
+        ambiguous.runtime_discoveries[0].accounting.accepted = 1;
+        assert!(ambiguous.verify().is_err());
+    }
+
+    #[test]
+    fn false_boolean_and_zero_layout_members_are_preserved() {
+        let provenance = provenance();
+        let (mut records, _) = test_required_discoveries(&provenance, 0x100, 0x200, 0x300, 0x400);
+        records.truncate(4);
+        let snapshot = SdkSnapshot {
+            provenance,
+            bootstrap_discoveries: records,
+            ..SdkSnapshot::default()
+        };
+        snapshot.verify().unwrap();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(json.contains("\"internal_index_offset\":0"));
+        assert!(json.contains("\"secondary_name_enabled\":false"));
+    }
+
+    #[test]
+    fn later_walk_success_cannot_retroactively_authorize_gnames_bootstrap() {
+        let provenance = provenance();
+        let (mut bootstrap, _) = test_required_discoveries(&provenance, 0x100, 0x200, 0x300, 0x400);
+        let BootstrapDiscoveryRecord::GNames(record) = &mut bootstrap[1] else {
+            unreachable!()
+        };
+        record.dependencies.clear();
+        record.anchors = vec![SemanticAnchor::PatternCandidate {
+            pattern_id: "fixture-gnames-v1".into(),
+            raw_match_count: 1,
+            decoded_target_count: 1,
+        }];
+        record.validations = vec![ValidationEvidence {
+            predicate: ValidationPredicate::NameAnchorCoverage,
+            sample_count: 100,
+            passed_count: 100,
+            detail: "a later complete walk happened to resolve names".into(),
+        }];
+        let mut snapshot = fixture();
+        snapshot.bootstrap_discoveries = bootstrap;
+
+        let error = snapshot.verify().unwrap_err().to_string();
+        assert!(error.contains("GNames discovery"));
+        assert!(error.contains("before consumption"));
+    }
+
+    #[test]
+    fn preconsumption_bootstrap_rejects_reordered_stages() {
+        let provenance = provenance();
+        let (mut records, _) = test_required_discoveries(&provenance, 0x100, 0x200, 0x300, 0x400);
+        records.swap(0, 1);
+
+        let error = validate_preconsumption_bootstrap(&provenance, &records).unwrap_err();
+
+        assert!(error.to_string().contains("appeared where"));
+    }
+
+    #[test]
+    fn pre_gnames_bootstrap_accepts_only_the_two_prior_stages() {
+        let provenance = provenance();
+        let (mut records, _) = test_required_discoveries(&provenance, 0x100, 0x200, 0x300, 0x400);
+        records.truncate(2);
+        validate_pre_gnames_bootstrap(&provenance, &records).unwrap();
+
+        records.swap(0, 1);
+        let error = validate_pre_gnames_bootstrap(&provenance, &records).unwrap_err();
+        assert!(error.to_string().contains("appeared where"));
+    }
+
+    #[test]
+    fn serializable_index_does_not_reload_invocation_only_registries() {
+        let provenance = provenance();
+        let capture = SdkSnapshot::capture(CaptureInput {
+            provenance,
+            packages: BTreeMap::new(),
+            bootstrap_discoveries: vec![],
+            runtime_discoveries: vec![],
+            registries: CapturedRegistries {
+                names: vec![SdkNameEntry {
+                    index: 0,
+                    name: "None".into(),
+                    status: crate::names::NameWalkStatus::Accepted,
+                    detail: None,
+                }],
+                objects: vec![],
+            },
+        });
+        let json = serde_json::to_string(&capture.snapshot).unwrap();
+        assert!(!json.contains("\"names\""));
+        assert!(!json.contains("\"objects\""));
+        assert_eq!(capture.registries.names.len(), 1);
+    }
+
+    #[test]
+    fn malformed_duplicate_identities_and_unsupported_schema_are_rejected() {
+        let mut snapshot = fixture();
+        snapshot.schema_version = 99;
+        assert!(
+            snapshot
+                .verify()
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported SDK index schema")
+        );
+        snapshot.schema_version = SDK_INDEX_SCHEMA_VERSION;
+        let duplicate = snapshot.packages["Engine"].classes[0].clone();
+        snapshot
+            .packages
+            .get_mut("Engine")
+            .unwrap()
+            .classes
+            .push(duplicate);
+        assert!(
+            snapshot
+                .verify()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate owner identity")
+        );
+    }
+}

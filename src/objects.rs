@@ -1,0 +1,1225 @@
+use crate::decrypt::PointerDecrypt;
+use crate::memory::MemoryReader;
+use anyhow::Context;
+
+pub struct GObjects {
+    array: u64,
+    count: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub addr: u64,
+    pub index: i32,
+    pub class_ptr: u64,
+    pub name: String,
+    pub outer_ptr: u64,
+    pub field_next: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedFName {
+    index: i32,
+    number: i32,
+    secondary_index: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectWalkStatus {
+    VisitedEmpty,
+    InvalidPointer,
+    InvalidMapping,
+    NonResident,
+    PartialRead,
+    MappingChanged,
+    TransportFailed,
+    ReadFailed,
+    DecodeFailed,
+    Accepted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectWalkEntry {
+    pub slot: i32,
+    pub status: ObjectWalkStatus,
+    pub object: Option<ObjectInfo>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObjectSnapshot {
+    pub objects: Vec<ObjectInfo>,
+    pub entries: Vec<ObjectWalkEntry>,
+    by_address: std::collections::HashMap<u64, usize>,
+}
+
+impl ObjectSnapshot {
+    #[cfg(test)]
+    pub fn from_objects(objects: Vec<ObjectInfo>) -> Self {
+        let entries = objects
+            .iter()
+            .map(|object| ObjectWalkEntry {
+                slot: object.index,
+                status: ObjectWalkStatus::Accepted,
+                object: Some(object.clone()),
+                detail: None,
+            })
+            .collect();
+        Self::from_entries(entries)
+    }
+
+    pub fn from_entries(mut entries: Vec<ObjectWalkEntry>) -> Self {
+        entries.sort_by_key(|entry| entry.slot);
+        let objects = entries
+            .iter()
+            .filter_map(|entry| entry.object.clone())
+            .collect::<Vec<_>>();
+        let by_address = objects
+            .iter()
+            .enumerate()
+            .map(|(index, object)| (object.addr, index))
+            .collect();
+        Self {
+            objects,
+            entries,
+            by_address,
+        }
+    }
+
+    pub fn get(&self, address: u64) -> Option<&ObjectInfo> {
+        self.by_address
+            .get(&address)
+            .and_then(|index| self.objects.get(*index))
+    }
+
+    pub fn class_name(&self, object: &ObjectInfo) -> Option<&str> {
+        self.get(object.class_ptr).map(|class| class.name.as_str())
+    }
+
+    pub fn full_name(&self, object: &ObjectInfo) -> String {
+        let mut names = vec![object.name.clone()];
+        let mut outer = object.outer_ptr;
+        for _ in 0..128 {
+            let Some(info) = self.get(outer) else {
+                break;
+            };
+            names.push(info.name.clone());
+            if info.outer_ptr == outer {
+                break;
+            }
+            outer = info.outer_ptr;
+        }
+        names.reverse();
+        names.join(".")
+    }
+
+    pub fn package_name(&self, object: &ObjectInfo) -> String {
+        let mut package = object.name.as_str();
+        let mut outer = object.outer_ptr;
+        for _ in 0..128 {
+            let Some(info) = self.get(outer) else {
+                break;
+            };
+            package = &info.name;
+            if info.outer_ptr == 0 || info.outer_ptr == outer {
+                break;
+            }
+            outer = info.outer_ptr;
+        }
+        package
+            .strip_prefix("/Script/")
+            .unwrap_or(package)
+            .to_string()
+    }
+}
+
+impl GObjects {
+    pub fn new(array: u64, count: i32) -> Self {
+        Self { array, count }
+    }
+
+    /// Read a bounded cohort of candidate UObject addresses without committing
+    /// to a UObject layout or starting the complete registry walk.
+    pub(crate) fn sample_item_pointers(
+        &self,
+        memory: &impl MemoryReader,
+        item_stride: u64,
+        object_offset: u64,
+        limit: usize,
+    ) -> Vec<(i32, u64)> {
+        if item_stride < 8
+            || object_offset
+                .checked_add(8)
+                .is_none_or(|end| end > item_stride)
+        {
+            return Vec::new();
+        }
+        let count = usize::try_from(self.count.max(0)).unwrap_or(0).min(limit);
+        (0..count)
+            .filter_map(|slot| {
+                let address = (slot as u64)
+                    .checked_mul(item_stride)
+                    .and_then(|offset| self.array.checked_add(offset))
+                    .and_then(|address| address.checked_add(object_offset))?;
+                let pointer = memory.read_u64(address).ok()?;
+                is_valid_heap_address(pointer).then_some((slot as i32, pointer))
+            })
+            .collect()
+    }
+
+    fn internal_index_offset(&self, layout: &crate::engine::Ue4Layout) -> usize {
+        layout.uobject_internal_index as usize
+    }
+
+    fn decrypt_internal_index(&self, value: u32, layout: &crate::engine::Ue4Layout) -> i32 {
+        layout
+            .uobject_decrypt
+            .internal_index
+            .map(|decoder| decoder.decrypt(value))
+            .unwrap_or(value) as i32
+    }
+
+    fn decrypt_class_pointer(
+        &self,
+        value: u64,
+        decrypt: &impl PointerDecrypt,
+        layout: &crate::engine::Ue4Layout,
+    ) -> u64 {
+        if let Some(decoder) = layout.uobject_decrypt.class {
+            return decoder.decrypt(value);
+        }
+
+        match (
+            layout.uobject_decrypt.class_low,
+            layout.uobject_decrypt.class_high,
+        ) {
+            (Some(low), Some(high)) => {
+                let low = low.decrypt(value as u32) as u64;
+                let high = high.decrypt((value >> 32) as u32) as u64;
+                (high << 32) | low
+            }
+            _ => decrypt.decrypt_ptr(value),
+        }
+    }
+
+    #[cfg(test)]
+    fn decode_fname_value(
+        &self,
+        value: u64,
+        layout: &crate::engine::Ue4Layout,
+    ) -> Option<DecodedFName> {
+        if layout.uobject_decrypt.name_low.is_some() || layout.uobject_decrypt.name_high.is_some() {
+            let low = layout
+                .uobject_decrypt
+                .name_low
+                .map_or(value as u32, |decoder| decoder.decrypt(value as u32))
+                as i32;
+            let high = layout
+                .uobject_decrypt
+                .name_high
+                .map_or((value >> 32) as u32, |decoder| {
+                    decoder.decrypt((value >> 32) as u32)
+                }) as i32;
+            let (index, companion) = if layout.uobject_decrypt.name_index_high {
+                (high, low)
+            } else {
+                (low, high)
+            };
+            return Some(DecodedFName {
+                index,
+                number: if layout.uobject_decrypt.name_secondary_index {
+                    0
+                } else {
+                    companion
+                },
+                secondary_index: layout
+                    .uobject_decrypt
+                    .name_secondary_index
+                    .then_some(companion),
+            });
+        }
+
+        layout.uobject_decrypt.name.map(|decoder| {
+            let decoded = decoder.decrypt(value);
+            DecodedFName {
+                index: decoded as u32 as i32,
+                number: (decoded >> 32) as u32 as i32,
+                secondary_index: None,
+            }
+        })
+    }
+
+    fn decode_fname(
+        &self,
+        raw: &[u8],
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<DecodedFName> {
+        if layout.uobject_decrypt.name_low.is_some() || layout.uobject_decrypt.name_high.is_some() {
+            let raw_index = read_u32(raw, layout.uobject_name_index as usize)?;
+            let raw_companion = read_u32(raw, layout.uobject_name_number as usize)?;
+            let index = if layout.uobject_decrypt.name_index_high {
+                layout
+                    .uobject_decrypt
+                    .name_high
+                    .map_or(raw_index, |decoder| decoder.decrypt(raw_index))
+            } else {
+                layout
+                    .uobject_decrypt
+                    .name_low
+                    .map_or(raw_index, |decoder| decoder.decrypt(raw_index))
+            } as i32;
+            let companion = if layout.uobject_decrypt.name_index_high {
+                layout
+                    .uobject_decrypt
+                    .name_low
+                    .map_or(raw_companion, |decoder| decoder.decrypt(raw_companion))
+            } else {
+                layout
+                    .uobject_decrypt
+                    .name_high
+                    .map_or(raw_companion, |decoder| decoder.decrypt(raw_companion))
+            } as i32;
+            return Ok(DecodedFName {
+                index,
+                number: if layout.uobject_decrypt.name_secondary_index {
+                    0
+                } else {
+                    companion
+                },
+                secondary_index: layout
+                    .uobject_decrypt
+                    .name_secondary_index
+                    .then_some(companion),
+            });
+        }
+
+        if let Some(decoder) = layout.uobject_decrypt.name {
+            let value = read_u64(raw, layout.uobject_name_index as usize)?;
+            let decoded = decoder.decrypt(value);
+            return Ok(DecodedFName {
+                index: decoded as u32 as i32,
+                number: (decoded >> 32) as u32 as i32,
+                secondary_index: None,
+            });
+        }
+
+        let index = read_u32(raw, layout.uobject_name_index as usize)? as i32;
+        let number = read_u32(raw, layout.uobject_name_number as usize)? as i32;
+        Ok(DecodedFName {
+            index,
+            number,
+            secondary_index: None,
+        })
+    }
+
+    fn decrypt_outer_pointer(
+        &self,
+        value: u64,
+        decrypt: &impl PointerDecrypt,
+        layout: &crate::engine::Ue4Layout,
+    ) -> u64 {
+        layout
+            .uobject_decrypt
+            .outer
+            .map(|decoder| decoder.decrypt(value))
+            .unwrap_or_else(|| decrypt.decrypt_ptr(value))
+    }
+
+    #[cfg(test)]
+    pub fn initialize(
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        module_base: u64,
+        count_rva: u32,
+        array_rva: u32,
+        _layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<Self> {
+        Self::initialize_with_array_key(
+            memory,
+            decrypt,
+            module_base,
+            count_rva,
+            array_rva,
+            None,
+            false,
+        )
+    }
+
+    pub fn initialize_from_discovery(
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        module_base: u64,
+        definition: &crate::bootstrap_discovery::DiscoveredGObjects,
+    ) -> anyhow::Result<Self> {
+        let array_rva = definition.array_storage_rva;
+        let count_rva = i64::from(array_rva)
+            .checked_add(i64::from(definition.count_delta))
+            .and_then(|value| u32::try_from(value).ok())
+            .context("derive GObjects count RVA from the resolved array root")?;
+        Self::initialize_with_array_key(
+            memory,
+            decrypt,
+            module_base,
+            count_rva,
+            array_rva,
+            Some(definition.array_xe_key),
+            definition.array_xe_secondary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn initialize_with_array_key(
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        module_base: u64,
+        count_rva: u32,
+        array_rva: u32,
+        array_xe_key: Option<u32>,
+        array_xe_secondary: bool,
+    ) -> anyhow::Result<Self> {
+        let count = memory.read_i32(module_base + count_rva as u64)?;
+        if count <= 0 || count > 1_000_000 {
+            return Err(anyhow::anyhow!("invalid GObjects count: {count}"));
+        }
+        let encrypted_array = memory.read_u64(module_base + array_rva as u64)?;
+        let array = array_xe_key
+            .map(|key| {
+                decrypt.decrypt_ptr_with_key_slot(key as u64, encrypted_array, array_xe_secondary)
+            })
+            .unwrap_or_else(|| decrypt.decrypt_ptr(encrypted_array));
+        if !is_valid_heap_address(array) {
+            return Err(anyhow::anyhow!(
+                "invalid GObjects array pointer: 0x{array:016X}"
+            ));
+        }
+        Ok(Self::new(array, count))
+    }
+
+    #[cfg(test)]
+    pub fn object_ptr(
+        &self,
+        memory: &impl MemoryReader,
+        index: i32,
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<u64> {
+        if index < 0 || index >= self.count {
+            return Err(anyhow::anyhow!("GObjects index out of range: {index}"));
+        }
+        memory.read_u64(
+            self.array + index as u64 * layout.fuobject_item_size + layout.fuobject_item_object,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn read_object(
+        &self,
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        names: &crate::names::GNames,
+        addr: u64,
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<ObjectInfo> {
+        let raw = memory.read_bytes(addr, layout.uobject_size)?;
+        self.parse_object_raw(memory, decrypt, names, addr, &raw, layout)
+    }
+
+    #[cfg(test)]
+    fn parse_object_raw(
+        &self,
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        names: &crate::names::GNames,
+        addr: u64,
+        raw: &[u8],
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<ObjectInfo> {
+        let enc_index = read_u32(raw, self.internal_index_offset(layout))?;
+        let index = self.decrypt_internal_index(enc_index, layout);
+        let raw_class_ptr = read_u64(raw, layout.uobject_class as usize)?;
+        if raw_class_ptr == 0 {
+            anyhow::bail!("object at 0x{addr:016X} has a null class pointer");
+        }
+        let class_ptr = self.decrypt_class_pointer(raw_class_ptr, decrypt, layout);
+        let fname = self.decode_fname(raw, layout)?;
+        let outer_ptr = self.decrypt_outer_pointer(
+            read_u64(raw, layout.uobject_outer as usize)?,
+            decrypt,
+            layout,
+        );
+        let mut name = names
+            .cached(fname.index)
+            .or_else(|| fname.secondary_index.and_then(|index| names.cached(index)))
+            .map(Ok)
+            .unwrap_or_else(|| names.resolve(memory, decrypt, fname.index))?;
+        if fname.number > 0 {
+            name.push('_');
+            name.push_str(&(fname.number - 1).to_string());
+        }
+        Ok(ObjectInfo {
+            addr,
+            index,
+            class_ptr,
+            name,
+            outer_ptr,
+            field_next: read_u64(raw, layout.ufield_next as usize).unwrap_or(0),
+        })
+    }
+
+    pub(crate) fn parse_object_raw_cached(
+        &self,
+        decrypt: &impl PointerDecrypt,
+        names: &crate::names::GNames,
+        addr: u64,
+        raw: &[u8],
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<ObjectInfo> {
+        let enc_index = read_u32(raw, self.internal_index_offset(layout))?;
+        let index = self.decrypt_internal_index(enc_index, layout);
+        let raw_class_ptr = read_u64(raw, layout.uobject_class as usize)?;
+        if raw_class_ptr == 0 {
+            anyhow::bail!("object at 0x{addr:016X} has a null class pointer");
+        }
+        let class_ptr = self.decrypt_class_pointer(raw_class_ptr, decrypt, layout);
+        let fname = self.decode_fname(raw, layout)?;
+        let outer_ptr = self.decrypt_outer_pointer(
+            read_u64(raw, layout.uobject_outer as usize)?,
+            decrypt,
+            layout,
+        );
+        let mut name = names
+            .cached(fname.index)
+            .or_else(|| fname.secondary_index.and_then(|index| names.cached(index)))
+            .ok_or_else(|| {
+            anyhow::anyhow!(
+                "neither primary GNames ID {} nor secondary candidate {:?} was accepted by the captured complete name walk",
+                fname.index,
+                fname.secondary_index
+            )
+        })?;
+        if fname.number > 0 {
+            name.push('_');
+            name.push_str(&(fname.number - 1).to_string());
+        }
+        Ok(ObjectInfo {
+            addr,
+            index,
+            class_ptr,
+            name,
+            outer_ptr,
+            field_next: read_u64(raw, layout.ufield_next as usize).unwrap_or(0),
+        })
+    }
+
+    /// Take one batched snapshot of the full GObjects array and pre-cache every
+    /// referenced GNames entry before constructing `ObjectInfo` values.
+    #[cfg(test)]
+    pub fn snapshot(
+        &self,
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        names: &crate::names::GNames,
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<ObjectSnapshot> {
+        self.snapshot_windowed(
+            memory,
+            decrypt,
+            names,
+            layout,
+            crate::memory::DEFAULT_WALK_BATCH_SLOTS,
+        )
+    }
+
+    pub fn snapshot_windowed(
+        &self,
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        names: &crate::names::GNames,
+        layout: &crate::engine::Ue4Layout,
+        walk_batch_slots: usize,
+    ) -> anyhow::Result<ObjectSnapshot> {
+        use crate::memory::CapturedRanges;
+        use rayon::prelude::*;
+
+        if walk_batch_slots == 0 {
+            anyhow::bail!("GObjects walk batch slots cannot be zero");
+        }
+        let started_at = std::time::Instant::now();
+        let count = self.count.max(0) as usize;
+        let walk_span = tracing::info_span!(
+            "gobjects_walk",
+            total_slots = count,
+            array = format_args!("0x{:016X}", self.array),
+        );
+        let _walk_guard = walk_span.enter();
+        tracing::info!(walk_batch_slots, "Starting streamed GObjects Walk");
+        let mut stage = crate::pipeline_debug::PipelineStage::measured(
+            "sdk-snapshot",
+            "complete-gobjects-walk",
+            "gobjects_slots",
+            count as u64,
+        );
+        let object_read_size = layout
+            .uobject_size
+            .max(layout.ufield_next.saturating_add(8) as usize);
+        let mut entries = Vec::with_capacity(count);
+        for start in (0..count).step_by(walk_batch_slots) {
+            let end = count.min(start.saturating_add(walk_batch_slots));
+            let mut slot_addresses = Vec::with_capacity(end - start);
+            for slot in start..end {
+                let Some(address) = (slot as u64)
+                    .checked_mul(layout.fuobject_item_size)
+                    .and_then(|offset| offset.checked_add(layout.fuobject_item_object))
+                    .and_then(|offset| self.array.checked_add(offset))
+                else {
+                    let error = anyhow::anyhow!("GObjects item address overflow");
+                    stage.fail(&error);
+                    return Err(error);
+                };
+                slot_addresses.push((slot as i32, address));
+            }
+            let pointer_capture = CapturedRanges::capture(
+                memory,
+                &slot_addresses
+                    .iter()
+                    .map(|(_, address)| (*address, 8usize))
+                    .collect::<Vec<_>>(),
+            );
+            let mut pending = Vec::<(i32, u64)>::new();
+            let mut window = std::collections::BTreeMap::<i32, ObjectWalkEntry>::new();
+            for (slot, address) in slot_addresses {
+                let raw = match pointer_capture.bytes(address, 8) {
+                    Ok(raw) => raw,
+                    Err(_) => {
+                        window.insert(
+                            slot,
+                            object_read_failure(slot, &pointer_capture, address, 8),
+                        );
+                        continue;
+                    }
+                };
+                let pointer = read_u64(raw, 0).unwrap_or(0);
+                if pointer == 0 {
+                    window.insert(
+                        slot,
+                        ObjectWalkEntry {
+                            slot,
+                            status: ObjectWalkStatus::VisitedEmpty,
+                            object: None,
+                            detail: None,
+                        },
+                    );
+                } else if !is_valid_heap_address(pointer) {
+                    window.insert(
+                        slot,
+                        object_walk_entry(
+                            slot,
+                            ObjectWalkStatus::InvalidPointer,
+                            format!("non-canonical UObject pointer 0x{pointer:016X}"),
+                        ),
+                    );
+                } else {
+                    pending.push((slot, pointer));
+                }
+            }
+
+            let raw_capture = CapturedRanges::capture(
+                memory,
+                &pending
+                    .iter()
+                    .map(|(_, address)| (*address, object_read_size))
+                    .collect::<Vec<_>>(),
+            );
+            let mut captured = Vec::<(i32, u64, Vec<u8>)>::new();
+            for (slot, address) in pending {
+                match raw_capture.bytes(address, object_read_size) {
+                    Ok(raw) => captured.push((slot, address, raw.to_vec())),
+                    Err(_) => {
+                        window.insert(
+                            slot,
+                            object_read_failure(slot, &raw_capture, address, object_read_size),
+                        );
+                    }
+                }
+            }
+
+            let decoded = captured
+                .par_iter()
+                .map(|(slot, address, raw)| {
+                    let result = self
+                        .parse_object_raw_cached(decrypt, names, *address, raw, layout)
+                        .and_then(|mut object| {
+                            object.index = *slot;
+                            if !is_valid_heap_address(object.class_ptr) {
+                                anyhow::bail!("decoded class pointer is non-canonical");
+                            }
+                            Ok(object)
+                        });
+                    (*slot, result)
+                })
+                .collect::<Vec<_>>();
+            for (slot, result) in decoded {
+                match result {
+                    Ok(object) => {
+                        window.insert(
+                            slot,
+                            ObjectWalkEntry {
+                                slot,
+                                status: ObjectWalkStatus::Accepted,
+                                object: Some(object),
+                                detail: None,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        window.insert(
+                            slot,
+                            object_walk_entry(
+                                slot,
+                                ObjectWalkStatus::DecodeFailed,
+                                format!("{error:#}"),
+                            ),
+                        );
+                    }
+                }
+            }
+            for slot in start..end {
+                entries.push(window.remove(&(slot as i32)).unwrap_or_else(|| {
+                    object_walk_entry(
+                        slot as i32,
+                        ObjectWalkStatus::DecodeFailed,
+                        "GObjects Walk did not produce an accounting record",
+                    )
+                }));
+            }
+            stage.progress(end as u64);
+        }
+        let snapshot = ObjectSnapshot::from_entries(entries);
+        tracing::info!(
+            objects = snapshot.objects.len(),
+            accounted_slots = snapshot.entries.len(),
+            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            "GObjects Walk complete"
+        );
+        debug_assert_eq!(snapshot.entries.len(), count);
+        stage.complete();
+        Ok(snapshot)
+    }
+}
+
+fn object_read_failure(
+    slot: i32,
+    capture: &crate::memory::CapturedRanges,
+    address: u64,
+    size: usize,
+) -> ObjectWalkEntry {
+    use crate::memory::MemoryReadOutcome;
+
+    let Some(read) = capture.get(address, size) else {
+        return object_walk_entry(
+            slot,
+            ObjectWalkStatus::ReadFailed,
+            format!("GObjects read at 0x{address:016X}+0x{size:X} was not captured"),
+        );
+    };
+    let status = match read.result.outcome {
+        MemoryReadOutcome::NonResident => ObjectWalkStatus::NonResident,
+        MemoryReadOutcome::Invalid => ObjectWalkStatus::InvalidMapping,
+        MemoryReadOutcome::Partial => ObjectWalkStatus::PartialRead,
+        MemoryReadOutcome::MappingChanged => ObjectWalkStatus::MappingChanged,
+        MemoryReadOutcome::TransportFailed => ObjectWalkStatus::TransportFailed,
+        MemoryReadOutcome::Success
+        | MemoryReadOutcome::PageTableReadFailed
+        | MemoryReadOutcome::ProcessUnavailable
+        | MemoryReadOutcome::Failed => ObjectWalkStatus::ReadFailed,
+    };
+    object_walk_entry(slot, status, read.result.diagnostic())
+}
+
+fn read_u32(raw: &[u8], offset: usize) -> anyhow::Result<u32> {
+    Ok(u32::from_le_bytes(
+        raw.get(offset..offset + 4)
+            .ok_or_else(|| anyhow::anyhow!("u32 offset 0x{offset:X} outside object buffer"))?
+            .try_into()?,
+    ))
+}
+
+fn read_u64(raw: &[u8], offset: usize) -> anyhow::Result<u64> {
+    Ok(u64::from_le_bytes(
+        raw.get(offset..offset + 8)
+            .ok_or_else(|| anyhow::anyhow!("u64 offset 0x{offset:X} outside object buffer"))?
+            .try_into()?,
+    ))
+}
+
+fn is_valid_heap_address(addr: u64) -> bool {
+    (0x10000..=0x7FFFFFFFFFFF).contains(&addr)
+}
+
+fn object_walk_entry(
+    slot: i32,
+    status: ObjectWalkStatus,
+    detail: impl Into<String>,
+) -> ObjectWalkEntry {
+    ObjectWalkEntry {
+        slot,
+        status,
+        object: None,
+        detail: Some(detail.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{FakeMemory, MemoryReader};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct IdentityDecrypt;
+
+    impl PointerDecrypt for IdentityDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            value
+        }
+    }
+
+    #[test]
+    fn bounded_item_probe_requires_a_complete_item_member() {
+        let mut memory = FakeMemory::new();
+        let array = 0x8000_0000;
+        memory.write_u64(array, 0x9000_0000);
+        memory.write_u64(array + 0x18, 0x9000_1000);
+        let objects = GObjects::new(array, 2);
+
+        assert_eq!(
+            objects.sample_item_pointers(&memory, 0x18, 0, 8),
+            vec![(0, 0x9000_0000), (1, 0x9000_1000)]
+        );
+        assert!(
+            objects
+                .sample_item_pointers(&memory, 0x18, 0x18, 8)
+                .is_empty()
+        );
+    }
+
+    struct NoBatchObjectArrayReads {
+        inner: FakeMemory,
+        array: u64,
+        array_len: usize,
+    }
+
+    impl MemoryReader for NoBatchObjectArrayReads {
+        fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            self.inner.read_bytes(address, size)
+        }
+
+        fn read_batch(&self, requests: &[(u64, usize)]) -> anyhow::Result<Vec<Vec<u8>>> {
+            let array_end = self.array + self.array_len as u64;
+            if requests
+                .iter()
+                .any(|(address, _)| (self.array..array_end).contains(address))
+            {
+                anyhow::bail!("batch object-array reads are unavailable");
+            }
+            requests
+                .iter()
+                .map(|&(address, size)| self.read_bytes(address, size))
+                .collect()
+        }
+    }
+
+    struct CountingFailureMemory {
+        inner: FakeMemory,
+        fail_address: u64,
+        failures: AtomicUsize,
+    }
+
+    impl MemoryReader for CountingFailureMemory {
+        fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            if address == self.fail_address {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("simulated volatile UObject read failure");
+            }
+            self.inner.read_bytes(address, size)
+        }
+    }
+
+    #[test]
+    fn read_object_uses_layout_internal_index_without_cindex_export() {
+        let mut memory = FakeMemory::new();
+        let module_base = 0x1000_0000;
+        let gnames_rva = 0x2000;
+        let gnames_global = 0x5000_1000;
+        let chunks = 0x5000_2000;
+        let block = 0x5000_3000;
+        let entry = 0x5000_4000;
+        let object = 0x6000_0000;
+        let layout = crate::engine::Ue4Layout {
+            uobject_internal_index: 0x18,
+            ..Default::default()
+        };
+
+        memory.write_u64(module_base + gnames_rva, gnames_global);
+        memory.write_u64(gnames_global + layout.gnames_chunks, chunks);
+        memory.write_u64(chunks, block);
+        memory.write_u64(block, entry);
+        let mut entry_bytes = vec![0u8; 16 + 512];
+        entry_bytes[16..21].copy_from_slice(b"Class");
+        memory.write(entry, &entry_bytes);
+        let names = crate::names::GNames::initialize_with_layout(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            gnames_rva as u32,
+            0x3F30,
+            &[],
+            &layout,
+        )
+        .expect("names initialize");
+
+        let mut raw = vec![0u8; layout.uobject_size];
+        raw[layout.uobject_class as usize..layout.uobject_class as usize + 8]
+            .copy_from_slice(&0x7000_0000u64.to_le_bytes());
+        raw[0x18..0x1C].copy_from_slice(&42u32.to_le_bytes());
+        raw[layout.uobject_name_index as usize..layout.uobject_name_index as usize + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        memory.write(object, &raw);
+
+        let objects = GObjects::new(0x8000_0000, 1);
+
+        let info = objects
+            .read_object(&memory, &IdentityDecrypt, &names, object, &layout)
+            .expect("object read");
+
+        assert_eq!(info.index, 42);
+    }
+
+    #[test]
+    fn package_name_canonicalizes_script_package_prefix() {
+        let package = ObjectInfo {
+            addr: 0x1000,
+            index: 0,
+            class_ptr: 0,
+            name: "/Script/Engine".into(),
+            outer_ptr: 0,
+            field_next: 0,
+        };
+        let actor = ObjectInfo {
+            addr: 0x2000,
+            index: 1,
+            class_ptr: 0,
+            name: "Actor".into(),
+            outer_ptr: package.addr,
+            field_next: 0,
+        };
+        let snapshot = ObjectSnapshot::from_objects(vec![package, actor.clone()]);
+
+        assert_eq!(snapshot.full_name(&actor), "/Script/Engine.Actor");
+        assert_eq!(snapshot.package_name(&actor), "Engine");
+    }
+
+    #[test]
+    fn current_build_fname_ciphers_keep_primary_and_secondary_index_pairing() {
+        let layout = crate::engine::current_engine().layout;
+        let objects = GObjects::new(0, 0);
+        let raw_secondary = 0x1DC9_B989u32;
+        let expected_secondary = (((raw_secondary & 0xFFFF_FC00) << 6)
+            ^ (raw_secondary ^ 0xF4A0_8D00).rotate_right(10)
+            ^ 0xE670_EFDC) as i32;
+
+        for (cipher, expected_index) in [
+            (0x443C_DBA3_1DC9_B989, 1324),
+            (0x163D_89A2_1DC9_B989, 100),
+            (0x3B7D_A4E2_1DC9_B989, 209),
+            (0x447C_DBE3_1DC9_B989, 1325),
+        ] {
+            assert_eq!(
+                objects.decode_fname_value(cipher, &layout),
+                Some(DecodedFName {
+                    index: expected_index,
+                    number: 0,
+                    secondary_index: Some(expected_secondary),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn read_object_decodes_transformed_fname_index_and_number() {
+        let mut memory = FakeMemory::new();
+        let module_base = 0x1000_0000;
+        let global_rva = 0x2000;
+        let decrypted_global = 0x5000_2000;
+        let chunks = 0x5000_3000;
+        let block = 0x5000_4000;
+        let entry = 0x5000_5000;
+        let object = 0x6000_0000;
+        let decrypted_name_id = 0x0AB9_542F;
+        let name_xor_key = 0xA5A5_A5A5;
+        let raw_name_id = decrypted_name_id ^ name_xor_key;
+        let decrypted_number = 7u32;
+        let number_xor_key = 0x5A5A_5A5A;
+        let raw_number = decrypted_number ^ number_xor_key;
+        let chunk_size = 0x3E4C;
+        let (block_index, entry_index) =
+            crate::names::decompose_index(decrypted_name_id as i32, chunk_size);
+
+        memory.write_u64(module_base + global_rva as u64, decrypted_global);
+        memory.write_u64(decrypted_global + 0x10, chunks);
+        memory.write_u64(chunks + block_index as u64 * 8, block);
+        memory.write_u64(block + entry_index as u64 * 8, entry);
+        memory.write_u64(entry, 0);
+        let mut name_bytes = [0u8; 256];
+        name_bytes[..5].copy_from_slice(b"Class");
+        memory.write(entry + 16, &name_bytes);
+        let mut layout = crate::engine::Ue4Layout::default();
+        layout.uobject_decrypt.name_low = Some(crate::engine::BitMix32 {
+            xor_key: name_xor_key,
+            rotate_right: 0,
+            shift_left: 0,
+            left_mask: 0,
+            shift_right: 0,
+            right_mask: 0,
+            final_xor: 0,
+        });
+        layout.uobject_decrypt.name_high = Some(crate::engine::BitMix32 {
+            xor_key: number_xor_key,
+            rotate_right: 0,
+            shift_left: 0,
+            left_mask: 0,
+            shift_right: 0,
+            right_mask: 0,
+            final_xor: 0,
+        });
+        let names = crate::names::GNames::initialize_with_layout(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            global_rva,
+            chunk_size,
+            &[],
+            &layout,
+        )
+        .expect("names initialize");
+
+        let mut raw = vec![0u8; layout.uobject_size];
+        let class_offset = layout.uobject_class as usize;
+        let name_offset = layout.uobject_name_index as usize;
+        let number_offset = layout.uobject_name_number as usize;
+        raw[class_offset..class_offset + 8].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+        raw[name_offset..name_offset + 4].copy_from_slice(&raw_name_id.to_le_bytes());
+        raw[number_offset..number_offset + 4].copy_from_slice(&raw_number.to_le_bytes());
+        memory.write(object, &raw);
+        let objects = GObjects::new(0x8000_0000, 1);
+
+        let info = objects
+            .read_object(&memory, &IdentityDecrypt, &names, object, &layout)
+            .expect("object read");
+
+        assert_eq!(info.name, "Class_6");
+    }
+
+    #[test]
+    fn gobjects_reads_plain_object_pointer_by_index() {
+        let mut memory = FakeMemory::new();
+        let array = 0x5000_0000;
+        let object = 0x6000_0000;
+        let layout = crate::engine::Ue4Layout::default();
+        memory.write_u64(array + layout.fuobject_item_size * 2, object);
+
+        let objects = GObjects::new(array, 3);
+
+        assert_eq!(objects.object_ptr(&memory, 2, &layout).unwrap(), object);
+    }
+
+    #[test]
+    fn initialize_does_not_require_an_external_cindex_recipe() {
+        let mut memory = FakeMemory::new();
+        let module_base = 0x1000_0000;
+        let count_rva = 0x2000;
+        let array_rva = 0x3000;
+        let array = 0x5000_0000;
+        memory.write_u32(module_base + count_rva as u64, 3);
+        memory.write_u64(module_base + array_rva as u64, array);
+
+        let objects = GObjects::initialize(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            count_rva,
+            array_rva,
+            &crate::engine::Ue4Layout::default(),
+        )
+        .expect("objects initialize");
+
+        assert_eq!(objects.count, 3);
+        assert_eq!(objects.array, array);
+    }
+
+    #[test]
+    fn snapshot_walks_gobjects_using_the_retained_name_cache() {
+        let mut memory = FakeMemory::new();
+        let layout = crate::engine::Ue4Layout::default();
+        let module_base = 0x1000_0000;
+        let gnames_rva = 0x2000;
+        let gnames_global = 0x5000_1000;
+        let chunks = 0x5000_2000;
+        let block = 0x5000_3000;
+        let class_entry = 0x5000_4000;
+        let actor_entry = 0x5000_5000;
+        let array = 0x6000_0000;
+        let class_object: u64 = 0x7000_0000;
+        let actor_object: u64 = 0x7000_1000;
+
+        memory.write_u64(module_base + gnames_rva, gnames_global);
+        memory.write_u64(gnames_global + layout.gnames_chunks, chunks);
+        memory.write_u64(chunks, block);
+        memory.write_u64(block + 8, class_entry);
+        memory.write_u64(block + 16, actor_entry);
+        for (entry, name) in [(class_entry, b"Class".as_slice()), (actor_entry, b"Actor")] {
+            let mut entry_bytes = vec![0u8; 16 + 512];
+            entry_bytes[16..16 + name.len()].copy_from_slice(name);
+            memory.write(entry, &entry_bytes);
+        }
+        let names = crate::names::GNames::initialize_with_metadata(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            gnames_rva as u32,
+            0x4000,
+            &[],
+            layout.gnames_chunks,
+            3,
+            1,
+        )
+        .expect("names initialize");
+        names.walk(&memory, &IdentityDecrypt, 8).unwrap();
+
+        let mut items = vec![0u8; layout.fuobject_item_size as usize * 3];
+        for (slot, address) in [(0usize, class_object), (1, actor_object)] {
+            let offset =
+                slot * layout.fuobject_item_size as usize + layout.fuobject_item_object as usize;
+            items[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
+        }
+        memory.write(array, &items);
+
+        let object_read_size = layout
+            .uobject_size
+            .max(layout.ufield_next.saturating_add(8) as usize);
+        for (address, index, class_ptr, name_index) in [
+            (class_object, 0u32, class_object, 1u32),
+            (actor_object, 1u32, class_object, 2u32),
+        ] {
+            let mut raw = vec![0u8; object_read_size];
+            raw[layout.uobject_internal_index as usize..layout.uobject_internal_index as usize + 4]
+                .copy_from_slice(&index.to_le_bytes());
+            raw[layout.uobject_class as usize..layout.uobject_class as usize + 8]
+                .copy_from_slice(&class_ptr.to_le_bytes());
+            raw[layout.uobject_name_index as usize..layout.uobject_name_index as usize + 4]
+                .copy_from_slice(&name_index.to_le_bytes());
+            memory.write(address, &raw);
+        }
+
+        let memory = NoBatchObjectArrayReads {
+            inner: memory,
+            array,
+            array_len: items.len(),
+        };
+
+        let snapshot = GObjects::new(array, 3)
+            .snapshot(&memory, &IdentityDecrypt, &names, &layout)
+            .expect("GObjects snapshot");
+
+        assert_eq!(snapshot.objects.len(), 2);
+        assert_eq!(snapshot.objects[0].name, "Class");
+        assert_eq!(snapshot.objects[1].name, "Actor");
+        assert_eq!(snapshot.class_name(&snapshot.objects[1]), Some("Class"));
+        assert_eq!(names.cached(1).as_deref(), Some("Class"));
+        assert_eq!(names.cached(2).as_deref(), Some("Actor"));
+    }
+
+    #[test]
+    fn complete_gobjects_walk_accounts_for_every_slot_without_retrying() {
+        let mut memory = FakeMemory::new();
+        let layout = crate::engine::Ue4Layout::default();
+        let module_base = 0x1000_0000;
+        let gnames_rva = 0x2000;
+        let root = 0x5000_0000;
+        let chunks = 0x5000_1000;
+        let block = 0x5000_2000;
+        let name_entry = 0x5000_3000;
+        memory.write_u64(module_base + gnames_rva, root);
+        memory.write_u64(root + layout.gnames_chunks, chunks);
+        memory.write_u64(chunks, block);
+        memory.write_u64(block, name_entry);
+        let mut name_raw = vec![0u8; 16 + 512];
+        name_raw[16..20].copy_from_slice(b"None");
+        memory.write(name_entry, &name_raw);
+        let names = crate::names::GNames::initialize_with_metadata(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            gnames_rva as u32,
+            4,
+            &[],
+            layout.gnames_chunks,
+            1,
+            1,
+        )
+        .unwrap();
+        names.walk(&memory, &IdentityDecrypt, 1).unwrap();
+
+        let array = 0x6000_0000;
+        let accepted = 0x7000_0000;
+        let unreadable = 0x7000_1000;
+        let undecodable = 0x7000_2000;
+        for (slot, pointer) in [
+            (0u64, 0),
+            (1, u64::MAX),
+            (2, accepted),
+            (3, unreadable),
+            (4, undecodable),
+        ] {
+            memory.write_u64(array + slot * layout.fuobject_item_size, pointer);
+        }
+        let object_read_size = layout
+            .uobject_size
+            .max(layout.ufield_next.saturating_add(8) as usize);
+        let mut accepted_raw = vec![0u8; object_read_size];
+        accepted_raw[layout.uobject_class as usize..layout.uobject_class as usize + 8]
+            .copy_from_slice(&accepted.to_le_bytes());
+        memory.write(accepted, &accepted_raw);
+        let undecodable_raw = vec![0u8; object_read_size];
+        memory.write(undecodable, &undecodable_raw);
+        let memory = CountingFailureMemory {
+            inner: memory,
+            fail_address: unreadable,
+            failures: AtomicUsize::new(0),
+        };
+
+        let one_worker = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let four_workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let objects = GObjects::new(array, 5);
+        let snapshot = one_worker
+            .install(|| objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2))
+            .unwrap();
+        let parallel_snapshot = four_workers
+            .install(|| objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2))
+            .unwrap();
+
+        assert_eq!(snapshot.entries.len(), 5);
+        assert_eq!(snapshot.entries[0].status, ObjectWalkStatus::VisitedEmpty);
+        assert_eq!(snapshot.entries[1].status, ObjectWalkStatus::InvalidPointer);
+        assert_eq!(snapshot.entries[2].status, ObjectWalkStatus::Accepted);
+        assert_eq!(snapshot.entries[3].status, ObjectWalkStatus::ReadFailed);
+        assert_eq!(snapshot.entries[4].status, ObjectWalkStatus::DecodeFailed);
+        assert_eq!(snapshot.entries, parallel_snapshot.entries);
+        assert_eq!(memory.failures.load(Ordering::Relaxed), 2);
+    }
+}
