@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 6;
+/// Schema 7 adds complete detached Runtime Path Recipes.  Earlier schemas
+/// stored only scalar runtime offsets and cannot be safely replayed because
+/// they lost pointer decoding and array-geometry semantics.
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +270,9 @@ impl<T> DiscoveryOutcome<T> {
 #[serde(deny_unknown_fields)]
 pub struct DecryptValue {
     pub routine_storage_rva: u32,
+    pub keyed_storage_rva: u32,
+    pub secondary_keyed_storage_rva: u32,
+    pub executable_extent: u32,
     pub supports_primary_keyed: bool,
     pub supports_secondary_keyed: bool,
 }
@@ -277,6 +283,18 @@ pub struct GNamesValue {
     pub storage_rva: u32,
     pub pointer_read_offset: u32,
     pub chunk_size: u32,
+    pub element_count_offset: u32,
+    pub chunk_count_offset: u32,
+    pub count_width: u8,
+    pub counts_encrypted: bool,
+    pub chunks_xe_key: Option<crate::engine::GNamesXeKey>,
+    pub element_count_xe_key: Option<crate::engine::GNamesXeKey>,
+    pub chunk_count_xe_key: Option<crate::engine::GNamesXeKey>,
+    pub entry_header_xe_key: Option<crate::engine::GNamesXeKey>,
+    pub root_pointer_dereferences: u8,
+    pub root_xe_steps: Vec<crate::engine::GNamesXeStep>,
+    pub root_steps: Vec<crate::engine::GNamesRootStep>,
+    pub entry_xe_keys: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +303,9 @@ pub struct GObjectsValue {
     pub array_storage_rva: u32,
     pub item_stride: u32,
     pub item_object_offset: u32,
+    pub count_delta: i32,
+    pub array_xe_key: u32,
+    pub array_xe_secondary: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +443,10 @@ impl UObjectLayoutValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReflectionLayoutValue {
+    /// The accepted representation for reflection declaration nodes.  This is
+    /// evidence, not an engine-version assumption: native field nodes are
+    /// deliberately not required to be present in the retained GObjects view.
+    pub abi: ReflectionAbi,
     pub ufield_next: u32,
     pub ustruct_children: u32,
     pub ustruct_child_properties: u32,
@@ -441,6 +466,18 @@ pub struct ReflectionLayoutValue {
     pub uenum_names: u32,
     pub uenum_name_index: u32,
     pub ufunction_flags: u32,
+}
+
+/// Closed reflection-node ownership models supported by declaration capture.
+/// A current capture must select one explicitly; a stock UObject layout is
+/// never inferred from the game version alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReflectionAbi {
+    UObjectBacked,
+    NativeField,
+    CompatibilityMirror,
+    Hybrid,
 }
 
 impl ReflectionLayoutValue {
@@ -548,6 +585,543 @@ pub enum RuntimeDiscoveryValue {
     },
 }
 
+/// Semantic endpoints for a detached runtime path.  They name a live role, not
+/// an address, so invocation-only object pointers can never leak into an SDK
+/// index or generated artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimePathRole {
+    Module,
+    World,
+    Level,
+    GameInstance,
+    LocalPlayers,
+    LocalPlayer,
+    PlayerController,
+    NativeActorContainer,
+    ActorArray,
+    Actor,
+    SceneComponent,
+    ComponentTransform,
+    RootComponentTranslation,
+    ComponentVelocity,
+    BoneArray,
+    TrajectoryGravityZ,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum RuntimePathLocation {
+    ModuleRva(u32),
+    MemberOffset(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimePointerRecipe {
+    Raw,
+    CurrentInvocationXe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeTransitionKind {
+    ModuleStorage,
+    UObject,
+    NativeContainer,
+    Inline,
+    Pointer,
+    Array,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeArrayOwner {
+    UObject,
+    NativeContainer,
+    Inline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeArrayGeometry {
+    pub owner: RuntimeArrayOwner,
+    pub field_offset: u32,
+    pub data_member_offset: u32,
+    pub count_member_offset: u32,
+    pub capacity_member_offset: u32,
+    pub data_recipe: RuntimePointerRecipe,
+    pub element_recipe: RuntimePointerRecipe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimePathEdge {
+    pub source: RuntimePathRole,
+    pub destination: RuntimePathRole,
+    pub location: RuntimePathLocation,
+    pub pointer_recipe: RuntimePointerRecipe,
+    pub transition: RuntimeTransitionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimePathRecipe {
+    pub edges: Vec<RuntimePathEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<RuntimeArrayGeometry>,
+}
+
+impl RuntimePathRecipe {
+    pub fn validate(&self, id: RuntimeOffsetId, build: &BuildIdentity) -> anyhow::Result<()> {
+        if self.edges.is_empty() {
+            anyhow::bail!("runtime discovery {id:?} has no detached path edges");
+        }
+        let mut has_array_edge = false;
+        for edge in &self.edges {
+            if edge.source == edge.destination {
+                anyhow::bail!(
+                    "runtime discovery {id:?} has a path edge with identical source and destination roles"
+                );
+            }
+            match edge.location {
+                RuntimePathLocation::ModuleRva(rva) => {
+                    if edge.source != RuntimePathRole::Module {
+                        anyhow::bail!(
+                            "runtime discovery {id:?} uses a module-relative location from a non-module source"
+                        );
+                    }
+                    validate_rva("runtime path", rva, build)?;
+                }
+                RuntimePathLocation::MemberOffset(_) if edge.source == RuntimePathRole::Module => {
+                    anyhow::bail!(
+                        "runtime discovery {id:?} uses a member offset directly from the module"
+                    );
+                }
+                RuntimePathLocation::MemberOffset(_) => {}
+            }
+            has_array_edge |= edge.transition == RuntimeTransitionKind::Array;
+        }
+        if has_array_edge != self.array.is_some() {
+            anyhow::bail!(
+                "runtime discovery {id:?} must retain complete array geometry exactly when its path crosses an array boundary"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_value_shape(
+        &self,
+        id: RuntimeOffsetId,
+        value: &RuntimeDiscoveryValue,
+    ) -> anyhow::Result<()> {
+        let member = |edge: &RuntimePathEdge| match edge.location {
+            RuntimePathLocation::MemberOffset(offset) => Some(offset),
+            RuntimePathLocation::ModuleRva(_) => None,
+        };
+        let has_edge = |source, destination, offset, transition: Option<RuntimeTransitionKind>| {
+            self.edges.iter().any(|edge| {
+                edge.source == source
+                    && edge.destination == destination
+                    && member(edge) == Some(offset)
+                    && transition.is_none_or(|expected| edge.transition == expected)
+            })
+        };
+        match (id, value) {
+            (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => {
+                if !self.edges.iter().any(|edge| {
+                    edge.source == RuntimePathRole::Module
+                        && edge.destination == RuntimePathRole::World
+                        && edge.location == RuntimePathLocation::ModuleRva(*rva)
+                        && edge.transition == RuntimeTransitionKind::ModuleStorage
+                }) {
+                    anyhow::bail!("GWorld value does not agree with its module-storage path edge");
+                }
+            }
+            (
+                RuntimeOffsetId::ActorsArray,
+                RuntimeDiscoveryValue::ActorArrayPath {
+                    level_to_container_offset,
+                    array_field_offset,
+                    data_member_offset,
+                    count_member_offset,
+                    capacity_member_offset,
+                },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::Level,
+                    RuntimePathRole::NativeActorContainer,
+                    *level_to_container_offset,
+                    None,
+                ) || !has_edge(
+                    RuntimePathRole::NativeActorContainer,
+                    RuntimePathRole::ActorArray,
+                    *array_field_offset,
+                    Some(RuntimeTransitionKind::Array),
+                ) {
+                    anyhow::bail!(
+                        "actor-array value does not retain separate Level-to-container and container-local array path edges"
+                    );
+                }
+                let Some(array) = &self.array else {
+                    anyhow::bail!("actor-array value is missing detached array geometry");
+                };
+                if array.owner != RuntimeArrayOwner::NativeContainer
+                    || (
+                        array.field_offset,
+                        array.data_member_offset,
+                        array.count_member_offset,
+                        array.capacity_member_offset,
+                    ) != (
+                        *array_field_offset,
+                        *data_member_offset,
+                        *count_member_offset,
+                        *capacity_member_offset,
+                    )
+                {
+                    anyhow::bail!("actor-array value and detached native array geometry disagree");
+                }
+            }
+            (
+                RuntimeOffsetId::LocalPlayers,
+                RuntimeDiscoveryValue::ArrayField {
+                    field_offset,
+                    data_member_offset,
+                    count_member_offset,
+                    capacity_member_offset,
+                },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::GameInstance,
+                    RuntimePathRole::LocalPlayers,
+                    *field_offset,
+                    Some(RuntimeTransitionKind::Array),
+                ) {
+                    anyhow::bail!("LocalPlayers value does not agree with its array path edge");
+                }
+                let Some(array) = &self.array else {
+                    anyhow::bail!("LocalPlayers value is missing detached array geometry");
+                };
+                if array.owner != RuntimeArrayOwner::UObject
+                    || (
+                        array.field_offset,
+                        array.data_member_offset,
+                        array.count_member_offset,
+                        array.capacity_member_offset,
+                    ) != (
+                        *field_offset,
+                        *data_member_offset,
+                        *count_member_offset,
+                        *capacity_member_offset,
+                    )
+                {
+                    anyhow::bail!("LocalPlayers value and detached array geometry disagree");
+                }
+            }
+            (RuntimeOffsetId::GameInstance, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                if !has_edge(
+                    RuntimePathRole::World,
+                    RuntimePathRole::GameInstance,
+                    *offset,
+                    None,
+                ) {
+                    anyhow::bail!(
+                        "GameInstance value does not agree with its World ownership edge"
+                    );
+                }
+            }
+            (RuntimeOffsetId::PlayerController, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                if !has_edge(
+                    RuntimePathRole::LocalPlayer,
+                    RuntimePathRole::PlayerController,
+                    *offset,
+                    None,
+                ) {
+                    anyhow::bail!(
+                        "PlayerController value does not agree with its LocalPlayer edge"
+                    );
+                }
+            }
+            (
+                RuntimeOffsetId::ComponentToWorld,
+                RuntimeDiscoveryValue::TransformField {
+                    transform_offset, ..
+                },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::SceneComponent,
+                    RuntimePathRole::ComponentTransform,
+                    *transform_offset,
+                    Some(RuntimeTransitionKind::Inline),
+                ) {
+                    anyhow::bail!(
+                        "ComponentToWorld value does not agree with its inline transform edge"
+                    );
+                }
+            }
+            (
+                RuntimeOffsetId::RootComponentTranslation,
+                RuntimeDiscoveryValue::TransformField {
+                    transform_offset,
+                    translation_member_offset,
+                },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::SceneComponent,
+                    RuntimePathRole::ComponentTransform,
+                    *transform_offset,
+                    Some(RuntimeTransitionKind::Inline),
+                ) || !has_edge(
+                    RuntimePathRole::ComponentTransform,
+                    RuntimePathRole::RootComponentTranslation,
+                    *translation_member_offset,
+                    Some(RuntimeTransitionKind::Inline),
+                ) {
+                    anyhow::bail!(
+                        "RootComponentTranslation value does not agree with its complete inline path"
+                    );
+                }
+            }
+            (
+                RuntimeOffsetId::ComponentVelocity,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::SceneComponent,
+                    RuntimePathRole::ComponentVelocity,
+                    *offset,
+                    Some(RuntimeTransitionKind::Inline),
+                ) {
+                    anyhow::bail!(
+                        "ComponentVelocity value does not agree with its temporal member path"
+                    );
+                }
+            }
+            (RuntimeOffsetId::BoneArray, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                if !has_edge(
+                    RuntimePathRole::SceneComponent,
+                    RuntimePathRole::BoneArray,
+                    *offset,
+                    Some(RuntimeTransitionKind::Array),
+                ) {
+                    anyhow::bail!("BoneArray value does not agree with its array path edge");
+                }
+            }
+            (
+                RuntimeOffsetId::TrajectoryGravityZ,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::SceneComponent,
+                    RuntimePathRole::TrajectoryGravityZ,
+                    *offset,
+                    Some(RuntimeTransitionKind::Inline),
+                ) {
+                    anyhow::bail!(
+                        "TrajectoryGravityZ value does not agree with its member path edge"
+                    );
+                }
+            }
+            _ => anyhow::bail!("runtime path shape is incompatible with its closed runtime value"),
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fixture_for(id: RuntimeOffsetId, value: &RuntimeDiscoveryValue) -> Self {
+        use RuntimePathLocation::{MemberOffset, ModuleRva};
+        use RuntimePathRole::*;
+        use RuntimeTransitionKind::*;
+        let (edges, array) = match (id, value) {
+            (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => (
+                vec![RuntimePathEdge {
+                    source: Module,
+                    destination: World,
+                    location: ModuleRva(*rva),
+                    pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                    transition: ModuleStorage,
+                }],
+                None,
+            ),
+            (
+                RuntimeOffsetId::ActorsArray,
+                RuntimeDiscoveryValue::ActorArrayPath {
+                    level_to_container_offset,
+                    array_field_offset,
+                    data_member_offset,
+                    count_member_offset,
+                    capacity_member_offset,
+                },
+            ) => (
+                vec![
+                    RuntimePathEdge {
+                        source: Level,
+                        destination: NativeActorContainer,
+                        location: MemberOffset(*level_to_container_offset),
+                        pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                        transition: NativeContainer,
+                    },
+                    RuntimePathEdge {
+                        source: NativeActorContainer,
+                        destination: ActorArray,
+                        location: MemberOffset(*array_field_offset),
+                        pointer_recipe: RuntimePointerRecipe::Raw,
+                        transition: Array,
+                    },
+                ],
+                Some(RuntimeArrayGeometry {
+                    owner: RuntimeArrayOwner::NativeContainer,
+                    field_offset: *array_field_offset,
+                    data_member_offset: *data_member_offset,
+                    count_member_offset: *count_member_offset,
+                    capacity_member_offset: *capacity_member_offset,
+                    data_recipe: RuntimePointerRecipe::Raw,
+                    element_recipe: RuntimePointerRecipe::Raw,
+                }),
+            ),
+            (RuntimeOffsetId::GameInstance, RuntimeDiscoveryValue::MemberOffset { offset }) => (
+                vec![RuntimePathEdge {
+                    source: World,
+                    destination: GameInstance,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                    transition: UObject,
+                }],
+                None,
+            ),
+            (
+                RuntimeOffsetId::LocalPlayers,
+                RuntimeDiscoveryValue::ArrayField {
+                    field_offset,
+                    data_member_offset,
+                    count_member_offset,
+                    capacity_member_offset,
+                },
+            ) => (
+                vec![RuntimePathEdge {
+                    source: GameInstance,
+                    destination: LocalPlayers,
+                    location: MemberOffset(*field_offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Array,
+                }],
+                Some(RuntimeArrayGeometry {
+                    owner: RuntimeArrayOwner::UObject,
+                    field_offset: *field_offset,
+                    data_member_offset: *data_member_offset,
+                    count_member_offset: *count_member_offset,
+                    capacity_member_offset: *capacity_member_offset,
+                    data_recipe: RuntimePointerRecipe::Raw,
+                    element_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                }),
+            ),
+            (RuntimeOffsetId::PlayerController, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                (
+                    vec![RuntimePathEdge {
+                        source: LocalPlayer,
+                        destination: PlayerController,
+                        location: MemberOffset(*offset),
+                        pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                        transition: UObject,
+                    }],
+                    None,
+                )
+            }
+            (
+                RuntimeOffsetId::ComponentToWorld,
+                RuntimeDiscoveryValue::TransformField {
+                    transform_offset, ..
+                },
+            ) => (
+                vec![RuntimePathEdge {
+                    source: SceneComponent,
+                    destination: ComponentTransform,
+                    location: MemberOffset(*transform_offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Inline,
+                }],
+                None,
+            ),
+            (
+                RuntimeOffsetId::RootComponentTranslation,
+                RuntimeDiscoveryValue::TransformField {
+                    transform_offset,
+                    translation_member_offset,
+                },
+            ) => (
+                vec![
+                    RuntimePathEdge {
+                        source: SceneComponent,
+                        destination: ComponentTransform,
+                        location: MemberOffset(*transform_offset),
+                        pointer_recipe: RuntimePointerRecipe::Raw,
+                        transition: Inline,
+                    },
+                    RuntimePathEdge {
+                        source: ComponentTransform,
+                        destination: RootComponentTranslation,
+                        location: MemberOffset(*translation_member_offset),
+                        pointer_recipe: RuntimePointerRecipe::Raw,
+                        transition: Inline,
+                    },
+                ],
+                None,
+            ),
+            (
+                RuntimeOffsetId::ComponentVelocity,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => (
+                vec![RuntimePathEdge {
+                    source: SceneComponent,
+                    destination: ComponentVelocity,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Inline,
+                }],
+                None,
+            ),
+            (RuntimeOffsetId::BoneArray, RuntimeDiscoveryValue::MemberOffset { offset }) => (
+                vec![RuntimePathEdge {
+                    source: SceneComponent,
+                    destination: BoneArray,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Array,
+                }],
+                Some(RuntimeArrayGeometry {
+                    owner: RuntimeArrayOwner::UObject,
+                    field_offset: *offset,
+                    data_member_offset: 0,
+                    count_member_offset: 8,
+                    capacity_member_offset: 12,
+                    data_recipe: RuntimePointerRecipe::Raw,
+                    element_recipe: RuntimePointerRecipe::Raw,
+                }),
+            ),
+            (
+                RuntimeOffsetId::TrajectoryGravityZ,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => (
+                vec![RuntimePathEdge {
+                    source: SceneComponent,
+                    destination: TrajectoryGravityZ,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Inline,
+                }],
+                None,
+            ),
+            _ => (Vec::new(), None),
+        };
+        Self { edges, array }
+    }
+}
+
 pub type RuntimeDiscoveryOutcome = DiscoveryOutcome<RuntimeDiscoveryValue>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +1135,10 @@ pub struct RuntimeDiscoveryRecord {
     pub anchors: Vec<SemanticAnchor>,
     pub validations: Vec<ValidationEvidence>,
     pub dependencies: Vec<DiscoveryDependency>,
+    /// Schema-7 detached traversal semantics.  Non-unique outcomes carry no
+    /// selected path; accepted records retain every pointer/array boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<RuntimePathRecipe>,
 }
 
 // These parameters mirror the closed evidence schema and remain explicit so
@@ -677,6 +1255,30 @@ impl BootstrapDiscoveryRecord {
         }
     }
 
+    pub fn status(&self) -> DiscoveryStatus {
+        match self {
+            Self::Decrypt(record) => record.outcome.status(),
+            Self::GNames(record) => record.outcome.status(),
+            Self::GObjects(record) => record.outcome.status(),
+            Self::UObjectLayout(record) => record.outcome.status(),
+            Self::ReflectionLayout(record) => record.outcome.status(),
+        }
+    }
+
+    pub fn is_unique(&self) -> bool {
+        self.status() == DiscoveryStatus::Unique
+    }
+
+    pub fn status_name(&self) -> &'static str {
+        match self.status() {
+            DiscoveryStatus::Unique => "unique",
+            DiscoveryStatus::Missing => "missing",
+            DiscoveryStatus::Ambiguous => "ambiguous",
+            DiscoveryStatus::Unsupported => "unsupported",
+            DiscoveryStatus::ReadFailed => "read_failed",
+        }
+    }
+
     fn dependencies(&self) -> &[DiscoveryDependency] {
         match self {
             Self::Decrypt(record) => &record.dependencies,
@@ -724,6 +1326,22 @@ impl BootstrapDiscoveryRecord {
                         value.routine_storage_rva,
                         &record.build,
                     )?;
+                    validate_rva(
+                        "decrypt keyed storage",
+                        value.keyed_storage_rva,
+                        &record.build,
+                    )?;
+                    validate_rva(
+                        "decrypt secondary keyed storage",
+                        value.secondary_keyed_storage_rva,
+                        &record.build,
+                    )?;
+                    if value.executable_extent < 16 || value.executable_extent > 0x1000 {
+                        anyhow::bail!(
+                            "decrypt executable extent {} is outside the bounded routine range",
+                            value.executable_extent
+                        );
+                    }
                 }
             }
             Self::GNames(record) => {
@@ -747,6 +1365,21 @@ impl BootstrapDiscoveryRecord {
                     validate_rva("GNames storage", value.storage_rva, &record.build)?;
                     if value.chunk_size == 0 {
                         anyhow::bail!("GNames discovery chunk size cannot be zero");
+                    }
+                    if !matches!(value.count_width, 4 | 8) {
+                        anyhow::bail!(
+                            "GNames discovery count width {} is not a supported detached recipe",
+                            value.count_width
+                        );
+                    }
+                    if value.root_pointer_dereferences > 8
+                        || value.root_xe_steps.len() > 8
+                        || value.root_steps.len() > 8
+                        || value.entry_xe_keys.len() > 8
+                    {
+                        anyhow::bail!(
+                            "GNames discovery contains an unbounded detached pointer recipe"
+                        );
                     }
                 }
             }
@@ -778,6 +1411,13 @@ impl BootstrapDiscoveryRecord {
                     )?;
                     if value.item_stride == 0 {
                         anyhow::bail!("GObjects discovery item stride cannot be zero");
+                    }
+                    if value.item_object_offset.saturating_add(8) > value.item_stride {
+                        anyhow::bail!(
+                            "GObjects object member offset 0x{:X} lies outside item stride 0x{:X}",
+                            value.item_object_offset,
+                            value.item_stride
+                        );
                     }
                 }
             }
@@ -972,6 +1612,26 @@ impl RuntimeDiscoveryRecord {
             &self.dependencies,
             root,
         )?;
+        match (&self.outcome, &self.path) {
+            (DiscoveryOutcome::Unique { .. }, Some(path)) => {
+                path.validate(self.id, &self.build)?;
+                path.validate_value_shape(
+                    self.id,
+                    self.outcome.value().expect("unique outcome has a value"),
+                )?;
+            }
+            (DiscoveryOutcome::Unique { .. }, None) => {
+                anyhow::bail!(
+                    "unique runtime discovery {:?} is missing its required schema-7 detached path recipe; run a new live semantic capture",
+                    self.id
+                );
+            }
+            (_, Some(_)) => anyhow::bail!(
+                "non-unique runtime discovery {:?} cannot serialize a selected path",
+                self.id
+            ),
+            (_, None) => {}
+        }
         if self.id == RuntimeOffsetId::GWorld
             && self.outcome.value().is_some()
             && !self.anchors.iter().any(|anchor| {
@@ -981,13 +1641,12 @@ impl RuntimeDiscoveryRecord {
                         pattern_id,
                         decoded_target_count,
                         ..
-                    } if pattern_id == crate::bootstrap::GWORLD_STORE_PATTERN_ID
-                        && *decoded_target_count > 0
+                    } if !pattern_id.trim().is_empty() && *decoded_target_count > 0
                 )
             })
         {
             anyhow::bail!(
-                "unique GWorld discovery requires a decoded current-invocation direct-store pattern candidate"
+                "unique GWorld discovery requires a decoded current-invocation catalog direct-store pattern candidate"
             );
         }
         if let Some(value) = self.outcome.value() {
@@ -1391,7 +2050,7 @@ impl SdkSnapshot {
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .context("SDK index does not contain a numeric schema_version")?;
-        if matches!(schema_version, 2..=5) {
+        if matches!(schema_version, 2..=6) {
             anyhow::bail!(
                 "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
                 index.display()
@@ -1411,7 +2070,7 @@ impl SdkSnapshot {
     }
 
     pub fn verify(&self) -> anyhow::Result<()> {
-        if matches!(self.schema_version, 2..=5) {
+        if matches!(self.schema_version, 2..=6) {
             anyhow::bail!(
                 "SDK index schema {} contains legacy or post-hoc bootstrap evidence and cannot be promoted; a new live semantic capture is required",
                 self.schema_version
@@ -1737,6 +2396,9 @@ pub(crate) fn test_required_discoveries(
         outcome: DiscoveryOutcome::Unique {
             value: DecryptValue {
                 routine_storage_rva: decrypt_rva,
+                keyed_storage_rva: decrypt_rva,
+                secondary_keyed_storage_rva: decrypt_rva,
+                executable_extent: 0x40,
                 supports_primary_keyed: true,
                 supports_secondary_keyed: false,
             },
@@ -1756,6 +2418,18 @@ pub(crate) fn test_required_discoveries(
                 storage_rva: gnames_rva,
                 pointer_read_offset: 0x10,
                 chunk_size: 0x3f30,
+                element_count_offset: 8,
+                chunk_count_offset: 0,
+                count_width: 8,
+                counts_encrypted: false,
+                chunks_xe_key: None,
+                element_count_xe_key: None,
+                chunk_count_xe_key: None,
+                entry_header_xe_key: None,
+                root_pointer_dereferences: 0,
+                root_xe_steps: Vec::new(),
+                root_steps: Vec::new(),
+                entry_xe_keys: Vec::new(),
             },
         },
         build: provenance.build.clone(),
@@ -1779,6 +2453,9 @@ pub(crate) fn test_required_discoveries(
                 array_storage_rva: gobjects_rva,
                 item_stride: 8,
                 item_object_offset: 0,
+                count_delta: -0x10,
+                array_xe_key: 0,
+                array_xe_secondary: false,
             },
         },
         build: provenance.build.clone(),
@@ -1811,8 +2488,24 @@ pub(crate) fn test_required_discoveries(
                 name_index_high: false,
                 secondary_name_enabled: false,
                 internal_index_decoder: None,
-                name_index_decoder: None,
-                name_number_decoder: None,
+                name_index_decoder: Some(WordDecoder32 {
+                    xor_key: 0xA1B2_C3D4,
+                    rotate_right: 7,
+                    shift_left: 3,
+                    left_mask: 0x0000_00F8,
+                    shift_right: 5,
+                    right_mask: 0x0000_0007,
+                    final_xor: 0x1122_3344,
+                }),
+                name_number_decoder: Some(WordDecoder32 {
+                    xor_key: 0x5A6B_7C8D,
+                    rotate_right: 11,
+                    shift_left: 2,
+                    left_mask: 0x0000_001C,
+                    shift_right: 4,
+                    right_mask: 0x0000_0003,
+                    final_xor: 0x5566_7788,
+                }),
                 class_decoder: None,
                 outer_decoder: None,
             },
@@ -1841,6 +2534,7 @@ pub(crate) fn test_required_discoveries(
     let reflection_layout = BootstrapDiscoveryRecord::ReflectionLayout(ReflectionLayoutEvidence {
         outcome: DiscoveryOutcome::Unique {
             value: ReflectionLayoutValue {
+                abi: ReflectionAbi::NativeField,
                 ufield_next: 0x28,
                 ustruct_children: 0x40,
                 ustruct_child_properties: 0x48,
@@ -1889,6 +2583,7 @@ pub(crate) fn test_required_discoveries(
                 decoded_target_count: 1,
             });
         }
+        let path = RuntimePathRecipe::fixture_for(id, &value);
         RuntimeDiscoveryRecord {
             id,
             outcome: DiscoveryOutcome::Unique { value },
@@ -1898,6 +2593,7 @@ pub(crate) fn test_required_discoveries(
             anchors: record_anchors,
             validations: vec![validation(ValidationPredicate::CrossCandidateConsistency)],
             dependencies: vec![],
+            path: Some(path),
         }
     };
     let runtime_discoveries = vec![
@@ -2011,6 +2707,9 @@ mod tests {
         outcome: RuntimeDiscoveryOutcome,
         accounting: CandidateAccounting,
     ) -> RuntimeDiscoveryRecord {
+        let path = outcome
+            .value()
+            .map(|value| RuntimePathRecipe::fixture_for(id, value));
         RuntimeDiscoveryRecord {
             id,
             outcome,
@@ -2022,6 +2721,7 @@ mod tests {
             }],
             validations: vec![validation()],
             dependencies: vec![],
+            path,
         }
     }
 
@@ -2216,15 +2916,20 @@ mod tests {
     fn actor_array_path_keeps_the_pointer_boundary_typed() {
         let mut snapshot = fixture();
         snapshot.runtime_discoveries[0].id = RuntimeOffsetId::ActorsArray;
-        snapshot.runtime_discoveries[0].outcome = DiscoveryOutcome::Unique {
-            value: RuntimeDiscoveryValue::ActorArrayPath {
-                level_to_container_offset: 0x40,
-                array_field_offset: 0x18,
-                data_member_offset: 0,
-                count_member_offset: 8,
-                capacity_member_offset: 12,
-            },
+        let value = RuntimeDiscoveryValue::ActorArrayPath {
+            level_to_container_offset: 0x40,
+            array_field_offset: 0x18,
+            data_member_offset: 0,
+            count_member_offset: 8,
+            capacity_member_offset: 12,
         };
+        snapshot.runtime_discoveries[0].outcome = DiscoveryOutcome::Unique {
+            value: value.clone(),
+        };
+        snapshot.runtime_discoveries[0].path = Some(RuntimePathRecipe::fixture_for(
+            RuntimeOffsetId::ActorsArray,
+            &value,
+        ));
 
         snapshot.verify().unwrap();
         let json = serde_json::to_vec(&snapshot).unwrap();
@@ -2268,6 +2973,7 @@ mod tests {
         missing.runtime_discoveries[0].outcome = DiscoveryOutcome::Missing {
             diagnostic: "no candidates survived".into(),
         };
+        missing.runtime_discoveries[0].path = None;
         missing.runtime_discoveries[0].accounting = CandidateAccounting {
             examined: 4,
             viable: 0,
@@ -2282,6 +2988,7 @@ mod tests {
         ambiguous.runtime_discoveries[0].outcome = DiscoveryOutcome::Ambiguous {
             diagnostic: "two semantic candidates survived".into(),
         };
+        ambiguous.runtime_discoveries[0].path = None;
         ambiguous.runtime_discoveries[0].accounting = CandidateAccounting {
             examined: 4,
             viable: 2,

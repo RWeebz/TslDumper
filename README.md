@@ -87,14 +87,13 @@ GWorld. The implementation must decode each candidate from current instructions
 and require exactly one live semantic survivor. Layout offsets, transforms, and
 keys cannot be supplied by the YAML.
 
-The intended production source for those families is a schema-versioned YAML
-Pattern Catalog loaded at runtime. It contains patterns and bounded decoding
-grammars, never resolved addresses, keys, layouts, offsets, or fallback values.
-This runtime catalog interface is an accepted architecture decision but is not
-yet implemented by the current CLI. Production only needs to load and validate
-it before discovery; an invalid catalog stops the dump before artifacts are
-generated. All applicable alternatives are evaluated and equivalent decoded
-candidates are deduplicated; YAML order never selects the winner.
+The production source for those families is a schema-versioned YAML Pattern
+Catalog loaded and validated by the CLI before process attachment. It contains
+patterns and bounded decoding grammars, never resolved addresses, keys,
+layouts, offsets, or fallback values. An invalid or incomplete catalog stops
+the dump before artifacts are generated. All applicable alternatives are
+evaluated and equivalent decoded candidates are deduplicated; YAML order never
+selects the winner.
 
 Each entry supplies a stable ID, authorized target kind, AOB, and a closed typed
 decoder name. Instruction-aware decoding is implemented in Rust; the YAML does
@@ -112,16 +111,11 @@ and never accepts a tool-observed address or value as authority.
 
 ## Current implementation status
 
-The self-contained Rust suite currently passes, but the production live path is
-not yet complete. It deliberately stops after the GObjects Walk because complete
-reflection-layout discovery has not been implemented. Full offset generation
-also lacks Runtime Semantic Discovery for skeletal storage and trajectory
-configuration.
-
-Historical generated artifacts demonstrate the desired SDK output, but their
-legacy evidence schemas are not authority for a new capture. Do not describe
-the current branch as live-ready until a current-schema end-to-end capture proves
-the Operational SDK Baseline and artifact generation.
+The self-contained current-schema replay crosses the complete `LiveCapture` and
+detached generation seam. A fresh production run still requires a reviewed,
+fully covered current-invocation Pattern Catalog and live acceptance evidence;
+historical generated artifacts and research observations are not authority for
+that run.
 
 ## Commands
 
@@ -129,11 +123,27 @@ the Operational SDK Baseline and artifact generation.
 dumper run
 dumper sdk-dump
 dumper pe-dump
+dumper pattern-catalog init
 dumper offset-generator
 ```
 
 `dumper pe-dump` is the independent research path for reconstructing the current
 live module as `output/TslGame_dump.exe`; it does not enter SDK discovery.
+
+Initialize a no-overwrite review draft from the repository research with:
+
+```powershell
+cargo run --offline -- pattern-catalog init --output pattern-catalog.yaml
+```
+
+Add `--probe` to attach read-only and report the current module's raw and decoded
+match accounting before the draft is written. A seed with no decodable match
+aborts probed initialization. The repository research currently seeds
+XeDecrypt, GNames, and GWorld only. The generated file intentionally omits
+`g_objects`, `u_object_layout`, and `reflection_layout`; capture remains
+fail-closed until reviewed entries for all three are added. The probe does not
+turn a pattern match into semantic authority and never writes live addresses
+into the catalog.
 
 Use `cargo test --all-targets` for the self-contained suite. Live validation
 requires an explicitly available TslGame process and the selected Memory

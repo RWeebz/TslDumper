@@ -1,8 +1,9 @@
+use crate::capture_profile::{OutputProfile, ProfileRequirements};
 use crate::sdk_snapshot::{
     AggregateIdentity, BootstrapDiscoveryId, BootstrapDiscoveryRecord, BoundaryKind, BuildIdentity,
     CandidateAccounting, CaptureId, DiscoveryDependency, DiscoveryOutcome, RuntimeDiscoveryRecord,
     RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot, SemanticAnchor,
-    ValidationEvidence,
+    ValidationEvidence, WordDecoder32,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -10,8 +11,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 3;
-pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 2;
+pub const SELECTION_SCHEMA_VERSION: u32 = 4;
+pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
 const RESERVED_AUTOMATIC_ALIASES: [&str; 21] = [
     "XENUINE_DECRYPT",
@@ -21,6 +22,8 @@ const RESERVED_AUTOMATIC_ALIASES: [&str; 21] = [
     "CHUNK_SIZE",
     "GNAMES_CHUNK_SIZE",
     "OBJECT_ID",
+    // Deferred from the first milestone.  Keep these reserved so a manifest
+    // cannot smuggle FName-number evidence into a compatibility alias.
     "OBJECT_ID_2",
     "ENABLE_DECRYPT_C_INDEX_2",
     "UWORLD",
@@ -37,31 +40,11 @@ const RESERVED_AUTOMATIC_ALIASES: [&str; 21] = [
     "COMPONENT_VELOCITY",
 ];
 
-const REQUIRED_BOOTSTRAP: [BootstrapDiscoveryId; 5] = [
-    BootstrapDiscoveryId::Decrypt,
-    BootstrapDiscoveryId::GNames,
-    BootstrapDiscoveryId::GObjects,
-    BootstrapDiscoveryId::UObjectLayout,
-    BootstrapDiscoveryId::ReflectionLayout,
-];
-
-const REQUIRED_RUNTIME: [RuntimeOffsetId; 10] = [
-    RuntimeOffsetId::GWorld,
-    RuntimeOffsetId::ActorsArray,
-    RuntimeOffsetId::GameInstance,
-    RuntimeOffsetId::LocalPlayers,
-    RuntimeOffsetId::PlayerController,
-    RuntimeOffsetId::ComponentToWorld,
-    RuntimeOffsetId::RootComponentTranslation,
-    RuntimeOffsetId::ComponentVelocity,
-    RuntimeOffsetId::BoneArray,
-    RuntimeOffsetId::TrajectoryGravityZ,
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectionManifest {
     pub schema_version: u32,
+    pub profile: OutputProfile,
     #[serde(default)]
     pub reflection: Vec<ReflectionSelection>,
 }
@@ -70,6 +53,7 @@ impl Default for SelectionManifest {
     fn default() -> Self {
         Self {
             schema_version: SELECTION_SCHEMA_VERSION,
+            profile: OutputProfile::FirstMilestone,
             reflection: Vec::new(),
         }
     }
@@ -191,6 +175,7 @@ pub struct GeneratedOffsetCatalog {
     pub build: BuildIdentity,
     pub capture_id: CaptureId,
     pub constants: Vec<GeneratedConstant>,
+    pub functions: Vec<GeneratedDecoderFunction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +184,45 @@ pub struct GeneratedConstant {
     pub name: String,
     pub value: GeneratedValue,
     pub provenance: GeneratedProvenance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FNameDecoderRole {
+    Index,
+    Number,
+}
+
+impl FNameDecoderRole {
+    fn function_name(self) -> &'static str {
+        match self {
+            Self::Index => "DecryptNameIndex",
+            Self::Number => "DecryptNameNumber",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedDecoderProvenance {
+    pub id: BootstrapDiscoveryId,
+    pub accounting: CandidateAccounting,
+    pub anchors: Vec<SemanticAnchor>,
+    pub validations: Vec<ValidationEvidence>,
+    pub dependencies: Vec<DiscoveryDependency>,
+    pub input_role: FNameDecoderRole,
+    pub input_offset: u32,
+    pub program: WordDecoder32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedDecoderFunction {
+    pub name: String,
+    pub input_role: FNameDecoderRole,
+    pub input_offset: u32,
+    pub program: WordDecoder32,
+    pub provenance: GeneratedDecoderProvenance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +510,8 @@ pub fn resolve_catalog(
 ) -> anyhow::Result<GeneratedOffsetCatalog> {
     index.verify()?;
     validate_manifest(manifest)?;
+    let requirements = ProfileRequirements::for_profile(manifest.profile);
+    requirements.require_accepted(index)?;
 
     let resolutions = classify_manifest(index, manifest);
     let blocked = manifest
@@ -510,6 +536,7 @@ pub fn resolve_catalog(
     }
 
     let mut by_name = BTreeMap::<String, GeneratedConstant>::new();
+    let mut functions = BTreeMap::<String, GeneratedDecoderFunction>::new();
     for (entry, resolution) in manifest.reflection.iter().zip(resolutions) {
         let path = entry
             .exact_path()
@@ -532,24 +559,24 @@ pub fn resolve_catalog(
         )?;
     }
 
-    for id in REQUIRED_BOOTSTRAP {
+    for id in &requirements.required_bootstrap {
         let record = index
             .bootstrap_discoveries
             .iter()
-            .find(|record| record.id() == id)
+            .find(|record| record.id() == *id)
             .with_context(|| {
                 format!(
                     "required bootstrap semantic discovery {id:?} is missing; run a new live semantic capture"
                 )
             })?;
-        add_bootstrap_constants(record, &mut by_name)?;
+        add_bootstrap_outputs(record, &mut by_name, &mut functions)?;
     }
 
-    for id in REQUIRED_RUNTIME {
+    for id in &requirements.required_runtime {
         let record = index
             .runtime_discoveries
             .iter()
-            .find(|record| record.id == id)
+            .find(|record| record.id == *id)
             .with_context(|| {
                 format!(
                     "required runtime semantic discovery {id:?} is missing; run a new live capture in suitable gameplay state"
@@ -563,6 +590,7 @@ pub fn resolve_catalog(
         build: index.provenance.build.clone(),
         capture_id: index.provenance.capture_id.clone(),
         constants: by_name.into_values().collect(),
+        functions: functions.into_values().collect(),
     };
     validate_catalog(&catalog)?;
     Ok(catalog)
@@ -584,9 +612,10 @@ fn automatic_bootstrap_provenance(
     }
 }
 
-fn add_bootstrap_constants(
+fn add_bootstrap_outputs(
     record: &BootstrapDiscoveryRecord,
     output: &mut BTreeMap<String, GeneratedConstant>,
+    functions: &mut BTreeMap<String, GeneratedDecoderFunction>,
 ) -> anyhow::Result<()> {
     macro_rules! add {
         ($name:literal, $value:expr, $id:expr, $record:expr) => {{
@@ -662,22 +691,69 @@ fn add_bootstrap_constants(
                 BootstrapDiscoveryId::UObjectLayout,
                 evidence
             );
-            add!(
-                "OBJECT_ID_2",
-                GeneratedValue::U64(u64::from(value.name_number_offset)),
-                BootstrapDiscoveryId::UObjectLayout,
-                evidence
-            );
-            add!(
-                "ENABLE_DECRYPT_C_INDEX_2",
-                GeneratedValue::Bool(value.secondary_name_enabled),
-                BootstrapDiscoveryId::UObjectLayout,
-                evidence
-            );
+            add_decoder_function(
+                functions,
+                FNameDecoderRole::Index,
+                value.name_index_offset,
+                value.name_index_decoder,
+                evidence,
+            )?;
+            add_decoder_function(
+                functions,
+                FNameDecoderRole::Number,
+                value.name_number_offset,
+                value.name_number_decoder,
+                evidence,
+            )?;
         }
         BootstrapDiscoveryRecord::ReflectionLayout(evidence) => {
             let _ = require_unique(&evidence.outcome, "reflection layout bootstrap")?;
         }
+    }
+    Ok(())
+}
+
+fn add_decoder_function(
+    output: &mut BTreeMap<String, GeneratedDecoderFunction>,
+    role: FNameDecoderRole,
+    input_offset: u32,
+    program: Option<WordDecoder32>,
+    evidence: &crate::sdk_snapshot::UObjectLayoutEvidence,
+) -> anyhow::Result<()> {
+    if evidence.outcome.status() != crate::sdk_snapshot::DiscoveryStatus::Unique {
+        anyhow::bail!("required FName {role:?} decoder evidence is not unique");
+    }
+    let program = program.with_context(|| {
+        format!(
+            "required FName {role:?} decoder program is missing; run a new live semantic capture"
+        )
+    })?;
+    validate_decoder_program(program, role)?;
+    let function = GeneratedDecoderFunction {
+        name: role.function_name().into(),
+        input_role: role,
+        input_offset,
+        program,
+        provenance: GeneratedDecoderProvenance {
+            id: BootstrapDiscoveryId::UObjectLayout,
+            accounting: evidence.accounting,
+            anchors: evidence.anchors.clone(),
+            validations: evidence.validations.clone(),
+            dependencies: evidence.dependencies.clone(),
+            input_role: role,
+            input_offset,
+            program,
+        },
+    };
+    if output.insert(function.name.clone(), function).is_some() {
+        anyhow::bail!("generated decoder function name is duplicated");
+    }
+    Ok(())
+}
+
+fn validate_decoder_program(program: WordDecoder32, role: FNameDecoderRole) -> anyhow::Result<()> {
+    if program.rotate_right >= 32 || program.shift_left >= 32 || program.shift_right >= 32 {
+        anyhow::bail!("FName {role:?} decoder has an unrepresentable 32-bit rotate or shift count");
     }
     Ok(())
 }
@@ -853,6 +929,71 @@ pub fn validate_catalog(catalog: &GeneratedOffsetCatalog) -> anyhow::Result<()> 
     if catalog.constants.is_empty() {
         anyhow::bail!("generated offset catalog cannot be empty");
     }
+    if names.contains_key("OBJECT_ID_2") || names.contains_key("ENABLE_DECRYPT_C_INDEX_2") {
+        anyhow::bail!(
+            "first-milestone generated catalog must not emit OBJECT_ID_2 or an FName-number compatibility alias"
+        );
+    }
+    let object_id = names.get("OBJECT_ID").context(
+        "generated offset catalog is missing OBJECT_ID from accepted FName-index evidence",
+    )?;
+    let GeneratedValue::U64(object_id) = object_id else {
+        anyhow::bail!("generated OBJECT_ID must be a u64 member offset");
+    };
+    let object_id = u32::try_from(*object_id)
+        .context("generated OBJECT_ID does not fit the accepted u32 UObject member width")?;
+
+    let mut function_names = BTreeMap::<&str, &GeneratedDecoderFunction>::new();
+    for function in &catalog.functions {
+        if function_names.insert(&function.name, function).is_some() {
+            anyhow::bail!(
+                "generated offset catalog does not have a function/provenance bijection: duplicate {}",
+                function.name
+            );
+        }
+        if function.name != function.input_role.function_name() {
+            anyhow::bail!(
+                "generated decoder function '{}' has an incompatible FName input role",
+                function.name
+            );
+        }
+        validate_decoder_program(function.program, function.input_role)?;
+        if function.provenance.id != BootstrapDiscoveryId::UObjectLayout
+            || function.provenance.input_role != function.input_role
+            || function.provenance.input_offset != function.input_offset
+            || function.provenance.program != function.program
+        {
+            anyhow::bail!(
+                "generated decoder function '{}' does not have complete matching UObject-layout provenance",
+                function.name
+            );
+        }
+        if function.provenance.anchors.is_empty() || function.provenance.validations.is_empty() {
+            anyhow::bail!(
+                "generated decoder function '{}' has incomplete semantic provenance",
+                function.name
+            );
+        }
+    }
+    let index = function_names
+        .get("DecryptNameIndex")
+        .context("generated offset catalog is missing DecryptNameIndex")?;
+    let number = function_names
+        .get("DecryptNameNumber")
+        .context("generated offset catalog is missing DecryptNameNumber")?;
+    if index.input_role != FNameDecoderRole::Index || index.input_offset != object_id {
+        anyhow::bail!(
+            "DecryptNameIndex must use the accepted FName-index member emitted as OBJECT_ID"
+        );
+    }
+    if number.input_role != FNameDecoderRole::Number {
+        anyhow::bail!("DecryptNameNumber must use independent FName-number evidence");
+    }
+    if function_names.len() != 2 {
+        anyhow::bail!(
+            "first-milestone generated catalog must contain exactly the two accepted FName decoder functions"
+        );
+    }
     Ok(())
 }
 
@@ -890,8 +1031,48 @@ pub fn render_rust(catalog: &GeneratedOffsetCatalog) -> anyhow::Result<String> {
             }
         }
     }
+    if !catalog.functions.is_empty() {
+        writeln!(output)?;
+    }
+    for function in &catalog.functions {
+        let (label, detail) = decoder_provenance_comment(&function.provenance);
+        let input_member = match function.input_role {
+            FNameDecoderRole::Index => "OBJECT_ID",
+            FNameDecoderRole::Number => "the accepted FName-number",
+        };
+        writeln!(
+            output,
+            "// {label}: {detail}; input {:?} at {input_member} member 0x{:X}.",
+            function.input_role, function.input_offset
+        )?;
+        writeln!(output, "#[allow(non_snake_case)]")?;
+        writeln!(output, "pub fn {}(raw: u32) -> u32 {{", function.name)?;
+        writeln!(
+            output,
+            "    let value = raw ^ 0x{:08X};",
+            function.program.xor_key
+        )?;
+        writeln!(
+            output,
+            "    let mixed = value.rotate_right({}) ^ ((value.wrapping_shl({}) & 0x{:08X}) | (value.wrapping_shr({}) & 0x{:08X}));",
+            function.program.rotate_right,
+            function.program.shift_left,
+            function.program.left_mask,
+            function.program.shift_right,
+            function.program.right_mask,
+        )?;
+        writeln!(output, "    mixed ^ 0x{:08X}", function.program.final_xor)?;
+        writeln!(output, "}}\n")?;
+    }
     validate_rendered_rust(&output, catalog)?;
     Ok(output)
+}
+
+fn decoder_provenance_comment(provenance: &GeneratedDecoderProvenance) -> (&'static str, String) {
+    (
+        "Bootstrap semantic discovery",
+        format!("{:?} {:?} decoder", provenance.id, provenance.input_role),
+    )
 }
 
 fn provenance_comment(provenance: &GeneratedProvenance) -> (&'static str, String) {
@@ -969,6 +1150,27 @@ fn validate_rendered_rust(output: &str, catalog: &GeneratedOffsetCatalog) -> any
         .any(|label| line.contains(label));
         if !valid {
             anyhow::bail!("generated Rust contains a forbidden or unknown provenance label");
+        }
+    }
+    let function_lines = output
+        .lines()
+        .filter(|line| line.starts_with("pub fn "))
+        .collect::<Vec<_>>();
+    if function_lines.len() != catalog.functions.len() {
+        anyhow::bail!("generated Rust and provenance do not have a function bijection");
+    }
+    for function in &catalog.functions {
+        let declaration = format!("pub fn {}(raw: u32) -> u32 {{", function.name);
+        if function_lines
+            .iter()
+            .filter(|line| **line == declaration)
+            .count()
+            != 1
+        {
+            anyhow::bail!(
+                "generated Rust does not contain exactly one decoder function for {}",
+                function.name
+            );
         }
     }
     Ok(())
@@ -1195,14 +1397,14 @@ mod tests {
 
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 3);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 4);
         for legacy in [
             "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
             "last_generated_sdk={game_version='old'}",
             "[[offsets]]\nname='OLD'\naccepted_offset=16",
             "[[reflection]]\nname='OLD'\nfallback='manual'",
         ] {
-            let source = format!("schema_version=3\n{legacy}\n");
+            let source = format!("schema_version=4\nprofile='first_milestone'\n{legacy}\n");
             assert!(
                 toml::from_str::<SelectionManifest>(&source).is_err(),
                 "{source}"
@@ -1215,6 +1417,7 @@ mod tests {
         let mut index = fixture();
         let manifest = SelectionManifest {
             schema_version: SELECTION_SCHEMA_VERSION,
+            profile: OutputProfile::FirstMilestone,
             reflection: vec![selection(
                 "LOCATION_X",
                 vec![
@@ -1254,6 +1457,7 @@ mod tests {
                 &index,
                 &SelectionManifest {
                     schema_version: SELECTION_SCHEMA_VERSION,
+                    profile: OutputProfile::FirstMilestone,
                     reflection: vec![entry],
                 }
             )
@@ -1334,6 +1538,7 @@ mod tests {
     fn catalog_and_rust_have_exact_name_value_bijection_and_fixed_labels() {
         let manifest = SelectionManifest {
             schema_version: SELECTION_SCHEMA_VERSION,
+            profile: OutputProfile::FirstMilestone,
             reflection: vec![selection(
                 "LOCATION_X",
                 vec![
@@ -1371,6 +1576,82 @@ mod tests {
             assert!(!lower.contains("manual:"));
             assert!(!lower.contains("aob:"));
         }
+    }
+
+    #[test]
+    fn rendered_fname_decoders_compile_and_preserve_exact_wrapping_bitmix_semantics() {
+        fn decode(program: WordDecoder32, raw: u32) -> u32 {
+            let value = raw ^ program.xor_key;
+            let mixed = value.rotate_right(program.rotate_right)
+                ^ ((value.wrapping_shl(program.shift_left) & program.left_mask)
+                    | (value.wrapping_shr(program.shift_right) & program.right_mask));
+            mixed ^ program.final_xor
+        }
+
+        let catalog = resolve_catalog(&fixture(), &SelectionManifest::default()).unwrap();
+        let rendered = render_rust(&catalog).unwrap();
+        assert!(rendered.contains("input Index at OBJECT_ID member"));
+        assert!(rendered.contains("input Number at the accepted FName-number member"));
+        assert!(!rendered.contains("OBJECT_ID_2"));
+
+        let root = std::env::temp_dir().join(format!(
+            "dumper_generated_decoder_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("generated.rs");
+        let executable = root.join("generated-decoder-test.exe");
+        let index = catalog
+            .functions
+            .iter()
+            .find(|function| function.input_role == FNameDecoderRole::Index)
+            .unwrap();
+        let number = catalog
+            .functions
+            .iter()
+            .find(|function| function.input_role == FNameDecoderRole::Number)
+            .unwrap();
+        let samples = [0, 1, 0x0102_0304, 0x89AB_CDEF, u32::MAX];
+        let assertions = samples
+            .iter()
+            .map(|raw| {
+                format!(
+                    "assert_eq!(DecryptNameIndex(0x{raw:08X}), 0x{:08X}); assert_eq!(DecryptNameNumber(0x{raw:08X}), 0x{:08X});",
+                    decode(index.program, *raw),
+                    decode(number.program, *raw),
+                )
+            })
+            .collect::<String>();
+        std::fs::write(
+            &source,
+            format!("{rendered}\nfn main() {{ {assertions} }}\n"),
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compilation = std::process::Command::new(rustc)
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .expect("run rustc for rendered decoder contract");
+        assert!(
+            compilation.status.success(),
+            "generated decoder artifact did not compile: {}",
+            String::from_utf8_lossy(&compilation.stderr)
+        );
+        let run = std::process::Command::new(&executable)
+            .output()
+            .expect("run rendered decoder artifact");
+        assert!(
+            run.status.success(),
+            "rendered decoder artifact rejected accepted samples: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

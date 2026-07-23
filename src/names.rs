@@ -527,6 +527,7 @@ impl GNames {
         self.complete_walk.lock().clone()
     }
 
+    #[cfg(test)]
     pub fn initialization_evidence(&self) -> &GNamesInitializationEvidence {
         &self.initialization_evidence
     }

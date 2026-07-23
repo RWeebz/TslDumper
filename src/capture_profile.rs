@@ -1,0 +1,360 @@
+//! Capture request and output-profile contracts.
+//!
+//! A request tells the deep capture operation what artifact contract to satisfy;
+//! it never exposes the internal bootstrap or registry-stage ordering.  The
+//! first milestone intentionally defers skeletal and trajectory discoveries
+//! without silently treating their omissions as values.
+
+use crate::sdk_snapshot::{
+    BootstrapDiscoveryId, BuildIdentity, CandidateAccounting, CaptureId, DiscoveryOutcome,
+    RuntimeDiscoveryRecord, RuntimeOffsetId, SdkProvenance, SdkSnapshot,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputProfile {
+    FirstMilestone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionalCapability {
+    BoneArray,
+    TrajectoryGravityZ,
+}
+
+impl OptionalCapability {
+    pub fn runtime_id(self) -> RuntimeOffsetId {
+        match self {
+            Self::BoneArray => RuntimeOffsetId::BoneArray,
+            Self::TrajectoryGravityZ => RuntimeOffsetId::TrajectoryGravityZ,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureRequest {
+    pub profile: OutputProfile,
+    #[serde(default)]
+    pub requested_optional: BTreeSet<OptionalCapability>,
+}
+
+impl Default for CaptureRequest {
+    fn default() -> Self {
+        Self::first_milestone()
+    }
+}
+
+impl CaptureRequest {
+    pub fn first_milestone() -> Self {
+        Self {
+            profile: OutputProfile::FirstMilestone,
+            requested_optional: BTreeSet::new(),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn requesting(mut self, capability: OptionalCapability) -> Self {
+        self.requested_optional.insert(capability);
+        self
+    }
+
+    pub fn requirements(&self) -> ProfileRequirements {
+        ProfileRequirements::for_profile(self.profile)
+    }
+
+    pub fn should_run(&self, id: RuntimeOffsetId) -> bool {
+        self.requirements().required_runtime.contains(&id)
+            || self
+                .requested_optional
+                .iter()
+                .any(|capability| capability.runtime_id() == id)
+    }
+
+    /// Explicitly requested capabilities that this milestone does not support
+    /// become typed omissions in the detached result.  They are deliberately
+    /// not required by the profile and cannot acquire an old/default value.
+    pub fn deferred_omissions(&self, provenance: &SdkProvenance) -> Vec<RuntimeDiscoveryRecord> {
+        self.requested_optional
+            .iter()
+            .map(|capability| {
+                unsupported_optional_record(
+                    capability.runtime_id(),
+                    provenance.build.clone(),
+                    provenance.capture_id.clone(),
+                    format!(
+                        "{:?} is explicitly deferred by the {:?} output profile; no value was selected",
+                        capability,
+                        self.profile
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRequirements {
+    pub required_bootstrap: BTreeSet<BootstrapDiscoveryId>,
+    pub required_runtime: BTreeSet<RuntimeOffsetId>,
+    pub deferred_runtime: BTreeSet<RuntimeOffsetId>,
+}
+
+impl ProfileRequirements {
+    pub fn for_profile(profile: OutputProfile) -> Self {
+        match profile {
+            OutputProfile::FirstMilestone => Self {
+                required_bootstrap: [
+                    BootstrapDiscoveryId::Decrypt,
+                    BootstrapDiscoveryId::GNames,
+                    BootstrapDiscoveryId::GObjects,
+                    BootstrapDiscoveryId::UObjectLayout,
+                    BootstrapDiscoveryId::ReflectionLayout,
+                ]
+                .into_iter()
+                .collect(),
+                required_runtime: [
+                    RuntimeOffsetId::GWorld,
+                    RuntimeOffsetId::ActorsArray,
+                    RuntimeOffsetId::GameInstance,
+                    RuntimeOffsetId::LocalPlayers,
+                    RuntimeOffsetId::PlayerController,
+                    RuntimeOffsetId::ComponentToWorld,
+                    RuntimeOffsetId::RootComponentTranslation,
+                    RuntimeOffsetId::ComponentVelocity,
+                ]
+                .into_iter()
+                .collect(),
+                deferred_runtime: [
+                    RuntimeOffsetId::BoneArray,
+                    RuntimeOffsetId::TrajectoryGravityZ,
+                ]
+                .into_iter()
+                .collect(),
+            },
+        }
+    }
+
+    /// Verify complete profile readiness from detached evidence.  This is used
+    /// both at the LiveCapture boundary and by detached artifact generation so
+    /// neither path can substitute a historical/default value.
+    pub fn require_accepted(&self, snapshot: &SdkSnapshot) -> anyhow::Result<()> {
+        snapshot.verify()?;
+        let mut blocked = Vec::new();
+        for id in &self.required_bootstrap {
+            let Some(record) = snapshot
+                .bootstrap_discoveries
+                .iter()
+                .find(|record| record.id() == *id)
+            else {
+                blocked.push(format!("bootstrap {id:?}: missing record"));
+                continue;
+            };
+            if record.is_unique() {
+                continue;
+            }
+            blocked.push(format!("bootstrap {id:?}: {}", record.status_name()));
+        }
+        if let Some(crate::sdk_snapshot::BootstrapDiscoveryRecord::UObjectLayout(evidence)) =
+            snapshot
+                .bootstrap_discoveries
+                .iter()
+                .find(|record| record.id() == BootstrapDiscoveryId::UObjectLayout)
+        {
+            match evidence.outcome.value() {
+                Some(value)
+                    if value.name_index_decoder.is_some()
+                        && value.name_number_decoder.is_some()
+                        && value.name_index_decoder != value.name_number_decoder
+                        && !value.secondary_name_enabled
+                        && value.name_index_offset != value.name_number_offset => {}
+                Some(_) => blocked.push(
+                    "bootstrap UObjectLayout: independently accepted, role-distinct FName-index and FName-number decoder evidence is incomplete"
+                        .into(),
+                ),
+                None => {}
+            }
+        }
+        for id in &self.required_runtime {
+            let Some(record) = snapshot
+                .runtime_discoveries
+                .iter()
+                .find(|record| record.id == *id)
+            else {
+                blocked.push(format!("runtime {id:?}: missing record"));
+                continue;
+            };
+            if matches!(record.outcome, DiscoveryOutcome::Unique { .. }) {
+                continue;
+            }
+            blocked.push(format!("runtime {id:?}: {:?}", record.outcome.status()));
+        }
+        if !blocked.is_empty() {
+            anyhow::bail!(
+                "output profile is not complete; required current-capture discoveries were not accepted:\n{}",
+                blocked.join("\n")
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_required_runtime(&self, id: RuntimeOffsetId) -> bool {
+        self.required_runtime.contains(&id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_deferred_runtime(&self, id: RuntimeOffsetId) -> bool {
+        self.deferred_runtime.contains(&id)
+    }
+}
+
+/// A small constructor used by integrations that need an omission before a
+/// full snapshot exists.  It has no selected value and carries the root
+/// identity so normal detached verification can validate it later.
+pub fn unsupported_optional_record(
+    id: RuntimeOffsetId,
+    build: BuildIdentity,
+    capture_id: CaptureId,
+    diagnostic: impl Into<String>,
+) -> RuntimeDiscoveryRecord {
+    RuntimeDiscoveryRecord {
+        id,
+        outcome: DiscoveryOutcome::Unsupported {
+            diagnostic: diagnostic.into(),
+        },
+        build,
+        capture_id,
+        accounting: CandidateAccounting {
+            examined: 0,
+            viable: 0,
+            accepted: 0,
+        },
+        anchors: Vec::new(),
+        validations: Vec::new(),
+        dependencies: Vec::new(),
+        path: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_milestone_requires_only_included_runtime_results() {
+        let requirements = CaptureRequest::first_milestone().requirements();
+        assert!(requirements.is_required_runtime(RuntimeOffsetId::GWorld));
+        assert!(requirements.is_required_runtime(RuntimeOffsetId::ComponentVelocity));
+        assert!(!requirements.is_required_runtime(RuntimeOffsetId::BoneArray));
+        assert!(!requirements.is_required_runtime(RuntimeOffsetId::TrajectoryGravityZ));
+        assert!(requirements.is_deferred_runtime(RuntimeOffsetId::BoneArray));
+        assert!(
+            !requirements
+                .required_runtime
+                .contains(&RuntimeOffsetId::BoneArray)
+        );
+    }
+
+    #[test]
+    fn requested_deferred_capabilities_are_visible_typed_omissions() {
+        let provenance = SdkProvenance {
+            build: BuildIdentity {
+                game_version: "fixture".into(),
+                module: crate::engine::ModuleIdentity {
+                    timestamp: 1,
+                    image_size: 1,
+                },
+            },
+            capture_id: CaptureId::new("fixture-capture").unwrap(),
+        };
+        let request = CaptureRequest::first_milestone()
+            .requesting(OptionalCapability::BoneArray)
+            .requesting(OptionalCapability::TrajectoryGravityZ);
+        let omissions = request.deferred_omissions(&provenance);
+        assert_eq!(
+            omissions
+                .iter()
+                .map(|record| record.id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                RuntimeOffsetId::BoneArray,
+                RuntimeOffsetId::TrajectoryGravityZ
+            ])
+        );
+        assert!(omissions.iter().all(|record| {
+            matches!(record.outcome, DiscoveryOutcome::Unsupported { .. })
+                && record.outcome.value().is_none()
+                && record.accounting.accepted == 0
+        }));
+    }
+
+    #[test]
+    fn deferred_omissions_do_not_block_but_a_required_omission_does() {
+        let provenance = SdkProvenance {
+            build: BuildIdentity {
+                game_version: "fixture".into(),
+                module: crate::engine::ModuleIdentity {
+                    timestamp: 1,
+                    image_size: 0x10_000,
+                },
+            },
+            capture_id: CaptureId::new("profile-fixture").unwrap(),
+        };
+        let (bootstrap_discoveries, mut runtime_discoveries) =
+            crate::sdk_snapshot::test_required_discoveries(&provenance, 0x100, 0x200, 0x300, 0x400);
+        for id in [
+            RuntimeOffsetId::BoneArray,
+            RuntimeOffsetId::TrajectoryGravityZ,
+        ] {
+            let record = runtime_discoveries
+                .iter_mut()
+                .find(|record| record.id == id)
+                .unwrap();
+            record.outcome = DiscoveryOutcome::Unsupported {
+                diagnostic: "explicitly deferred fixture capability".into(),
+            };
+            record.accounting = CandidateAccounting {
+                examined: 0,
+                viable: 0,
+                accepted: 0,
+            };
+            record.path = None;
+        }
+        let mut snapshot = SdkSnapshot {
+            schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            provenance,
+            packages: Default::default(),
+            bootstrap_discoveries,
+            runtime_discoveries,
+        };
+        CaptureRequest::first_milestone()
+            .requirements()
+            .require_accepted(&snapshot)
+            .unwrap();
+
+        let required = snapshot
+            .runtime_discoveries
+            .iter_mut()
+            .find(|record| record.id == RuntimeOffsetId::GWorld)
+            .unwrap();
+        required.outcome = DiscoveryOutcome::Missing {
+            diagnostic: "fixture world missing".into(),
+        };
+        required.accounting = CandidateAccounting {
+            examined: 1,
+            viable: 0,
+            accepted: 0,
+        };
+        required.path = None;
+        assert!(
+            CaptureRequest::first_milestone()
+                .requirements()
+                .require_accepted(&snapshot)
+                .is_err()
+        );
+    }
+}

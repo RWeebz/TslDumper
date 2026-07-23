@@ -19,13 +19,11 @@ pub const XE_DECRYPT_PATTERN_ID: &str = "tsl-xedecrypt-storage-v1";
 /// Xenuine consumer. The current target has several sites; the final
 /// ascending-RVA match is the decoder storage load used for bootstrap.
 pub const XE_DECRYPT_PATTERN: &str = "48 8B 05 ?? ?? ?? ?? FF D0 48 8B D0";
-/// Keyed Xenuine storage pair for the current target. Both addresses are
-/// validated against the live keyed routine ABI before they can be consumed.
-pub const XE_DECRYPT_PRIMARY_KEYED_STORAGE_RVA: u32 = 0x10CF_CF28;
-pub const XE_DECRYPT_SECONDARY_KEYED_STORAGE_RVA: u32 = 0x10CF_CF20;
 pub const GOBJECTS_PATTERN_ID: &str = "tsl-gobjects-storage-v1";
 pub const GOBJECTS_PATTERN: &str = "48 6B DE 70 4C 8B 7C 24 20 4D 8B 37 42 83 7C 33 04 00 0F 84 ?? ?? ?? ?? 4A 63 3C 33 85 FF 0F 88 ?? ?? ?? ?? 3B 3D ?? ?? ?? ?? 0F 8D ?? ?? ?? ?? 4C 8B 0D ?? ?? ?? ??";
+#[cfg(test)]
 pub const GWORLD_STORE_PATTERN_ID: &str = "tsl-gworld-direct-store-v1";
+#[cfg(test)]
 pub const GWORLD_STORE_PATTERN: &str = "48 89 05 ? ? ? ? 48 83 C4 28 C3 C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? 48 8B 44 24 ? 48 89 05 ? ? ? ? 48 83 C4 28 C3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

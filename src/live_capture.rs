@@ -1,0 +1,1625 @@
+//! The one deep production capture operation.
+//!
+//! Adapters attach to a process, capture its PE sections, parse/validate the
+//! catalog, and write detached artifacts.  This module owns everything in
+//! between: ordered bootstrap, exactly one complete registry walk each,
+//! reflection/declarations, and requested runtime semantic discovery.
+
+use crate::capture_profile::CaptureRequest;
+use crate::memory::{MemoryReader, MemoryTuning};
+use crate::sdk_runtime::{
+    TraversalSummary, complete_gnames_stage, complete_gobjects_stage,
+    complete_reflection_layout_stage,
+};
+use crate::sdk_snapshot::{
+    BootstrapDiscoveryId, CandidateAccounting, CaptureResult, DiscoveryDependency,
+    DiscoveryOutcome, DiscoveryReference, RuntimeDiscoveryRecord, RuntimeDiscoveryValue,
+    RuntimeOffsetId, RuntimePathEdge, RuntimePathLocation, RuntimePathRecipe, RuntimePathRole,
+    RuntimeTransitionKind, SemanticAnchor, ValidationEvidence, ValidationPredicate,
+};
+use anyhow::Context;
+
+#[derive(Debug)]
+pub struct LiveCaptureResult {
+    pub capture: CaptureResult,
+    pub summary: TraversalSummary,
+}
+
+/// A non-stage-oriented capture request.  The type intentionally does not
+/// expose bootstrap or registry typestates to the CLI; those values are owned
+/// and consumed only inside [`LiveCapture::capture`].
+pub struct LiveCapture<'a, M>
+where
+    M: MemoryReader,
+{
+    memory: &'a M,
+    module_base: u64,
+    module: &'a crate::bootstrap::CapturedModule,
+    catalog: &'a crate::pattern_catalog::ValidatedPatternCatalog,
+    request: CaptureRequest,
+    game_version: String,
+    tuning: MemoryTuning,
+}
+
+impl<'a, M> LiveCapture<'a, M>
+where
+    M: MemoryReader,
+{
+    pub fn new(
+        memory: &'a M,
+        module_base: u64,
+        module: &'a crate::bootstrap::CapturedModule,
+        catalog: &'a crate::pattern_catalog::ValidatedPatternCatalog,
+        request: CaptureRequest,
+        game_version: String,
+        tuning: MemoryTuning,
+    ) -> Self {
+        Self {
+            memory,
+            module_base,
+            module,
+            catalog,
+            request,
+            game_version,
+            tuning,
+        }
+    }
+
+    pub fn capture(self) -> anyhow::Result<LiveCaptureResult> {
+        self.tuning.validate()?;
+        // This check and the decoded catalog operate only on detached module
+        // bytes.  A malformed/incomplete catalog therefore causes zero live
+        // discovery reads and no possible artifact promotion.
+        self.catalog.require_capture_coverage()?;
+        let decoded_catalog = self
+            .catalog
+            .decode_all(self.module)
+            .context("decode every validated Pattern Catalog alternative before live capture")?;
+
+        let pre_gnames = crate::bootstrap_discovery::discover_pre_gnames_bootstrap_from_catalog(
+            self.memory,
+            self.module_base,
+            self.module,
+            &decoded_catalog,
+            self.game_version.clone(),
+        )?;
+        let decrypt = crate::decrypt::XeDecrypt::from_discovery(
+            self.memory,
+            self.module_base,
+            pre_gnames.decrypt_recipe(),
+        )
+        .context("initialize catalog-selected XeDecrypt")?;
+        let completed_gnames = complete_gnames_stage(
+            self.memory,
+            &decrypt,
+            self.module_base,
+            pre_gnames,
+            self.tuning,
+        )?;
+        let keyed_arguments = crate::bootstrap_discovery::keyed_xe_arguments_for_discovery(
+            self.memory,
+            self.module_base,
+            self.module,
+            &completed_gnames.decrypt_recipe,
+        )?;
+        let tuple = crate::bootstrap_discovery::discover_uobject_tuple_after_gnames_from_catalog(
+            self.memory,
+            self.module_base,
+            self.module,
+            &decrypt,
+            &keyed_arguments,
+            &completed_gnames.names,
+            &decoded_catalog,
+        )?;
+        let completed_gobjects = complete_gobjects_stage(
+            self.memory,
+            &decrypt,
+            self.module_base,
+            completed_gnames,
+            tuple,
+            self.tuning,
+        )?;
+        let completed = complete_reflection_layout_stage(
+            self.memory,
+            self.module,
+            &decoded_catalog,
+            completed_gobjects,
+        )?;
+        self.capture_retained(completed, &decrypt, &decoded_catalog)
+    }
+
+    fn capture_retained(
+        &self,
+        completed: crate::sdk_runtime::CompletedReflectionStage,
+        decrypt: &impl crate::decrypt::PointerDecrypt,
+        decoded_catalog: &crate::pattern_catalog::DecodedPatternCatalog,
+    ) -> anyhow::Result<LiveCaptureResult> {
+        tracing::debug!(
+            decrypt_storage_rva = format!("0x{:08X}", completed.decrypt_recipe.routine_storage_rva),
+            gnames_storage_rva = format!("0x{:08X}", completed.gnames_recipe.storage_rva),
+            gobjects_storage_rva = format!("0x{:08X}", completed.gobjects_recipe.array_storage_rva),
+            "Advancing retained registry snapshots through declaration and runtime capture"
+        );
+        let mut capture = crate::sdk_dump::SdkGenerator::new(
+            self.memory,
+            decrypt,
+            &completed.names,
+            &completed.objects,
+            &completed.layout,
+        )
+        .capture(completed.provenance.clone())
+        .context("capture exact reflection declarations from retained snapshots")?;
+        capture.snapshot.bootstrap_discoveries = completed.bootstrap_records;
+
+        if !self.request.should_run(RuntimeOffsetId::GWorld) {
+            anyhow::bail!(
+                "the selected output profile does not request GWorld, but the current runtime branch requires it"
+            );
+        }
+        let discovered_gworld = crate::gworld::discover_from_catalog(
+            &completed.objects,
+            decrypt,
+            &self.module.writable_sections,
+            decoded_catalog,
+        )
+        .context(
+            "discover GWorld only from catalog-decoded direct stores and retained World identity",
+        )?;
+        let gworld_record =
+            self.gworld_record(&completed.provenance, decoded_catalog, &discovered_gworld);
+        capture.snapshot.runtime_discoveries.push(gworld_record);
+
+        let actor_array = crate::runtime_offsets::discover_actor_array_from_world(
+            self.memory,
+            decrypt,
+            &completed.objects,
+            &capture.snapshot,
+            discovered_gworld.world_address,
+        );
+        capture
+            .snapshot
+            .runtime_discoveries
+            .push(actor_array.record.clone());
+
+        let ownership = crate::runtime_offsets::discover_world_ownership_from_world(
+            self.memory,
+            decrypt,
+            &completed.objects,
+            &capture.snapshot,
+            discovered_gworld.world_address,
+        );
+        capture
+            .snapshot
+            .runtime_discoveries
+            .extend(ownership.into_records());
+
+        let component_transform =
+            crate::runtime_offsets::discover_component_transform_from_retained_actors(
+                self.memory,
+                decrypt,
+                &completed.objects,
+                &capture.snapshot,
+                &actor_array.actor_addresses,
+            );
+        let component_velocity = crate::runtime_offsets::discover_component_velocity_from_transform(
+            self.memory,
+            decrypt,
+            &completed.objects,
+            &capture.snapshot,
+            &component_transform,
+        );
+        capture
+            .snapshot
+            .runtime_discoveries
+            .extend(component_transform.into_records());
+        capture
+            .snapshot
+            .runtime_discoveries
+            .push(component_velocity);
+        capture
+            .snapshot
+            .runtime_discoveries
+            .extend(self.request.deferred_omissions(&completed.provenance));
+        bind_runtime_dependencies(&mut capture.snapshot);
+
+        let mut summary = completed.summary;
+        summary.reflection_omissions = capture.diagnostics.len();
+        self.request
+            .requirements()
+            .require_accepted(&capture.snapshot)
+            .context("selected output profile requires a complete accepted detached capture")?;
+        Ok(LiveCaptureResult { capture, summary })
+    }
+
+    fn gworld_record(
+        &self,
+        provenance: &crate::sdk_snapshot::SdkProvenance,
+        catalog: &crate::pattern_catalog::DecodedPatternCatalog,
+        discovery: &crate::gworld::GWorldDiscovery,
+    ) -> RuntimeDiscoveryRecord {
+        use crate::pattern_catalog::PatternTargetKind;
+
+        let mut anchors = catalog
+            .entries_for(PatternTargetKind::GWorld)
+            .map(|entry| SemanticAnchor::PatternCandidate {
+                pattern_id: entry.id.clone(),
+                raw_match_count: entry.decoded.raw_site_count,
+                decoded_target_count: entry.decoded.decoded_candidate_count,
+            })
+            .collect::<Vec<_>>();
+        anchors.extend([
+            SemanticAnchor::ExactClassName {
+                full_name: "/Script/Engine.World".into(),
+            },
+            SemanticAnchor::RuntimeValueInvariant {
+                description: format!(
+                    "catalog-decoded direct store resolved to one of {} retained exact World instances",
+                    discovery.world_object_count
+                ),
+            },
+        ]);
+        RuntimeDiscoveryRecord {
+            id: RuntimeOffsetId::GWorld,
+            outcome: DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::ModuleRva { rva: discovery.rva },
+            },
+            build: provenance.build.clone(),
+            capture_id: provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined: discovery.candidates_examined,
+                viable: 1,
+                accepted: 1,
+            },
+            anchors,
+            validations: vec![ValidationEvidence {
+                predicate: ValidationPredicate::ExactClassMembership,
+                sample_count: 1,
+                passed_count: 1,
+                detail: "selected module storage decodes to an exact retained World identity"
+                    .into(),
+            }],
+            dependencies: vec![
+                dependency(
+                    provenance,
+                    DiscoveryReference::Bootstrap(BootstrapDiscoveryId::Decrypt),
+                ),
+                dependency(
+                    provenance,
+                    DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
+                ),
+            ],
+            path: Some(RuntimePathRecipe {
+                edges: vec![RuntimePathEdge {
+                    source: RuntimePathRole::Module,
+                    destination: RuntimePathRole::World,
+                    location: RuntimePathLocation::ModuleRva(discovery.rva),
+                    pointer_recipe: discovery.pointer_recipe,
+                    transition: RuntimeTransitionKind::ModuleStorage,
+                }],
+                array: None,
+            }),
+        }
+    }
+}
+
+fn dependency(
+    provenance: &crate::sdk_snapshot::SdkProvenance,
+    discovery: DiscoveryReference,
+) -> DiscoveryDependency {
+    DiscoveryDependency {
+        discovery,
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+    }
+}
+
+fn bind_runtime_dependencies(snapshot: &mut crate::sdk_snapshot::SdkSnapshot) {
+    let provenance = snapshot.provenance.clone();
+    for record in &mut snapshot.runtime_discoveries {
+        let required = match record.id {
+            RuntimeOffsetId::GWorld => Vec::new(),
+            RuntimeOffsetId::ActorsArray => vec![
+                DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
+            ],
+            RuntimeOffsetId::GameInstance => vec![
+                DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
+            ],
+            RuntimeOffsetId::LocalPlayers => {
+                vec![DiscoveryReference::Runtime(RuntimeOffsetId::GameInstance)]
+            }
+            RuntimeOffsetId::PlayerController => {
+                vec![DiscoveryReference::Runtime(RuntimeOffsetId::LocalPlayers)]
+            }
+            RuntimeOffsetId::ComponentToWorld => vec![
+                DiscoveryReference::Runtime(RuntimeOffsetId::ActorsArray),
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
+            ],
+            RuntimeOffsetId::RootComponentTranslation => {
+                vec![DiscoveryReference::Runtime(
+                    RuntimeOffsetId::ComponentToWorld,
+                )]
+            }
+            RuntimeOffsetId::ComponentVelocity => {
+                vec![DiscoveryReference::Runtime(RuntimeOffsetId::ActorsArray)]
+            }
+            RuntimeOffsetId::BoneArray | RuntimeOffsetId::TrajectoryGravityZ => Vec::new(),
+        };
+        for reference in required {
+            if record
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.discovery == reference)
+            {
+                continue;
+            }
+            record.dependencies.push(dependency(&provenance, reference));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootstrap::{CapturedModule, ExecutableSection, WritableSection};
+    use crate::engine::ModuleIdentity;
+    use crate::memory::FakeMemory;
+    use crate::pattern_catalog::{
+        PatternCatalog, PatternDecoderKind, PatternEntry, PatternTargetKind,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    struct NoReadMemory {
+        reads: AtomicUsize,
+    }
+
+    impl MemoryReader for NoReadMemory {
+        fn read_bytes(&self, _address: u64, _size: usize) -> anyhow::Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("the malformed catalog seam must not issue a live read")
+        }
+    }
+
+    #[test]
+    fn incomplete_catalog_fails_before_any_live_read_or_capture_result() {
+        let catalog = PatternCatalog {
+            schema_version: crate::pattern_catalog::PATTERN_CATALOG_SCHEMA_VERSION,
+            patterns: vec![PatternEntry {
+                id: "only-xe".into(),
+                target: PatternTargetKind::XeDecrypt,
+                aob: "90".into(),
+                decoder: PatternDecoderKind::XeDecryptStorageV1,
+                max_matches: 1,
+            }],
+        }
+        .validate()
+        .unwrap();
+        let memory = NoReadMemory {
+            reads: AtomicUsize::new(0),
+        };
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: Vec::new(),
+            writable_sections: Vec::new(),
+        };
+        let error = LiveCapture::new(
+            &memory,
+            0x1000_0000,
+            &module,
+            &catalog,
+            CaptureRequest::first_milestone(),
+            "fixture".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(1)).unwrap(),
+        )
+        .capture()
+        .expect_err("incomplete catalog must fail before capture");
+        assert!(format!("{error:#}").contains("incomplete before capture"));
+        assert_eq!(memory.reads.load(Ordering::Relaxed), 0);
+    }
+
+    const REPLAY_MODULE_BASE: u64 = 0x0000_0001_4000_0000;
+    const REPLAY_IMAGE_SIZE: u32 = 0x3000;
+    const DEFAULT_XE_MASK: u64 = 0xA5A5_A5A5_A5A5_A5A4;
+    const PRIMARY_XE_MASK: u64 = 0x5A5A_5A5A_5A5A_5A5B;
+    const SECONDARY_XE_MASK: u64 = 0x3C3C_3C3C_3C3C_3C3C;
+    const XE_STORAGE_RVA: u32 = 0x200;
+    const XE_KEYED_STORAGE_RVA: u32 = 0x208;
+    const XE_SECONDARY_STORAGE_RVA: u32 = 0x210;
+    const XE_ALIAS_STORAGE_RVA: u32 = 0x218;
+    const GNAMES_STORAGE_RVA: u32 = 0x300;
+    const GOBJECTS_COUNT_RVA: u32 = 0x400;
+    const GOBJECTS_STORAGE_RVA: u32 = 0x408;
+    const GWORLD_STORAGE_RVA: u32 = 0x500;
+    const UOBJECT_INTERNAL_INDEX: usize = 0;
+    const UOBJECT_CLASS: usize = 8;
+    const UOBJECT_NAME_INDEX: usize = 0x18;
+    const UOBJECT_NAME_NUMBER: usize = 0x1C;
+    const UOBJECT_OUTER: usize = 0x28;
+    const UFIELD_NEXT: usize = 0x30;
+    const USTRUCT_CHILDREN: usize = 0x38;
+    const USTRUCT_CHILD_PROPERTIES: usize = 0x40;
+    const USTRUCT_PROPERTIES_SIZE: usize = 0x48;
+    const USTRUCT_MIN_ALIGNMENT: usize = 0x4C;
+    const USTRUCT_SUPER: usize = 0x50;
+    const UPROPERTY_ARRAY_DIM: usize = 0x58;
+    const UPROPERTY_ELEMENT_SIZE: usize = 0x5C;
+    const UPROPERTY_FLAGS: usize = 0x60;
+    const UPROPERTY_OFFSET: usize = 0x68;
+    const UPROPERTY_TYPE_DATA: usize = 0x70;
+    const UPROPERTY_TYPE_DATA_2: usize = 0x78;
+    const OBJECT_BYTES: usize = 0x200;
+    const COMPONENT_SIZE: usize = 0xC0;
+    const COMPONENT_TRANSFORM_OFFSET: usize = 0x40;
+    const COMPONENT_TRANSLATION_OFFSET: usize = COMPONENT_TRANSFORM_OFFSET + 16;
+    const COMPONENT_VELOCITY_OFFSET: usize = 0x70;
+    const COMPONENT_RELATIVE_LOCATION_OFFSET: usize = 0x90;
+    const NAME_INDEX_XOR_KEY: u32 = 0x1357_9BDF;
+    const NAME_NUMBER_XOR_KEY: u32 = 0x2468_ACE1;
+
+    struct CurrentSchemaReplay {
+        module: CapturedModule,
+        catalog: crate::pattern_catalog::ValidatedPatternCatalog,
+        memory: TemporalReplayMemory,
+    }
+
+    /// The complete live seam needs two immutable epochs for velocity.  This
+    /// reader returns a stable first component image and a later image whose
+    /// translation advances at the stored velocity.  It is intentionally
+    /// narrow: every other address remains the same fake attached memory.
+    struct TemporalReplayMemory {
+        base: FakeMemory,
+        component_addresses: BTreeSet<u64>,
+        component_reads: Mutex<BTreeMap<u64, u32>>,
+        velocity_epoch_started: Mutex<Option<Instant>>,
+    }
+
+    impl MemoryReader for TemporalReplayMemory {
+        fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            let mut bytes = self.base.read_bytes(address, size)?;
+            if size != COMPONENT_SIZE || !self.component_addresses.contains(&address) {
+                return Ok(bytes);
+            }
+
+            let read_count = {
+                let mut reads = self.component_reads.lock().unwrap();
+                let entry = reads.entry(address).or_default();
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            if read_count == 2 {
+                *self.velocity_epoch_started.lock().unwrap() = Some(Instant::now());
+            }
+            if read_count >= 3 {
+                let elapsed = self
+                    .velocity_epoch_started
+                    .lock()
+                    .unwrap()
+                    .map(|started| started.elapsed().as_secs_f32())
+                    .unwrap_or(0.05);
+                let translation = read_vec3(&bytes, COMPONENT_TRANSLATION_OFFSET);
+                let velocity = read_vec3(&bytes, COMPONENT_VELOCITY_OFFSET);
+                let advanced =
+                    std::array::from_fn(|index| translation[index] + velocity[index] * elapsed);
+                write_vec3_into(&mut bytes, COMPONENT_TRANSLATION_OFFSET, advanced);
+                write_vec3_into(&mut bytes, COMPONENT_RELATIVE_LOCATION_OFFSET, advanced);
+            }
+            Ok(bytes)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct ReplayObject {
+        id: &'static str,
+        class: &'static str,
+        name: &'static str,
+        outer: Option<&'static str>,
+        number: u32,
+    }
+
+    fn pointer_encode(value: u64) -> u64 {
+        value.rotate_left(1)
+    }
+
+    fn name_index_encode(value: u32) -> u32 {
+        value.rotate_left(1) ^ NAME_INDEX_XOR_KEY
+    }
+
+    fn name_number_encode(value: u32) -> u32 {
+        value.rotate_left(2) ^ NAME_NUMBER_XOR_KEY
+    }
+
+    fn write_vec3(memory: &mut FakeMemory, address: u64, value: [f32; 3]) {
+        memory.write(address, &value[0].to_le_bytes());
+        memory.write(address + 4, &value[1].to_le_bytes());
+        memory.write(address + 8, &value[2].to_le_bytes());
+    }
+
+    fn read_vec3(bytes: &[u8], offset: usize) -> [f32; 3] {
+        std::array::from_fn(|index| {
+            f32::from_le_bytes(
+                bytes[offset + index * 4..offset + (index + 1) * 4]
+                    .try_into()
+                    .expect("bounded replay vector"),
+            )
+        })
+    }
+
+    fn write_vec3_into(bytes: &mut [u8], offset: usize, value: [f32; 3]) {
+        for (index, component) in value.into_iter().enumerate() {
+            bytes[offset + index * 4..offset + (index + 1) * 4]
+                .copy_from_slice(&component.to_le_bytes());
+        }
+    }
+
+    fn write_rip_instruction(prefix: [u8; 3], site_rva: u32, target_rva: u32) -> Vec<u8> {
+        let displacement = i64::from(target_rva) - i64::from(site_rva + 7);
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(&(displacement as i32).to_le_bytes());
+        bytes
+    }
+
+    fn word_mix(register: u8, rotate: u8, xor_key: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        // xor r32, key; ror; shl; and 0; shr; and 0; xor 0
+        if register == 0 {
+            bytes.push(0x35);
+            bytes.extend(xor_key.to_le_bytes());
+            bytes.extend([0xC1, 0xC8, rotate]);
+            bytes.extend([0xC1, 0xE0, 1]);
+            bytes.extend([0x25, 0, 0, 0, 0]);
+            bytes.extend([0xC1, 0xE8, 1]);
+            bytes.extend([0x25, 0, 0, 0, 0]);
+            bytes.extend([0x35, 0, 0, 0, 0]);
+        } else {
+            bytes.extend([0x81, 0xF0 | register]);
+            bytes.extend(xor_key.to_le_bytes());
+            bytes.extend([0xC1, 0xC8 | register, rotate]);
+            bytes.extend([0xC1, 0xE0 | register, 1]);
+            bytes.extend([0x81, 0xE0 | register, 0, 0, 0, 0]);
+            bytes.extend([0xC1, 0xE8 | register, 1]);
+            bytes.extend([0x81, 0xE0 | register, 0, 0, 0, 0]);
+            bytes.extend([0x81, 0xF0 | register, 0, 0, 0, 0]);
+        }
+        bytes
+    }
+
+    fn pointer_mix() -> Vec<u8> {
+        vec![
+            0x48, 0x35, 0, 0, 0, 0, // xor rax, 0
+            0x48, 0xC1, 0xC8, 1, // ror rax, 1
+            0x48, 0xC1, 0xE0, 1, // shl rax, 1
+            0x48, 0x25, 0, 0, 0, 0, // and rax, 0
+            0x48, 0xC1, 0xE8, 1, // shr rax, 1
+            0x48, 0x25, 0, 0, 0, 0, // and rax, 0
+            0x48, 0x35, 0, 0, 0, 0, // xor rax, 0
+        ]
+    }
+
+    fn xe_shellcode(keyed: bool, mask: u64) -> Vec<u8> {
+        let mut bytes = vec![0x90; 0x1000];
+        bytes[..3].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        bytes[3..7].copy_from_slice(&0x100i32.to_le_bytes());
+        let mut cursor = 10;
+        if keyed {
+            bytes[7..10].copy_from_slice(&[0x48, 0x8B, 0xCA]); // mov rcx, rdx
+        }
+        bytes[cursor..cursor + 3].copy_from_slice(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+        cursor += 3;
+        bytes[cursor..cursor + 2].copy_from_slice(&[0x48, 0xBA]);
+        cursor += 2;
+        bytes[cursor..cursor + 8].copy_from_slice(&mask.to_le_bytes());
+        cursor += 8;
+        bytes[cursor..cursor + 3].copy_from_slice(&[0x48, 0x31, 0xD0]); // xor rax, rdx
+        cursor += 6; // retain three NOPs so the decoded extent is bounded but >= 16
+        bytes[cursor] = 0xC3;
+        bytes
+    }
+
+    fn catalog_entry(
+        id: &str,
+        target: PatternTargetKind,
+        aob: &str,
+        decoder: PatternDecoderKind,
+    ) -> PatternEntry {
+        PatternEntry {
+            id: id.into(),
+            target,
+            aob: aob.into(),
+            decoder,
+            max_matches: 1,
+        }
+    }
+
+    fn write_name(memory: &mut FakeMemory, chunk: u64, index: u32, entry: u64, name: &str) {
+        memory.write_u64(chunk + u64::from(index) * 8, entry);
+        let mut bytes = vec![0; 16 + 512];
+        bytes[..8].copy_from_slice(&PRIMARY_XE_MASK.to_le_bytes());
+        bytes[16..16 + name.len()].copy_from_slice(name.as_bytes());
+        memory.write(entry, &bytes);
+    }
+
+    fn write_object(
+        memory: &mut FakeMemory,
+        address: u64,
+        slot: usize,
+        class: u64,
+        name_index: u32,
+        outer: u64,
+        number: u32,
+    ) {
+        let mut bytes = vec![0; OBJECT_BYTES];
+        bytes[UOBJECT_INTERNAL_INDEX..UOBJECT_INTERNAL_INDEX + 4]
+            .copy_from_slice(&(slot as u32).to_le_bytes());
+        bytes[UOBJECT_CLASS..UOBJECT_CLASS + 8]
+            .copy_from_slice(&pointer_encode(class).to_le_bytes());
+        bytes[UOBJECT_NAME_INDEX..UOBJECT_NAME_INDEX + 4]
+            .copy_from_slice(&name_index_encode(name_index).to_le_bytes());
+        bytes[UOBJECT_NAME_NUMBER..UOBJECT_NAME_NUMBER + 4]
+            .copy_from_slice(&name_number_encode(number).to_le_bytes());
+        bytes[UOBJECT_OUTER..UOBJECT_OUTER + 8]
+            .copy_from_slice(&pointer_encode(outer).to_le_bytes());
+        memory.write(address, &bytes);
+    }
+
+    fn set_aggregate(
+        memory: &mut FakeMemory,
+        address: u64,
+        size: u32,
+        alignment: u32,
+        super_address: u64,
+    ) {
+        memory.write_u64(address + USTRUCT_CHILDREN as u64, 0);
+        memory.write_u64(address + USTRUCT_CHILD_PROPERTIES as u64, 0);
+        memory.write_u32(address + USTRUCT_PROPERTIES_SIZE as u64, size);
+        memory.write_u32(address + USTRUCT_MIN_ALIGNMENT as u64, alignment);
+        memory.write_u64(address + USTRUCT_SUPER as u64, super_address);
+    }
+
+    fn set_property(
+        memory: &mut FakeMemory,
+        address: u64,
+        element_size: u32,
+        offset: u32,
+        type_data: u64,
+    ) {
+        memory.write_u32(address + UPROPERTY_ARRAY_DIM as u64, 1);
+        memory.write_u32(address + UPROPERTY_ELEMENT_SIZE as u64, element_size);
+        memory.write_u64(address + UPROPERTY_FLAGS as u64, 0);
+        memory.write_u32(address + UPROPERTY_OFFSET as u64, offset);
+        memory.write_u64(address + UPROPERTY_TYPE_DATA as u64, type_data);
+        memory.write_u64(address + UPROPERTY_TYPE_DATA_2 as u64, 0);
+    }
+
+    fn link_properties(memory: &mut FakeMemory, owner: u64, properties: &[u64]) {
+        memory.write_u64(
+            owner + USTRUCT_CHILD_PROPERTIES as u64,
+            properties.first().copied().unwrap_or(0),
+        );
+        for (index, property) in properties.iter().enumerate() {
+            memory.write_u64(
+                *property + UFIELD_NEXT as u64,
+                properties.get(index + 1).copied().unwrap_or(0),
+            );
+        }
+    }
+
+    fn current_schema_replay() -> CurrentSchemaReplay {
+        let names = [
+            "None",
+            "Dummy",
+            "/Script/CoreUObject",
+            "Class",
+            "/Script/Engine",
+            "Package",
+            "ScriptStruct",
+            "ObjectProperty",
+            "StructProperty",
+            "ByteProperty",
+            "World",
+            "Level",
+            "Actor",
+            "SceneComponent",
+            "GameInstance",
+            "LocalPlayer",
+            "PlayerController",
+            "Vector",
+            "Quat",
+            "Transform",
+            "TestMap",
+            "CurrentLevel",
+            "ActorContainer",
+            "RootComponent",
+            "RelativeLocation",
+            "Rotation",
+            "Translation",
+            "Scale3D",
+        ];
+        let name_ids = names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                let index = if position == 0 {
+                    0
+                } else {
+                    (position as u32) * 2 - 1
+                };
+                (*name, index)
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        let objects = vec![
+            ReplayObject {
+                id: "dummy",
+                class: "package_class",
+                name: "Dummy",
+                outer: Some("core_package"),
+                number: 0x80_000,
+            },
+            ReplayObject {
+                id: "core_package",
+                class: "package_class",
+                name: "/Script/CoreUObject",
+                outer: None,
+                number: 0,
+            },
+            ReplayObject {
+                id: "meta_class",
+                class: "meta_class",
+                name: "Class",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "engine_package",
+                class: "package_class",
+                name: "/Script/Engine",
+                outer: None,
+                number: 0,
+            },
+            ReplayObject {
+                id: "package_class",
+                class: "meta_class",
+                name: "Package",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "script_struct_class",
+                class: "meta_class",
+                name: "ScriptStruct",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "object_property_class",
+                class: "meta_class",
+                name: "ObjectProperty",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "struct_property_class",
+                class: "meta_class",
+                name: "StructProperty",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "byte_property_class",
+                class: "meta_class",
+                name: "ByteProperty",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "world_class",
+                class: "meta_class",
+                name: "World",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "level_class",
+                class: "meta_class",
+                name: "Level",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "actor_class",
+                class: "meta_class",
+                name: "Actor",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "scene_component_class",
+                class: "meta_class",
+                name: "SceneComponent",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "game_instance_class",
+                class: "meta_class",
+                name: "GameInstance",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "local_player_class",
+                class: "meta_class",
+                name: "LocalPlayer",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "player_controller_class",
+                class: "meta_class",
+                name: "PlayerController",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "vector_struct",
+                class: "script_struct_class",
+                name: "Vector",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "quat_struct",
+                class: "script_struct_class",
+                name: "Quat",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "transform_struct",
+                class: "script_struct_class",
+                name: "Transform",
+                outer: Some("core_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "world",
+                class: "world_class",
+                name: "TestMap",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "level",
+                class: "level_class",
+                name: "TestMap",
+                outer: Some("world"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "game_instance",
+                class: "game_instance_class",
+                name: "TestMap",
+                outer: Some("world"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "local_player_one",
+                class: "local_player_class",
+                name: "TestMap",
+                outer: Some("game_instance"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "local_player_two",
+                class: "local_player_class",
+                name: "TestMap",
+                outer: Some("game_instance"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "controller_one",
+                class: "player_controller_class",
+                name: "TestMap",
+                outer: Some("local_player_one"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "controller_two",
+                class: "player_controller_class",
+                name: "TestMap",
+                outer: Some("local_player_two"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "actor_one",
+                class: "actor_class",
+                name: "TestMap",
+                outer: Some("level"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "actor_two",
+                class: "actor_class",
+                name: "TestMap",
+                outer: Some("level"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "component_one",
+                class: "scene_component_class",
+                name: "TestMap",
+                outer: Some("actor_one"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "component_two",
+                class: "scene_component_class",
+                name: "TestMap",
+                outer: Some("actor_two"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "world_current_level",
+                class: "object_property_class",
+                name: "CurrentLevel",
+                outer: Some("world_class"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "level_actor_container",
+                class: "byte_property_class",
+                name: "ActorContainer",
+                outer: Some("level_class"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "actor_root_component",
+                class: "object_property_class",
+                name: "RootComponent",
+                outer: Some("actor_class"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "component_relative_location",
+                class: "struct_property_class",
+                name: "RelativeLocation",
+                outer: Some("scene_component_class"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "transform_rotation",
+                class: "struct_property_class",
+                name: "Rotation",
+                outer: Some("transform_struct"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "transform_translation",
+                class: "struct_property_class",
+                name: "Translation",
+                outer: Some("transform_struct"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "transform_scale",
+                class: "struct_property_class",
+                name: "Scale3D",
+                outer: Some("transform_struct"),
+                number: 0,
+            },
+        ];
+        let addresses = objects
+            .iter()
+            .enumerate()
+            .map(|(slot, object)| (object.id, 0x0000_4000_1000_0001 + (slot as u64) * 0x1000))
+            .collect::<BTreeMap<_, _>>();
+
+        let mut memory = FakeMemory::new();
+        let gnames_root = 0x0000_5000_0000_0001;
+        let gnames_chunks = 0x0000_5000_0001_0001;
+        let gnames_chunk = 0x0000_5000_0002_0001;
+        let gobjects_array = 0x0000_6000_0000_0001;
+        let actor_container = 0x0000_6100_0000_0001;
+        let actor_elements = 0x0000_6100_0001_0001;
+        let local_player_elements = 0x0000_6200_0000_0001;
+        let default_xe = 0x0000_7000_0000_0001;
+        let primary_xe = 0x0000_7000_0010_0001;
+        let secondary_xe = 0x0000_7000_0020_0001;
+
+        for (name, index) in &name_ids {
+            write_name(
+                &mut memory,
+                gnames_chunk,
+                *index,
+                0x0000_5000_0010_0001 + u64::from(*index) * 0x1000,
+                name,
+            );
+        }
+        for index in 0..64u32 {
+            let address = gnames_chunk + u64::from(index) * 8;
+            if memory.read_bytes(address, 8).is_err() {
+                memory.write_u64(address, 0);
+            }
+        }
+        memory.write_u64(gnames_chunks, gnames_chunk);
+        memory.write_u64(gnames_root + 0x10, gnames_chunks ^ PRIMARY_XE_MASK);
+        memory.write_u32(gnames_root + 0x20, 64);
+        memory.write_u32(gnames_root + 0x24, 1);
+
+        for (slot, object) in objects.iter().enumerate() {
+            write_object(
+                &mut memory,
+                addresses[object.id],
+                slot,
+                addresses[object.class],
+                name_ids[object.name],
+                object.outer.map(|outer| addresses[outer]).unwrap_or(0),
+                object.number,
+            );
+        }
+
+        let aggregates = [
+            "meta_class",
+            "package_class",
+            "script_struct_class",
+            "object_property_class",
+            "struct_property_class",
+            "byte_property_class",
+            "world_class",
+            "level_class",
+            "actor_class",
+            "scene_component_class",
+            "game_instance_class",
+            "local_player_class",
+            "player_controller_class",
+        ];
+        for aggregate in aggregates {
+            set_aggregate(&mut memory, addresses[aggregate], 0xC0, 8, 0);
+        }
+        set_aggregate(&mut memory, addresses["vector_struct"], 12, 4, 0);
+        set_aggregate(&mut memory, addresses["quat_struct"], 16, 4, 0);
+        set_aggregate(&mut memory, addresses["transform_struct"], 44, 4, 0);
+
+        set_property(
+            &mut memory,
+            addresses["world_current_level"],
+            8,
+            0xA0,
+            addresses["level_class"],
+        );
+        set_property(&mut memory, addresses["level_actor_container"], 8, 0xA0, 0);
+        set_property(
+            &mut memory,
+            addresses["actor_root_component"],
+            8,
+            0xA0,
+            addresses["scene_component_class"],
+        );
+        set_property(
+            &mut memory,
+            addresses["component_relative_location"],
+            12,
+            COMPONENT_RELATIVE_LOCATION_OFFSET as u32,
+            addresses["vector_struct"],
+        );
+        set_property(
+            &mut memory,
+            addresses["transform_rotation"],
+            16,
+            0,
+            addresses["quat_struct"],
+        );
+        set_property(
+            &mut memory,
+            addresses["transform_translation"],
+            12,
+            16,
+            addresses["vector_struct"],
+        );
+        set_property(
+            &mut memory,
+            addresses["transform_scale"],
+            12,
+            28,
+            addresses["vector_struct"],
+        );
+        link_properties(
+            &mut memory,
+            addresses["world_class"],
+            &[addresses["world_current_level"]],
+        );
+        link_properties(
+            &mut memory,
+            addresses["level_class"],
+            &[addresses["level_actor_container"]],
+        );
+        link_properties(
+            &mut memory,
+            addresses["actor_class"],
+            &[addresses["actor_root_component"]],
+        );
+        link_properties(
+            &mut memory,
+            addresses["scene_component_class"],
+            &[addresses["component_relative_location"]],
+        );
+        link_properties(
+            &mut memory,
+            addresses["transform_struct"],
+            &[
+                addresses["transform_rotation"],
+                addresses["transform_translation"],
+                addresses["transform_scale"],
+            ],
+        );
+
+        memory.write_u64(addresses["world"] + 0xA0, addresses["level"]);
+        memory.write_u64(addresses["world"] + 0xB0, addresses["game_instance"]);
+        memory.write_u64(addresses["level"] + 0xA0, actor_container);
+        memory.write_u64(actor_container, actor_elements);
+        memory.write_u32(actor_container + 8, 3);
+        memory.write_u32(actor_container + 12, 3);
+        memory.write_u64(actor_elements, addresses["actor_one"]);
+        memory.write_u64(actor_elements + 8, addresses["actor_two"]);
+        memory.write_u64(actor_elements + 16, addresses["actor_one"]);
+        memory.write_u64(addresses["game_instance"] + 0xA0, local_player_elements);
+        memory.write_u32(addresses["game_instance"] + 0xA8, 2);
+        memory.write_u32(addresses["game_instance"] + 0xAC, 2);
+        memory.write_u64(local_player_elements, addresses["local_player_one"]);
+        memory.write_u64(local_player_elements + 8, addresses["local_player_two"]);
+        memory.write_u64(
+            addresses["local_player_one"] + 0xA0,
+            addresses["controller_one"],
+        );
+        memory.write_u64(
+            addresses["local_player_two"] + 0xA0,
+            addresses["controller_two"],
+        );
+        memory.write_u64(
+            addresses["actor_one"] + 0xA0,
+            addresses["component_one"] ^ DEFAULT_XE_MASK,
+        );
+        memory.write_u64(
+            addresses["actor_two"] + 0xA0,
+            addresses["component_two"] ^ DEFAULT_XE_MASK,
+        );
+
+        for (component, location) in [
+            (addresses["component_one"], [10.0, 20.0, 30.0]),
+            (addresses["component_two"], [40.0, 50.0, 60.0]),
+        ] {
+            memory.write(component, &vec![0; COMPONENT_SIZE]);
+            memory.write(
+                component + UOBJECT_INTERNAL_INDEX as u64,
+                &(if component == addresses["component_one"] {
+                    28u32
+                } else {
+                    29u32
+                })
+                .to_le_bytes(),
+            );
+            memory.write(
+                component + UOBJECT_CLASS as u64,
+                &pointer_encode(addresses["scene_component_class"]).to_le_bytes(),
+            );
+            memory.write(
+                component + UOBJECT_NAME_INDEX as u64,
+                &name_index_encode(name_ids["TestMap"]).to_le_bytes(),
+            );
+            memory.write(component + UOBJECT_NAME_NUMBER as u64, &0u32.to_le_bytes());
+            let owner = if component == addresses["component_one"] {
+                addresses["actor_one"]
+            } else {
+                addresses["actor_two"]
+            };
+            memory.write(
+                component + UOBJECT_OUTER as u64,
+                &pointer_encode(owner).to_le_bytes(),
+            );
+            memory.write(
+                component + COMPONENT_TRANSFORM_OFFSET as u64,
+                &0f32.to_le_bytes(),
+            );
+            memory.write(
+                component + COMPONENT_TRANSFORM_OFFSET as u64 + 4,
+                &0f32.to_le_bytes(),
+            );
+            memory.write(
+                component + COMPONENT_TRANSFORM_OFFSET as u64 + 8,
+                &0f32.to_le_bytes(),
+            );
+            memory.write(
+                component + COMPONENT_TRANSFORM_OFFSET as u64 + 12,
+                &1f32.to_le_bytes(),
+            );
+            write_vec3(
+                &mut memory,
+                component + COMPONENT_TRANSLATION_OFFSET as u64,
+                location,
+            );
+            write_vec3(
+                &mut memory,
+                component + COMPONENT_TRANSFORM_OFFSET as u64 + 28,
+                [1.0, 1.0, 1.0],
+            );
+            write_vec3(
+                &mut memory,
+                component + COMPONENT_RELATIVE_LOCATION_OFFSET as u64,
+                location,
+            );
+            write_vec3(
+                &mut memory,
+                component + COMPONENT_VELOCITY_OFFSET as u64,
+                [100.0, 0.0, 0.0],
+            );
+        }
+
+        memory.write(gobjects_array, &vec![0; objects.len() * 0x18]);
+        for (slot, object) in objects.iter().enumerate() {
+            memory.write_u64(gobjects_array + slot as u64 * 0x18, addresses[object.id]);
+        }
+
+        memory.write(default_xe, &xe_shellcode(false, DEFAULT_XE_MASK));
+        memory.write(primary_xe, &xe_shellcode(true, PRIMARY_XE_MASK));
+        memory.write(secondary_xe, &xe_shellcode(true, SECONDARY_XE_MASK));
+
+        let mut writable = vec![0; 0x800];
+        let write_data_u64 = |bytes: &mut [u8], rva: u32, value: u64| {
+            bytes[rva as usize..rva as usize + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        write_data_u64(&mut writable, XE_STORAGE_RVA, default_xe);
+        write_data_u64(&mut writable, XE_KEYED_STORAGE_RVA, primary_xe);
+        write_data_u64(&mut writable, XE_SECONDARY_STORAGE_RVA, secondary_xe);
+        write_data_u64(&mut writable, XE_ALIAS_STORAGE_RVA, default_xe);
+        write_data_u64(
+            &mut writable,
+            GNAMES_STORAGE_RVA,
+            gnames_root ^ PRIMARY_XE_MASK,
+        );
+        writable[GOBJECTS_COUNT_RVA as usize..GOBJECTS_COUNT_RVA as usize + 4]
+            .copy_from_slice(&(objects.len() as u32).to_le_bytes());
+        write_data_u64(
+            &mut writable,
+            GOBJECTS_STORAGE_RVA,
+            gobjects_array ^ PRIMARY_XE_MASK,
+        );
+        write_data_u64(&mut writable, GWORLD_STORAGE_RVA, addresses["world"]);
+        memory.write(REPLAY_MODULE_BASE, &writable);
+
+        let xe_site = 0x1000;
+        let xe_alias_site = 0x1080;
+        let gnames_site = 0x1100;
+        let gobjects_array_site = 0x1200;
+        let gobjects_count_site = 0x1300;
+        let uobject_site = 0x1400;
+        let reflection_site = 0x1700;
+        let gworld_site = 0x1B00;
+        let keyed_site = 0x1C00;
+        let mut uobject = write_rip_instruction([0x48, 0x8B, 0x1D], uobject_site, XE_STORAGE_RVA);
+        uobject.push(0xCC);
+        uobject.extend(word_mix(0, 1, NAME_INDEX_XOR_KEY));
+        uobject.extend(word_mix(1, 2, NAME_NUMBER_XOR_KEY));
+        uobject.extend(pointer_mix());
+        uobject.push(0xC3);
+        let mut reflection =
+            write_rip_instruction([0x48, 0x8B, 0x35], reflection_site, XE_STORAGE_RVA);
+        reflection.push(0x90);
+        for offset in [
+            UFIELD_NEXT,
+            USTRUCT_CHILDREN,
+            USTRUCT_CHILD_PROPERTIES,
+            USTRUCT_PROPERTIES_SIZE,
+            USTRUCT_MIN_ALIGNMENT,
+            USTRUCT_SUPER,
+            UPROPERTY_ARRAY_DIM,
+            UPROPERTY_ELEMENT_SIZE,
+            UPROPERTY_FLAGS,
+            UPROPERTY_OFFSET,
+            UPROPERTY_TYPE_DATA,
+            UPROPERTY_TYPE_DATA_2,
+            0x80,
+            0x81,
+            0x82,
+            0x88,
+            0x90,
+            0x94,
+        ] {
+            reflection.extend([0x48, 0x8B, 0x81]);
+            reflection.extend((offset as u32).to_le_bytes());
+        }
+        reflection.push(0xC3);
+        let mut keyed = vec![0xB9];
+        keyed.extend(0x41A7_002Du32.to_le_bytes());
+        keyed.extend(write_rip_instruction(
+            [0x48, 0x8B, 0x05],
+            keyed_site + 5,
+            XE_KEYED_STORAGE_RVA,
+        ));
+        keyed.extend([0xFF, 0xD0, 0xC3]);
+        let mut module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x1234_5678,
+                image_size: REPLAY_IMAGE_SIZE,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".xe".into(),
+                    rva: xe_site,
+                    bytes: {
+                        let mut bytes =
+                            write_rip_instruction([0x48, 0x8B, 0x05], xe_site, XE_STORAGE_RVA);
+                        bytes.extend([0x90, 0x90, 0xC3]);
+                        bytes
+                    },
+                },
+                ExecutableSection {
+                    name: ".xe-alias".into(),
+                    rva: xe_alias_site,
+                    bytes: {
+                        let mut bytes = write_rip_instruction(
+                            [0x48, 0x8B, 0x05],
+                            xe_alias_site,
+                            XE_ALIAS_STORAGE_RVA,
+                        );
+                        bytes.extend([0x90, 0x91, 0xC3]);
+                        bytes
+                    },
+                },
+                ExecutableSection {
+                    name: ".gnames".into(),
+                    rva: gnames_site,
+                    bytes: {
+                        let mut bytes = write_rip_instruction(
+                            [0x48, 0x8B, 0x0D],
+                            gnames_site,
+                            GNAMES_STORAGE_RVA,
+                        );
+                        bytes.extend([0x90, 0x90, 0xC3]);
+                        bytes
+                    },
+                },
+                ExecutableSection {
+                    name: ".gobjects-array".into(),
+                    rva: gobjects_array_site,
+                    bytes: {
+                        let mut bytes = write_rip_instruction(
+                            [0x48, 0x8B, 0x15],
+                            gobjects_array_site,
+                            GOBJECTS_STORAGE_RVA,
+                        );
+                        bytes.extend([0xAA, 0xC3]);
+                        bytes
+                    },
+                },
+                ExecutableSection {
+                    name: ".gobjects-count".into(),
+                    rva: gobjects_count_site,
+                    bytes: {
+                        let mut bytes = write_rip_instruction(
+                            [0x4C, 0x8B, 0x05],
+                            gobjects_count_site,
+                            GOBJECTS_COUNT_RVA,
+                        );
+                        bytes.extend([0xF8, 0xC3]);
+                        bytes
+                    },
+                },
+                ExecutableSection {
+                    name: ".uobject".into(),
+                    rva: uobject_site,
+                    bytes: uobject,
+                },
+                ExecutableSection {
+                    name: ".reflection".into(),
+                    rva: reflection_site,
+                    bytes: reflection,
+                },
+                ExecutableSection {
+                    name: ".gworld".into(),
+                    rva: gworld_site,
+                    bytes: {
+                        let mut bytes = write_rip_instruction(
+                            [0x48, 0x89, 0x05],
+                            gworld_site,
+                            GWORLD_STORAGE_RVA,
+                        );
+                        bytes.extend([0x90, 0xC3]);
+                        bytes
+                    },
+                },
+                ExecutableSection {
+                    name: ".keyed".into(),
+                    rva: keyed_site,
+                    bytes: keyed,
+                },
+            ],
+            writable_sections: vec![WritableSection {
+                name: ".data".into(),
+                rva: 0,
+                bytes: writable,
+            }],
+        };
+        module.sections.sort_by_key(|section| section.rva);
+
+        let catalog = PatternCatalog {
+            schema_version: crate::pattern_catalog::PATTERN_CATALOG_SCHEMA_VERSION,
+            patterns: vec![
+                catalog_entry(
+                    "xe",
+                    PatternTargetKind::XeDecrypt,
+                    "48 8B 05 ?? ?? ?? ?? 90 90",
+                    PatternDecoderKind::XeDecryptStorageV1,
+                ),
+                catalog_entry(
+                    "xe-alias",
+                    PatternTargetKind::XeDecrypt,
+                    "48 8B 05 ?? ?? ?? ?? 90 91",
+                    PatternDecoderKind::XeDecryptStorageV1,
+                ),
+                catalog_entry(
+                    "gnames",
+                    PatternTargetKind::GNames,
+                    "48 8B 0D ?? ?? ?? ?? 90 90",
+                    PatternDecoderKind::GNamesStorageV1,
+                ),
+                catalog_entry(
+                    "gobjects-array",
+                    PatternTargetKind::GObjects,
+                    "48 8B 15 ?? ?? ?? ?? AA",
+                    PatternDecoderKind::GObjectsStorageV1,
+                ),
+                catalog_entry(
+                    "gobjects-count",
+                    PatternTargetKind::GObjects,
+                    "4C 8B 05 ?? ?? ?? ?? F8",
+                    PatternDecoderKind::GObjectsStorageV1,
+                ),
+                catalog_entry(
+                    "uobject",
+                    PatternTargetKind::UObjectLayout,
+                    "48 8B 1D ?? ?? ?? ?? CC",
+                    PatternDecoderKind::UObjectLayoutV1,
+                ),
+                catalog_entry(
+                    "reflection",
+                    PatternTargetKind::ReflectionLayout,
+                    "48 8B 35 ?? ?? ?? ?? 90",
+                    PatternDecoderKind::ReflectionLayoutV1,
+                ),
+                catalog_entry(
+                    "gworld",
+                    PatternTargetKind::GWorld,
+                    "48 89 05 ?? ?? ?? ?? 90",
+                    PatternDecoderKind::GWorldDirectStoreV1,
+                ),
+            ],
+        }
+        .validate()
+        .expect("closed replay catalog");
+
+        CurrentSchemaReplay {
+            module,
+            catalog,
+            memory: TemporalReplayMemory {
+                base: memory,
+                component_addresses: [addresses["component_one"], addresses["component_two"]]
+                    .into_iter()
+                    .collect(),
+                component_reads: Mutex::new(BTreeMap::new()),
+                velocity_epoch_started: Mutex::new(None),
+            },
+        }
+    }
+
+    #[test]
+    fn current_schema_replay_crosses_live_capture_and_detached_generation_gate() {
+        let replay = current_schema_replay();
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone()
+                .requesting(crate::capture_profile::OptionalCapability::BoneArray)
+                .requesting(crate::capture_profile::OptionalCapability::TrajectoryGravityZ),
+            "current-schema-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .unwrap_or_else(|error| panic!("current-schema LiveCapture replay failed: {error:#}"));
+
+        result.capture.snapshot.verify().unwrap();
+        let decrypt = result
+            .capture
+            .snapshot
+            .bootstrap_discoveries
+            .iter()
+            .find_map(|record| match record {
+                crate::sdk_snapshot::BootstrapDiscoveryRecord::Decrypt(evidence) => Some(evidence),
+                _ => None,
+            })
+            .expect("the replay retains XeDecrypt evidence");
+        assert_eq!(decrypt.accounting.examined, 2);
+        let crate::sdk_snapshot::DiscoveryOutcome::Unique { value } = &decrypt.outcome else {
+            panic!("equivalent XeDecrypt storage aliases must produce one unique outcome");
+        };
+        assert_eq!(value.routine_storage_rva, XE_STORAGE_RVA);
+        assert!(decrypt.anchors.iter().any(|anchor| {
+            matches!(
+                anchor,
+                crate::sdk_snapshot::SemanticAnchor::RuntimeValueInvariant { description }
+                    if description.contains("2 viable XeDecrypt storage target(s) normalized to 1 routine identity")
+            )
+        }));
+        assert_eq!(result.summary.names_reported, 64);
+        assert_eq!(result.summary.objects_reported, 37);
+        assert_eq!(result.summary.reflection_omissions, 0);
+        assert!(
+            result
+                .capture
+                .snapshot
+                .runtime_discoveries
+                .iter()
+                .all(|record| {
+                    matches!(
+                        record.outcome,
+                        DiscoveryOutcome::Unique { .. } | DiscoveryOutcome::Unsupported { .. }
+                    )
+                })
+        );
+
+        let generated = crate::offset_generator::resolve_catalog(
+            &result.capture.snapshot,
+            &crate::offset_generator::SelectionManifest::default(),
+        )
+        .expect("detached generation from a verified live capture");
+        let rendered = crate::offset_generator::render_rust(&generated).unwrap();
+        assert!(rendered.contains("DecryptNameIndex"));
+        assert!(rendered.contains("DecryptNameNumber"));
+        assert!(!rendered.contains("OBJECT_ID_2"));
+        assert!(generated.functions.iter().any(|function| {
+            function.input_role == crate::offset_generator::FNameDecoderRole::Index
+        }));
+        assert!(generated.functions.iter().any(|function| {
+            function.input_role == crate::offset_generator::FNameDecoderRole::Number
+        }));
+    }
+
+    #[test]
+    fn current_schema_replay_rejects_distinct_xedecrypt_routine_identities() {
+        let mut replay = current_schema_replay();
+        let distinct_default_xe = 0x0000_7000_0030_0001;
+        replay.memory.base.write(
+            distinct_default_xe,
+            &xe_shellcode(false, DEFAULT_XE_MASK ^ 2),
+        );
+        replay.memory.base.write_u64(
+            REPLAY_MODULE_BASE + u64::from(XE_ALIAS_STORAGE_RVA),
+            distinct_default_xe,
+        );
+
+        let error = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "distinct-xe-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .expect_err("distinct viable XeDecrypt routines must remain ambiguous");
+
+        assert!(
+            format!("{error:#}")
+                .contains("2 distinct semantically viable recipes; no catalog order tie-break")
+        );
+    }
+}

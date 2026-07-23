@@ -1,6 +1,10 @@
-use crate::bootstrap::{CapturedModule, WritableSection};
+#[cfg(test)]
+use crate::bootstrap::CapturedModule;
+use crate::bootstrap::WritableSection;
 use crate::decrypt::PointerDecrypt;
 use crate::objects::ObjectSnapshot;
+use crate::sdk_snapshot::RuntimePointerRecipe;
+#[cfg(test)]
 use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -14,6 +18,7 @@ pub struct GWorldDiscovery {
     pub candidates_examined: u32,
     pub pattern_match_count: u32,
     pub decoded_pattern_target_count: u32,
+    pub pointer_recipe: RuntimePointerRecipe,
 }
 
 fn world_objects(objects: &ObjectSnapshot) -> anyhow::Result<HashSet<u64>> {
@@ -36,10 +41,20 @@ fn world_objects(objects: &ObjectSnapshot) -> anyhow::Result<HashSet<u64>> {
     Ok(worlds)
 }
 
-fn decoded_world(raw: u64, decrypt: &impl PointerDecrypt, worlds: &HashSet<u64>) -> Option<u64> {
-    [raw, decrypt.decrypt_ptr(raw)]
-        .into_iter()
-        .find(|address| worlds.contains(address))
+fn decoded_worlds(
+    raw: u64,
+    decrypt: &impl PointerDecrypt,
+    worlds: &HashSet<u64>,
+) -> Vec<(u64, RuntimePointerRecipe)> {
+    let mut candidates = BTreeSet::new();
+    if worlds.contains(&raw) {
+        candidates.insert((raw, RuntimePointerRecipe::Raw));
+    }
+    let decoded = decrypt.decrypt_ptr(raw);
+    if decoded != raw && worlds.contains(&decoded) {
+        candidates.insert((decoded, RuntimePointerRecipe::CurrentInvocationXe));
+    }
+    candidates.into_iter().collect()
 }
 
 fn section_qword(sections: &[WritableSection], rva: u32) -> Option<u64> {
@@ -55,6 +70,7 @@ fn section_qword(sections: &[WritableSection], rva: u32) -> Option<u64> {
 /// decoded direct-store pattern targets and the bounded writable-image scan.
 /// Both sources are only candidate enumerators; exact retained World identity
 /// decides viability, and more than one viable storage remains ambiguous.
+#[cfg(test)]
 pub fn discover(
     objects: &ObjectSnapshot,
     decrypt: &impl PointerDecrypt,
@@ -62,7 +78,7 @@ pub fn discover(
     module: Option<&CapturedModule>,
 ) -> anyhow::Result<GWorldDiscovery> {
     let worlds = world_objects(objects)?;
-    let mut candidates = BTreeMap::<u32, u64>::new();
+    let mut candidates = BTreeMap::<(u32, RuntimePointerRecipe), u64>::new();
     let mut candidates_examined = 0u32;
     let mut pattern_match_count = 0u32;
     let mut pattern_targets = BTreeSet::new();
@@ -91,8 +107,8 @@ pub fn discover(
             let Some(raw) = section_qword(sections, *target) else {
                 continue;
             };
-            if let Some(world) = decoded_world(raw, decrypt, &worlds) {
-                candidates.insert(*target, world);
+            for (world, recipe) in decoded_worlds(raw, decrypt, &worlds) {
+                candidates.insert((*target, recipe), world);
             }
         }
     }
@@ -109,14 +125,13 @@ pub fn discover(
             if raw == 0 {
                 continue;
             }
-            let Some(world) = decoded_world(raw, decrypt, &worlds) else {
-                continue;
-            };
             let rva = section
                 .rva
                 .checked_add(offset as u32)
                 .context("GWorld candidate RVA overflow")?;
-            candidates.insert(rva, world);
+            for (world, recipe) in decoded_worlds(raw, decrypt, &worlds) {
+                candidates.insert((rva, recipe), world);
+            }
         }
     }
 
@@ -124,7 +139,7 @@ pub fn discover(
         let evidence = candidates
             .iter()
             .take(8)
-            .map(|(rva, world)| format!("RVA 0x{rva:08X} -> 0x{world:016X}"))
+            .map(|((rva, recipe), world)| format!("RVA 0x{rva:08X} ({recipe:?}) -> 0x{world:016X}"))
             .collect::<Vec<_>>();
         anyhow::bail!(
             "SDK-anchored GWorld discovery found {} validated writable-image storages (expected exactly one); live World objects={}; pattern matches={}; decoded pattern targets={}; candidates={}",
@@ -139,7 +154,8 @@ pub fn discover(
             }
         );
     }
-    let (&rva, &world_address) = candidates.first_key_value().expect("one candidate");
+    let (&(rva, pointer_recipe), &world_address) =
+        candidates.first_key_value().expect("one candidate");
     Ok(GWorldDiscovery {
         rva,
         world_address,
@@ -147,6 +163,56 @@ pub fn discover(
         candidates_examined,
         pattern_match_count,
         decoded_pattern_target_count: pattern_targets.len().try_into().unwrap_or(u32::MAX),
+        pointer_recipe,
+    })
+}
+
+/// Catalog-only GWorld selection for production capture.  The closed direct
+/// store decoder exposes every RIP-relative target; retained exact World
+/// identity and the explicit raw/Xe recipe determine viability.  A writable
+/// scan is intentionally not a fallback on this route.
+pub(crate) fn discover_from_catalog(
+    objects: &ObjectSnapshot,
+    decrypt: &impl PointerDecrypt,
+    sections: &[WritableSection],
+    catalog: &crate::pattern_catalog::DecodedPatternCatalog,
+) -> anyhow::Result<GWorldDiscovery> {
+    use crate::pattern_catalog::PatternTargetKind;
+
+    let worlds = world_objects(objects)?;
+    let targets = catalog.rip_relative_targets(PatternTargetKind::GWorld);
+    let raw_sites = catalog.raw_site_count(PatternTargetKind::GWorld);
+    if targets.is_empty() {
+        anyhow::bail!("validated GWorld catalog alternatives decoded no direct-store targets");
+    }
+    let mut candidates = BTreeMap::<(u32, RuntimePointerRecipe), u64>::new();
+    for target in &targets {
+        let Some(raw) = section_qword(sections, *target) else {
+            continue;
+        };
+        for (world, recipe) in decoded_worlds(raw, decrypt, &worlds) {
+            candidates.insert((*target, recipe), world);
+        }
+    }
+    if candidates.len() != 1 {
+        anyhow::bail!(
+            "catalog-authorized GWorld direct stores produced {} viable World storages (expected one; raw sites={}, decoded targets={}, exact World objects={})",
+            candidates.len(),
+            raw_sites,
+            targets.len(),
+            worlds.len(),
+        );
+    }
+    let (&(rva, pointer_recipe), &world_address) =
+        candidates.first_key_value().expect("one candidate");
+    Ok(GWorldDiscovery {
+        rva,
+        world_address,
+        world_object_count: worlds.len().try_into().unwrap_or(u32::MAX),
+        candidates_examined: targets.len().try_into().unwrap_or(u32::MAX),
+        pattern_match_count: raw_sites,
+        decoded_pattern_target_count: targets.len().try_into().unwrap_or(u32::MAX),
+        pointer_recipe,
     })
 }
 
@@ -156,6 +222,9 @@ mod tests {
     use crate::bootstrap::ExecutableSection;
     use crate::engine::ModuleIdentity;
     use crate::objects::{ObjectInfo, ObjectSnapshot};
+    use crate::pattern_catalog::{
+        PatternCatalog, PatternDecoderKind, PatternEntry, PatternTargetKind,
+    };
 
     struct IdentityDecrypt;
 
@@ -203,6 +272,7 @@ mod tests {
                 candidates_examined: 8,
                 pattern_match_count: 0,
                 decoded_pattern_target_count: 0,
+                pointer_recipe: RuntimePointerRecipe::Raw,
             }
         );
     }
@@ -282,5 +352,57 @@ mod tests {
             bytes,
         };
         assert!(discover(&objects(), &IdentityDecrypt, &[ambiguous], None).is_err());
+    }
+
+    #[test]
+    fn catalog_route_uses_only_authorized_direct_store_targets_without_writable_fallback() {
+        let instruction_rva = 0x100u32;
+        let target_rva = 0x5008u32;
+        let mut instruction = vec![0x48, 0x89, 0x05, 0, 0, 0, 0, 0xC3];
+        let displacement = target_rva as i64 - (instruction_rva + 7) as i64;
+        instruction[3..7].copy_from_slice(&(displacement as i32).to_le_bytes());
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x10_000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: instruction_rva,
+                bytes: instruction,
+            }],
+            writable_sections: Vec::new(),
+        };
+        let catalog = PatternCatalog {
+            schema_version: crate::pattern_catalog::PATTERN_CATALOG_SCHEMA_VERSION,
+            patterns: vec![PatternEntry {
+                id: "world-direct-store".into(),
+                target: PatternTargetKind::GWorld,
+                aob: "48 89 05 ?? ?? ?? ?? C3".into(),
+                decoder: PatternDecoderKind::GWorldDirectStoreV1,
+                max_matches: 1,
+            }],
+        }
+        .validate()
+        .unwrap()
+        .decode_all(&module)
+        .unwrap();
+        let mut bytes = vec![0u8; 0x40];
+        // The catalog-authorized slot and a plausible unlisted slot both
+        // contain retained World pointers.  Only the direct-store target is
+        // admissible on the production path.
+        bytes[0x08..0x10].copy_from_slice(&0x4000u64.to_le_bytes());
+        bytes[0x18..0x20].copy_from_slice(&0x4000u64.to_le_bytes());
+        let section = WritableSection {
+            name: ".data".into(),
+            rva: 0x5000,
+            bytes,
+        };
+
+        let discovery =
+            discover_from_catalog(&objects(), &IdentityDecrypt, &[section], &catalog).unwrap();
+        assert_eq!(discovery.rva, target_rva);
+        assert_eq!(discovery.pointer_recipe, RuntimePointerRecipe::Raw);
+        assert_eq!(discovery.candidates_examined, 1);
     }
 }

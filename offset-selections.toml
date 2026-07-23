@@ -1,4 +1,5 @@
-schema_version = 3
+schema_version = 4
+profile = "first_milestone"
 
 [[reflection]]
 name = "CURRENT_LEVEL"

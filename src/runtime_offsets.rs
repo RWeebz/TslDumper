@@ -3,9 +3,11 @@ use crate::memory::{CapturedRanges, MemoryReader};
 use crate::objects::ObjectSnapshot;
 use crate::sdk_snapshot::{
     AggregateIdentity, AggregateKind, BoundaryKind, BuildIdentity, CandidateAccounting, CaptureId,
-    DiscoveryDependency, DiscoveryOutcome, DiscoveryReference, RuntimeDiscoveryRecord,
-    RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot, SemanticAnchor,
-    ValidationEvidence, ValidationPredicate,
+    DiscoveryDependency, DiscoveryOutcome, DiscoveryReference, RuntimeArrayGeometry,
+    RuntimeArrayOwner, RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId,
+    RuntimePathEdge, RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
+    RuntimeTransitionKind, SdkSelector, SdkSnapshot, SemanticAnchor, ValidationEvidence,
+    ValidationPredicate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,6 +66,7 @@ impl WorldOwnershipDiscovery {
         ]
     }
 
+    #[cfg(test)]
     pub(crate) fn records(
         &self,
     ) -> (
@@ -97,6 +100,7 @@ impl ComponentTransformDiscovery {
         [self.component_to_world, self.root_component_translation]
     }
 
+    #[cfg(test)]
     pub(crate) fn records(&self) -> (&RuntimeDiscoveryRecord, &RuntimeDiscoveryRecord) {
         (&self.component_to_world, &self.root_component_translation)
     }
@@ -165,27 +169,22 @@ pub struct WorldOwnershipProbe<'a> {
     pub capture_id: CaptureId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum PointerRecipe {
-    Raw,
-    CurrentDecrypt,
-}
-
-impl PointerRecipe {
-    fn decode(self, decrypt: &impl PointerDecrypt, value: u64) -> u64 {
-        match self {
-            Self::Raw => value,
-            Self::CurrentDecrypt => decrypt.decrypt_ptr(value),
-        }
+fn decode_pointer(recipe: RuntimePointerRecipe, decrypt: &impl PointerDecrypt, value: u64) -> u64 {
+    match recipe {
+        RuntimePointerRecipe::Raw => value,
+        RuntimePointerRecipe::CurrentInvocationXe => decrypt.decrypt_ptr(value),
     }
 }
 
-fn pointer_decodings(decrypt: &impl PointerDecrypt, value: u64) -> Vec<(PointerRecipe, u64)> {
-    let raw = PointerRecipe::Raw.decode(decrypt, value);
-    let current = PointerRecipe::CurrentDecrypt.decode(decrypt, value);
-    let mut decodings = vec![(PointerRecipe::Raw, raw)];
+fn pointer_decodings(
+    decrypt: &impl PointerDecrypt,
+    value: u64,
+) -> Vec<(RuntimePointerRecipe, u64)> {
+    let raw = decode_pointer(RuntimePointerRecipe::Raw, decrypt, value);
+    let current = decode_pointer(RuntimePointerRecipe::CurrentInvocationXe, decrypt, value);
+    let mut decodings = vec![(RuntimePointerRecipe::Raw, raw)];
     if current != raw {
-        decodings.push((PointerRecipe::CurrentDecrypt, current));
+        decodings.push((RuntimePointerRecipe::CurrentInvocationXe, current));
     }
     decodings
 }
@@ -193,15 +192,15 @@ fn pointer_decodings(decrypt: &impl PointerDecrypt, value: u64) -> Vec<(PointerR
 fn pointer_cohort_decodings(
     decrypt: &impl PointerDecrypt,
     values: &[u64],
-) -> Vec<(PointerRecipe, Vec<u64>)> {
+) -> Vec<(RuntimePointerRecipe, Vec<u64>)> {
     let raw = values.to_vec();
     let current = values
         .iter()
-        .map(|&value| PointerRecipe::CurrentDecrypt.decode(decrypt, value))
+        .map(|&value| decode_pointer(RuntimePointerRecipe::CurrentInvocationXe, decrypt, value))
         .collect::<Vec<_>>();
-    let mut decodings = vec![(PointerRecipe::Raw, raw.clone())];
+    let mut decodings = vec![(RuntimePointerRecipe::Raw, raw.clone())];
     if current != raw {
-        decodings.push((PointerRecipe::CurrentDecrypt, current));
+        decodings.push((RuntimePointerRecipe::CurrentInvocationXe, current));
     }
     decodings
 }
@@ -209,17 +208,17 @@ fn pointer_cohort_decodings(
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct OwnershipChainCandidate {
     game_instance_offset: u32,
-    game_instance_recipe: PointerRecipe,
+    game_instance_recipe: RuntimePointerRecipe,
     game_instance_address: u64,
     local_players_field_offset: u32,
     data_member_offset: u32,
-    data_recipe: PointerRecipe,
+    data_recipe: RuntimePointerRecipe,
     count_member_offset: u32,
     capacity_member_offset: u32,
-    element_recipe: PointerRecipe,
+    element_recipe: RuntimePointerRecipe,
     local_player_addresses: Vec<u64>,
     player_controller_offset: u32,
-    player_controller_recipe: PointerRecipe,
+    player_controller_recipe: RuntimePointerRecipe,
     player_controller_addresses: Vec<u64>,
     local_player_count: u32,
 }
@@ -228,12 +227,22 @@ struct OwnershipChainCandidate {
 struct ActorArrayCandidate {
     field_offset: u32,
     data_member_offset: u32,
-    data_recipe: PointerRecipe,
+    data_recipe: RuntimePointerRecipe,
     count_member_offset: u32,
     capacity_member_offset: u32,
-    element_recipe: PointerRecipe,
+    element_recipe: RuntimePointerRecipe,
     count: u32,
     actor_addresses: Vec<u64>,
+    non_null_count: u32,
+    null_count: u32,
+    duplicate_count: u32,
+}
+
+struct WorldActorTraversalCandidate {
+    record: RuntimeDiscoveryRecord,
+    actor_addresses: Vec<u64>,
+    level_member: SdkSelector,
+    container_array: Option<SdkSelector>,
 }
 
 pub fn discover_actor_array_from_world(
@@ -307,13 +316,13 @@ pub fn discover_actor_array_from_world(
     };
     let level_candidates = pointer_decodings(decrypt, raw_level)
         .into_iter()
-        .filter_map(|(_, address)| {
+        .filter_map(|(recipe, address)| {
             is_exact_instance(objects, address, &level_classes)
-                .then_some(address)
-                .filter(|address| retained_outer_chain_is_acyclic(objects, *address))
+                .then_some((recipe, address))
+                .filter(|(_, address)| retained_outer_chain_is_acyclic(objects, *address))
         })
         .collect::<BTreeSet<_>>();
-    let level_address = if level_candidates.len() == 1 {
+    let (current_level_recipe, level_address) = if level_candidates.len() == 1 {
         *level_candidates.first().expect("one level candidate")
     } else {
         let diagnostic = if level_candidates.is_empty() {
@@ -358,7 +367,7 @@ pub fn discover_actor_array_from_world(
             },
         );
     };
-    let mut viable = Vec::<(RuntimeDiscoveryRecord, Vec<u64>, SdkSelector, SdkSelector)>::new();
+    let mut viable = Vec::<WorldActorTraversalCandidate>::new();
     let mut examined = 0u32;
     let mut read_failure = None;
 
@@ -402,11 +411,11 @@ pub fn discover_actor_array_from_world(
                     break;
                 }
             };
-            for (_, candidate) in pointer_decodings(decrypt, raw) {
+            for (recipe, candidate) in pointer_decodings(decrypt, raw) {
                 if is_exact_instance(objects, candidate, &container_classes)
                     && retained_outer_chain_is_acyclic(objects, candidate)
                 {
-                    container_addresses.insert(candidate);
+                    container_addresses.insert((recipe, candidate));
                 }
             }
         }
@@ -416,7 +425,8 @@ pub fn discover_actor_array_from_world(
         if container_addresses.len() != 1 {
             continue;
         }
-        let container_address = *container_addresses.first().expect("one container address");
+        let (level_to_container_recipe, container_address) =
+            *container_addresses.first().expect("one container address");
         let Some(container_aggregate) = snapshot.aggregate(container_identity) else {
             continue;
         };
@@ -472,13 +482,144 @@ pub fn discover_actor_array_from_world(
             } = &mut record.outcome
             {
                 *level_to_container_offset = level_member.offset;
-                viable.push((
+                if let Some(path) = &mut record.path {
+                    path.edges.splice(
+                        0..0,
+                        [
+                            RuntimePathEdge {
+                                source: RuntimePathRole::World,
+                                destination: RuntimePathRole::Level,
+                                location: RuntimePathLocation::MemberOffset(current_level_offset),
+                                pointer_recipe: current_level_recipe,
+                                transition: RuntimeTransitionKind::UObject,
+                            },
+                            RuntimePathEdge {
+                                source: RuntimePathRole::Level,
+                                destination: RuntimePathRole::NativeActorContainer,
+                                location: RuntimePathLocation::MemberOffset(level_member.offset),
+                                pointer_recipe: level_to_container_recipe,
+                                transition: RuntimeTransitionKind::UObject,
+                            },
+                        ],
+                    );
+                }
+                viable.push(WorldActorTraversalCandidate {
                     record,
                     actor_addresses,
-                    selector_for(level_aggregate, level_member),
-                    selector_for(container_aggregate, array_property),
-                ));
+                    level_member: selector_for(level_aggregate, level_member),
+                    container_array: Some(selector_for(container_aggregate, array_property)),
+                });
             }
+        }
+    }
+
+    // A current Level may point to a native heap container that has no
+    // UObject/GObjects identity.  Its Level member remains declaration-backed,
+    // but the pointed-to container is validated through bounded array and
+    // retained non-null Actor semantics instead of class membership.
+    for level_member in &level_aggregate.properties {
+        if !matches!(
+            level_member.normalized_type.boundary,
+            BoundaryKind::Pointer | BoundaryKind::Unknown | BoundaryKind::Collection
+        ) || level_member.size < 8
+            || level_member.size > MAX_ROOT_COMPONENT_STORAGE_SIZE
+            || !level_member.size.is_multiple_of(8)
+        {
+            continue;
+        }
+        for storage_offset in (0..level_member.size).step_by(8) {
+            examined = examined.saturating_add(1);
+            let Some(address) = level_address
+                .checked_add(level_member.offset as u64)
+                .and_then(|address| address.checked_add(storage_offset as u64))
+            else {
+                read_failure = Some("Level-to-native-container member address overflowed".into());
+                break;
+            };
+            let raw = match read_exact(memory, address, 8, "Level-to-native-container pointer") {
+                Ok(bytes) => read_u64(&bytes, 0),
+                Err(error) => {
+                    read_failure = Some(error);
+                    break;
+                }
+            };
+            for (level_to_container_recipe, container_address) in pointer_decodings(decrypt, raw) {
+                if !is_canonical_user_address(container_address) {
+                    continue;
+                }
+                let (mut record, actor_addresses) = discover_actor_array_candidate(
+                    memory,
+                    decrypt,
+                    ActorArrayProbe {
+                        level_address: container_address,
+                        objects,
+                        actor_class_addresses: &actor_classes,
+                        window: CandidateWindow {
+                            start: 0,
+                            end_exclusive: 0x200,
+                            alignment: 8,
+                        },
+                        // A native TArray header is the same 16-byte
+                        // data/count/capacity grammar as a reflected array.
+                        // Do not require an unrelated trailing qword to be
+                        // readable merely because the owner is native.
+                        array_layout_span: 16,
+                        build: snapshot.provenance.build.clone(),
+                        capture_id: snapshot.provenance.capture_id.clone(),
+                    },
+                );
+                examined = examined.saturating_add(record.accounting.examined);
+                if let DiscoveryOutcome::Unique {
+                    value:
+                        RuntimeDiscoveryValue::ActorArrayPath {
+                            level_to_container_offset,
+                            ..
+                        },
+                } = &mut record.outcome
+                {
+                    *level_to_container_offset = level_member.offset.saturating_add(storage_offset);
+                    if let Some(path) = &mut record.path {
+                        path.edges.splice(
+                            0..0,
+                            [
+                                RuntimePathEdge {
+                                    source: RuntimePathRole::World,
+                                    destination: RuntimePathRole::Level,
+                                    location: RuntimePathLocation::MemberOffset(
+                                        current_level_offset,
+                                    ),
+                                    pointer_recipe: current_level_recipe,
+                                    transition: RuntimeTransitionKind::UObject,
+                                },
+                                RuntimePathEdge {
+                                    source: RuntimePathRole::Level,
+                                    destination: RuntimePathRole::NativeActorContainer,
+                                    location: RuntimePathLocation::MemberOffset(
+                                        level_member.offset.saturating_add(storage_offset),
+                                    ),
+                                    pointer_recipe: level_to_container_recipe,
+                                    transition: RuntimeTransitionKind::NativeContainer,
+                                },
+                            ],
+                        );
+                    }
+                    record.anchors.push(SemanticAnchor::RuntimeOwnershipChain {
+                        description: "GWorld exact World -> reflected CurrentLevel -> exact Level -> declaration-backed native heap container -> semantically selected actor-array header".into(),
+                    });
+                    viable.push(WorldActorTraversalCandidate {
+                        record,
+                        actor_addresses,
+                        level_member: selector_for(level_aggregate, level_member),
+                        container_array: None,
+                    });
+                }
+            }
+            if read_failure.is_some() {
+                break;
+            }
+        }
+        if read_failure.is_some() {
+            break;
         }
     }
 
@@ -512,19 +653,27 @@ pub fn discover_actor_array_from_world(
         return discovery;
     }
 
-    let (mut record, actor_addresses, level_member, container_array) =
-        viable.pop().expect("one viable Actor-array path");
+    let WorldActorTraversalCandidate {
+        mut record,
+        actor_addresses,
+        level_member,
+        container_array,
+    } = viable.pop().expect("one viable Actor-array path");
     record.accounting.examined = examined;
     record.anchors.push(SemanticAnchor::RuntimeOwnershipChain {
-        description: "GWorld exact World -> reflected CurrentLevel -> exact Level -> reflected UObject container -> reflected TArray<AActor*>".into(),
+        description: "GWorld exact World -> reflected CurrentLevel -> exact Level -> declaration-backed actor container -> semantically selected TArray<AActor*>".into(),
     });
     record.dependencies = [
         DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
         DiscoveryReference::ExactDeclaration(current_level),
         DiscoveryReference::ExactDeclaration(level_member),
-        DiscoveryReference::ExactDeclaration(container_array),
     ]
     .into_iter()
+    .chain(
+        container_array
+            .into_iter()
+            .map(DiscoveryReference::ExactDeclaration),
+    )
     .map(|discovery| DiscoveryDependency {
         discovery,
         build: snapshot.provenance.build.clone(),
@@ -1135,6 +1284,51 @@ fn component_transform_discovery(
         },
     };
     let record = |id| {
+        let path = projected_outcome
+            .value()
+            .and_then(|value| match (id, value) {
+                (
+                    RuntimeOffsetId::ComponentToWorld,
+                    RuntimeDiscoveryValue::TransformField {
+                        transform_offset, ..
+                    },
+                ) => Some(RuntimePathRecipe {
+                    edges: vec![RuntimePathEdge {
+                        source: RuntimePathRole::SceneComponent,
+                        destination: RuntimePathRole::ComponentTransform,
+                        location: RuntimePathLocation::MemberOffset(*transform_offset),
+                        pointer_recipe: RuntimePointerRecipe::Raw,
+                        transition: RuntimeTransitionKind::Inline,
+                    }],
+                    array: None,
+                }),
+                (
+                    RuntimeOffsetId::RootComponentTranslation,
+                    RuntimeDiscoveryValue::TransformField {
+                        transform_offset,
+                        translation_member_offset,
+                    },
+                ) => Some(RuntimePathRecipe {
+                    edges: vec![
+                        RuntimePathEdge {
+                            source: RuntimePathRole::SceneComponent,
+                            destination: RuntimePathRole::ComponentTransform,
+                            location: RuntimePathLocation::MemberOffset(*transform_offset),
+                            pointer_recipe: RuntimePointerRecipe::Raw,
+                            transition: RuntimeTransitionKind::Inline,
+                        },
+                        RuntimePathEdge {
+                            source: RuntimePathRole::ComponentTransform,
+                            destination: RuntimePathRole::RootComponentTranslation,
+                            location: RuntimePathLocation::MemberOffset(*translation_member_offset),
+                            pointer_recipe: RuntimePointerRecipe::Raw,
+                            transition: RuntimeTransitionKind::Inline,
+                        },
+                    ],
+                    array: None,
+                }),
+                _ => None,
+            });
         RuntimeDiscoveryRecord {
         id,
         outcome: projected_outcome.clone(),
@@ -1155,6 +1349,7 @@ fn component_transform_discovery(
         ],
         validations: validations.clone(),
         dependencies: Vec::new(),
+        path,
     }
     };
     ComponentTransformDiscovery {
@@ -1774,6 +1969,19 @@ fn component_velocity_record(
             ]
         },
     );
+    let path = outcome.value().and_then(|value| match value {
+        RuntimeDiscoveryValue::MemberOffset { offset } => Some(RuntimePathRecipe {
+            edges: vec![RuntimePathEdge {
+                source: RuntimePathRole::SceneComponent,
+                destination: RuntimePathRole::ComponentVelocity,
+                location: RuntimePathLocation::MemberOffset(*offset),
+                pointer_recipe: RuntimePointerRecipe::Raw,
+                transition: RuntimeTransitionKind::Inline,
+            }],
+            array: None,
+        }),
+        _ => None,
+    });
     RuntimeDiscoveryRecord {
         id: RuntimeOffsetId::ComponentVelocity,
         outcome,
@@ -1797,6 +2005,7 @@ fn component_velocity_record(
         ],
         validations,
         dependencies: Vec::new(),
+        path,
     }
 }
 
@@ -2369,15 +2578,70 @@ fn ownership_discovery(
             diagnostic: "ownership discovery produced inconsistent internal candidate state".into(),
         },
     };
-    let record = |id| RuntimeDiscoveryRecord {
-        id,
-        outcome: outcome_for(id),
-        build: probe.build.clone(),
-        capture_id: probe.capture_id.clone(),
-        accounting,
-        anchors: anchors(ownership_class_name(id)),
-        validations: common_validations.clone(),
-        dependencies: Vec::new(),
+    let record = |id| {
+        let path = if accepted == 1 {
+            let candidate = candidates
+                .first()
+                .expect("one accepted ownership candidate");
+            match id {
+                RuntimeOffsetId::GameInstance => Some(RuntimePathRecipe {
+                    edges: vec![RuntimePathEdge {
+                        source: RuntimePathRole::World,
+                        destination: RuntimePathRole::GameInstance,
+                        location: RuntimePathLocation::MemberOffset(candidate.game_instance_offset),
+                        pointer_recipe: candidate.game_instance_recipe,
+                        transition: RuntimeTransitionKind::UObject,
+                    }],
+                    array: None,
+                }),
+                RuntimeOffsetId::LocalPlayers => Some(RuntimePathRecipe {
+                    edges: vec![RuntimePathEdge {
+                        source: RuntimePathRole::GameInstance,
+                        destination: RuntimePathRole::LocalPlayers,
+                        location: RuntimePathLocation::MemberOffset(
+                            candidate.local_players_field_offset,
+                        ),
+                        pointer_recipe: candidate.data_recipe,
+                        transition: RuntimeTransitionKind::Array,
+                    }],
+                    array: Some(RuntimeArrayGeometry {
+                        owner: RuntimeArrayOwner::UObject,
+                        field_offset: candidate.local_players_field_offset,
+                        data_member_offset: candidate.data_member_offset,
+                        count_member_offset: candidate.count_member_offset,
+                        capacity_member_offset: candidate.capacity_member_offset,
+                        data_recipe: candidate.data_recipe,
+                        element_recipe: candidate.element_recipe,
+                    }),
+                }),
+                RuntimeOffsetId::PlayerController => Some(RuntimePathRecipe {
+                    edges: vec![RuntimePathEdge {
+                        source: RuntimePathRole::LocalPlayer,
+                        destination: RuntimePathRole::PlayerController,
+                        location: RuntimePathLocation::MemberOffset(
+                            candidate.player_controller_offset,
+                        ),
+                        pointer_recipe: candidate.player_controller_recipe,
+                        transition: RuntimeTransitionKind::UObject,
+                    }],
+                    array: None,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        RuntimeDiscoveryRecord {
+            id,
+            outcome: outcome_for(id),
+            build: probe.build.clone(),
+            capture_id: probe.capture_id.clone(),
+            accounting,
+            anchors: anchors(ownership_class_name(id)),
+            validations: common_validations.clone(),
+            dependencies: Vec::new(),
+            path,
+        }
     };
     WorldOwnershipDiscovery {
         game_instance: record(RuntimeOffsetId::GameInstance),
@@ -2686,6 +2950,7 @@ fn unresolved_actor_array(
         }],
         validations: Vec::new(),
         dependencies: Vec::new(),
+        path: None,
     }
 }
 
@@ -2716,6 +2981,8 @@ fn discover_actor_array_candidate(
     let mut examined = 0u32;
     let mut viable_layouts = BTreeSet::new();
     let mut read_failure = None;
+    let mut readable_headers = 0u32;
+    let mut unreadable_headers = 0u32;
     let window_supported = probe.window.start < probe.window.end_exclusive
         && probe.window.alignment.is_power_of_two()
         && probe.window.alignment >= 8
@@ -2744,19 +3011,24 @@ fn discover_actor_array_candidate(
                 .min(probe.window.end_exclusive - offset)
                 & !7;
             let header_size = layout_span as usize;
-            let header = match memory.read_bytes(header_address, header_size) {
-                Ok(header) if header.len() == header_size => header,
-                Ok(header) => {
-                    read_failure = Some(format!(
-                        "actor-array layout window at offset 0x{offset:X} returned {} of {header_size} bytes",
-                        header.len(),
-                    ));
-                    break;
+            let header = match read_candidate_exact(
+                memory,
+                header_address,
+                header_size,
+                &format!("actor-array header at member offset 0x{offset:X}"),
+            ) {
+                Ok(Some(header)) => {
+                    readable_headers = readable_headers.saturating_add(1);
+                    header
+                }
+                // An unreadable candidate region is not authority and does
+                // not poison unrelated bounded native-header candidates.
+                Ok(None) => {
+                    unreadable_headers = unreadable_headers.saturating_add(1);
+                    continue;
                 }
                 Err(error) => {
-                    read_failure = Some(format!(
-                        "actor-array header read failed at offset 0x{offset:X}: {error:#}"
-                    ));
+                    read_failure = Some(error);
                     break;
                 }
             };
@@ -2803,13 +3075,36 @@ fn discover_actor_array_candidate(
                         pointer_cohort_decodings(decrypt, &raw_elements)
                     {
                         examined = examined.saturating_add(1);
-                        let all_are_captured_actors = pointers.iter().all(|pointer| {
-                            is_canonical_user_address(*pointer)
-                                && probe.objects.get(*pointer).is_some_and(|object| {
+                        let mut actors = Vec::new();
+                        let mut null_count = 0u32;
+                        let mut identities = BTreeSet::new();
+                        let mut valid = true;
+                        for pointer in pointers {
+                            if pointer == 0 {
+                                null_count = null_count.saturating_add(1);
+                                continue;
+                            }
+                            if !is_canonical_user_address(pointer)
+                                || !probe.objects.get(pointer).is_some_and(|object| {
                                     probe.actor_class_addresses.contains(&object.class_ptr)
                                 })
-                        });
-                        if all_are_captured_actors {
+                            {
+                                valid = false;
+                                break;
+                            }
+                            identities.insert(pointer);
+                            actors.push(pointer);
+                        }
+                        let non_null_count = u32::try_from(actors.len()).unwrap_or(u32::MAX);
+                        // Tombstones and duplicated actor pointers are normal
+                        // container states.  Keep them visible and bounded,
+                        // while every non-null entry still has to close to an
+                        // exact retained Actor class identity.
+                        let tombstones_are_bounded = null_count <= count.saturating_mul(3) / 4;
+                        if valid && non_null_count > 0 && tombstones_are_bounded {
+                            let duplicate_count = non_null_count.saturating_sub(
+                                u32::try_from(identities.len()).unwrap_or(u32::MAX),
+                            );
                             viable_layouts.insert(ActorArrayCandidate {
                                 field_offset: offset,
                                 data_member_offset,
@@ -2818,7 +3113,10 @@ fn discover_actor_array_candidate(
                                 capacity_member_offset,
                                 element_recipe,
                                 count,
-                                actor_addresses: pointers,
+                                actor_addresses: actors,
+                                non_null_count,
+                                null_count,
+                                duplicate_count,
                             });
                         }
                     }
@@ -2855,6 +3153,16 @@ fn discover_actor_array_candidate(
         )
     } else if let Some(diagnostic) = read_failure {
         (DiscoveryOutcome::ReadFailed { diagnostic }, 0, Vec::new())
+    } else if viable_layouts.is_empty() && readable_headers == 0 && unreadable_headers > 0 {
+        (
+            DiscoveryOutcome::ReadFailed {
+                diagnostic: format!(
+                    "no actor-array header candidate was readable across {unreadable_headers} bounded header reads"
+                ),
+            },
+            0,
+            Vec::new(),
+        )
     } else if viable_layouts.is_empty() {
         (
             DiscoveryOutcome::Missing {
@@ -2928,9 +3236,12 @@ fn discover_actor_array_candidate(
                 },
                 ValidationEvidence {
                     predicate: ValidationPredicate::ExactClassMembership,
-                    sample_count: candidate.count,
-                    passed_count: candidate.count,
-                    detail: "every selected TArray element decodes through one current-invocation recipe to a retained object whose exact captured class identity belongs to the Actor class set".into(),
+                    sample_count: candidate.non_null_count,
+                    passed_count: candidate.non_null_count,
+                    detail: format!(
+                        "every non-null selected TArray element decodes through one current-invocation recipe to a retained exact Actor class identity; {} bounded tombstones and {} duplicate non-null entries remain explicit container accounting",
+                        candidate.null_count, candidate.duplicate_count,
+                    ),
                 },
             ],
         )
@@ -2939,8 +3250,37 @@ fn discover_actor_array_candidate(
     let actor_addresses = viable_layouts
         .first()
         .filter(|_| accepted == 1)
-        .map(|candidate| candidate.actor_addresses.clone())
+        .map(|candidate| {
+            candidate
+                .actor_addresses
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
         .unwrap_or_default();
+    let path = viable_layouts
+        .first()
+        .filter(|_| accepted == 1)
+        .map(|candidate| RuntimePathRecipe {
+            edges: vec![RuntimePathEdge {
+                source: RuntimePathRole::NativeActorContainer,
+                destination: RuntimePathRole::ActorArray,
+                location: RuntimePathLocation::MemberOffset(candidate.field_offset),
+                pointer_recipe: candidate.data_recipe,
+                transition: RuntimeTransitionKind::Array,
+            }],
+            array: Some(RuntimeArrayGeometry {
+                owner: RuntimeArrayOwner::NativeContainer,
+                field_offset: candidate.field_offset,
+                data_member_offset: candidate.data_member_offset,
+                count_member_offset: candidate.count_member_offset,
+                capacity_member_offset: candidate.capacity_member_offset,
+                data_recipe: candidate.data_recipe,
+                element_recipe: candidate.element_recipe,
+            }),
+        });
     (RuntimeDiscoveryRecord {
         id: RuntimeOffsetId::ActorsArray,
         outcome,
@@ -2956,11 +3296,12 @@ fn discover_actor_array_candidate(
                 full_name: "/Script/Engine.Actor".into(),
             },
             SemanticAnchor::RuntimeValueInvariant {
-                description: "bounded ULevel member is a TArray whose elements resolve through the retained GObjects Walk to exact Actor-class identities".into(),
+                description: "bounded native-container TArray permits explicitly bounded tombstones and duplicates while every non-null element resolves through the retained GObjects Walk to an exact Actor-class identity".into(),
             },
         ],
         validations,
         dependencies: Vec::new(),
+        path,
     }, actor_addresses)
 }
 
@@ -3595,6 +3936,43 @@ mod tests {
     }
 
     #[test]
+    fn actor_array_keeps_bounded_tombstones_and_duplicates_visible_without_weakening_identity() {
+        let (mut memory, objects, actor_classes, level) = actor_fixture(0x20);
+        let array_data = 0x1_5000;
+        memory.write_u32(level + 0x28, 4);
+        memory.write_u32(level + 0x2c, 4);
+        memory.write_u64(array_data, 0x1_3000);
+        memory.write_u64(array_data + 8, 0);
+        memory.write_u64(array_data + 16, 0x1_3000);
+        memory.write_u64(array_data + 24, 0x1_4000);
+        let (build, capture_id) = provenance();
+
+        let (record, actors) = discover_actor_array_candidate(
+            &memory,
+            &IdentityDecrypt,
+            ActorArrayProbe {
+                level_address: level,
+                objects: &objects,
+                actor_class_addresses: &actor_classes,
+                window: CandidateWindow {
+                    start: 0x20,
+                    end_exclusive: 0x30,
+                    alignment: 8,
+                },
+                array_layout_span: 16,
+                build,
+                capture_id,
+            },
+        );
+
+        assert!(matches!(record.outcome, DiscoveryOutcome::Unique { .. }));
+        assert_eq!(actors, vec![0x1_3000, 0x1_4000]);
+        let detail = &record.validations[2].detail;
+        assert!(detail.contains("1 bounded tombstones"));
+        assert!(detail.contains("1 duplicate"));
+    }
+
+    #[test]
     fn actor_array_discovers_encrypted_data_with_raw_actor_elements() {
         let (mut memory, objects, actor_classes, level) = actor_fixture(0x38);
         memory.write_u64(level + 0x38, encrypt_test_pointer(0x1_5000));
@@ -4027,6 +4405,125 @@ mod tests {
         );
         assert_eq!(discovery.actor_addresses, vec![actor_a.addr, actor_b.addr]);
         assert_eq!(discovery.record.dependencies.len(), 4);
+    }
+
+    #[test]
+    fn native_actor_container_path_does_not_require_gobjects_membership() {
+        let package = object(0x1_0000, 0, "/Script/Engine");
+        let class_object = |addr, name| ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(addr, 0, name)
+        };
+        let world_class = class_object(0x1_1000, "World");
+        let level_class = class_object(0x1_2000, "Level");
+        let actor_class = class_object(0x1_3000, "Actor");
+        let derived_actor_class = class_object(0x1_4000, "FixtureActor");
+        let world = object(0x2_0000, world_class.addr, "FixtureWorld");
+        let level = object(0x2_1000, level_class.addr, "FixtureLevel");
+        let actor_a = object(0x2_2000, derived_actor_class.addr, "ActorA");
+        let actor_b = object(0x2_3000, derived_actor_class.addr, "ActorB");
+        let objects = ObjectSnapshot::from_objects(vec![
+            package,
+            world_class,
+            level_class,
+            actor_class,
+            derived_actor_class,
+            world.clone(),
+            level.clone(),
+            actor_a.clone(),
+            actor_b.clone(),
+        ]);
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate(
+                            "World",
+                            "UWorld",
+                            None,
+                            0x20,
+                            0x80,
+                            vec![property("CurrentLevel", 0x28)],
+                        ),
+                        aggregate(
+                            "Level",
+                            "ULevel",
+                            None,
+                            0x20,
+                            0x80,
+                            vec![typed_property(
+                                "NativeActorContainer",
+                                "void*",
+                                0x40,
+                                8,
+                                BoundaryKind::Pointer,
+                                None,
+                            )],
+                        ),
+                        aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                        aggregate(
+                            "FixtureActor",
+                            "AFixtureActor",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                    ],
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+        };
+        let native_container = 0x3_8000;
+        assert!(objects.get(native_container).is_none());
+        let mut memory = FakeMemory::new();
+        memory.write_u64(world.addr + 0x28, level.addr);
+        memory.write(level.addr + 0x20, &[0; 0x60]);
+        memory.write_u64(level.addr + 0x40, native_container);
+        memory.write(native_container + 0x20, &[0; 24]);
+        memory.write_u64(native_container + 0x20, 0x4_0000);
+        memory.write_u32(native_container + 0x28, 2);
+        memory.write_u32(native_container + 0x2c, 2);
+        memory.write_u64(0x4_0000, actor_a.addr);
+        memory.write_u64(0x4_0008, actor_b.addr);
+
+        let discovery = discover_actor_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+        );
+
+        assert_eq!(
+            discovery.record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0x40,
+                array_field_offset: 0x20,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(discovery.actor_addresses, vec![actor_a.addr, actor_b.addr]);
+        let path = discovery.record.path.as_ref().unwrap();
+        assert_eq!(path.edges.len(), 3);
+        assert_eq!(
+            path.edges[1].transition,
+            RuntimeTransitionKind::NativeContainer
+        );
+        assert_eq!(
+            path.array.as_ref().unwrap().owner,
+            RuntimeArrayOwner::NativeContainer
+        );
+        assert_eq!(discovery.record.dependencies.len(), 3);
     }
 
     #[test]

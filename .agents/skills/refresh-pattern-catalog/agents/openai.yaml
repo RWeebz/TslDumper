@@ -1,0 +1,4 @@
+interface:
+  display_name: "Refresh Pattern Catalog"
+  short_description: "Recover and verify TslGame AOB signatures"
+  default_prompt: "Use $refresh-pattern-catalog to recover and verify a stale Pattern Catalog entry for the attached TslGame build."

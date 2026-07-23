@@ -8,10 +8,13 @@
 
 ## Result
 
-The current production executable supports two useful pattern shapes:
+The current production executable supports three useful pattern shapes:
 
-1. a guarded keyed-call shape that finds current `XeDecrypt` consumers; and
-2. an `UnrealNames.cpp` consumer shape that leads to the `GNames` accessor.
+1. a unique UObject-index consumer that resolves the current `XeDecrypt`
+   routine-storage slot;
+2. a broad guarded keyed-call shape that remains useful for enumerating
+   `XeDecrypt` aliases during research; and
+3. an `UnrealNames.cpp` consumer shape that leads to the `GNames` accessor.
 
 Neither raw pattern is unique. That is expected. The production-safe result comes
 from decoding every match into typed candidates, canonicalizing aliases, and
@@ -20,6 +23,9 @@ catalog contract in [ADR 0010](../adr/0010-pattern-assisted-bootstrap-discovery.
 
 For this build:
 
+- the function-level `XeDecrypt` consumer matches exactly once in Cheat Engine
+  and exactly once in Ghidra, and its RIP-relative load at match offset `0x52`
+  resolves the confirmed storage research anchor;
 - the guarded keyed-call shape produces 2,647 live raw matches, but the observed
   routine slots used by the relevant bootstrap paths resolve to one normalized
   inverse routine pair;
@@ -81,9 +87,52 @@ That result is useful negative evidence: the byte sequence recognizes a common
 indirect call idiom, not `XeDecrypt` identity. Match count, scan order, and the
 last match cannot be semantic evidence.
 
-### Proposed pattern shape
+### Accepted current-build code locator
 
-A catalog candidate for the current compiler shape is:
+The promoted Pattern Catalog locator is the complete UObject internal-index
+consumer surrounding the indirect XeDecrypt call:
+
+```yaml
+id: tslgame-xedecrypt-uobject-index-consumer-v2
+target: xe_decrypt
+aob: "48 89 5C 24 08 57 48 83 EC 30 48 8B F9 84 D2 0F 85 ?? ?? ?? ?? 8B 51 20 81 F2 ?? ?? ?? ?? 8B C2 8B DA C1 E8 ?? 25 ?? ?? ?? ?? C1 E2 ?? 0B C2 C1 CB ?? 35 ?? ?? ?? ?? 33 D8 3B 1D ?? ?? ?? ?? 7D ?? 48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0"
+decoder: xe_decrypt_storage_v1
+max_matches: 4
+```
+
+Cheat Engine found one live module match at RVA `0x335454`. Ghidra independently
+found one static match at the same RVA. Static and live bytes agreed. The
+`mov rax, [rip+disp32]` at match offset `0x52` ends at offset `0x59` and resolves
+storage RVA `0x1047DA28` in this observed build.
+
+The RVA is a research anchor only. Production obtains the storage candidate by
+decoding the matched RIP-relative instruction, then checks readability, the
+routine prefix and ABI, bounded executable extent, keyed variants, and live
+semantics. One raw match therefore narrows enumeration but does not itself
+authorize the routine.
+
+The signature wildcards branch displacements, RIP-relative displacements, the
+consumer key, and the build-specific integer transform constants. It retains
+the function prologue, register flow, transform instruction shapes, guard,
+indirect call, and result retention that classify this specific consumer.
+
+### Rejected repeated data-table locator
+
+The supplied data signature begins at storage-table RVA `0x1047DA18`. Its first
+wildcarded pointer is at match offset `+0x08`, its second is at `+0x10`, and the
+second pointer corresponds to the `0x1047DA28` research anchor. A long zero-filled
+region is followed by a repeated byte/ASCII lookup tail.
+
+Cheat Engine found **59** matches for the complete supplied data form and
+**297** matches for the distinctive tail alone. The generator could not produce
+a unique data AOB. Selecting one of those matches would require a match index,
+known RVA, or pointer value, all of which are forbidden production authority.
+Keep this pattern as navigation and negative evidence only.
+
+### Rejected broad consumer shape
+
+The earlier guarded consumer shape remains useful for enumerating research
+aliases but is not selective enough for the production catalog:
 
 ```yaml
 id: tslgame.xedecrypt.guarded-keyed-call.v1
@@ -132,9 +181,19 @@ consumer key because future bodies may use it. The existing runtime declares
 that ABI as `extern "system" fn(u32, u64) -> u64`; see
 [`src/decrypt.rs`](../../src/decrypt.rs#L8-L35).
 
+The current attachment exposes equivalent adjacent keyed storage pairs at both
+the `.DA20/.DA28` and `.DE20/.DE28` aliases. Recipe construction therefore
+canonicalizes those pairs by their ordered live routine entry points and keyed
+ABI before counting distinct identities. It retains the lowest storage tuple as
+the deterministic invocation-local representative. A regression fixture proves
+that equivalent pairs collapse while pairs resolving different routine entries
+remain ambiguous and fail closed.
+
 ### Closed decoder output
 
-`xedecrypt_guarded_keyed_call_v1` should return only a typed candidate containing:
+`xe_decrypt_storage_v1` enumerates the RIP-relative targets decoded from the
+accepted code site. The owning live validator must reduce those targets to a
+typed candidate containing:
 
 - guard address and the decoded branch/fallback relationship;
 - the invocation-local consumer key;
@@ -327,20 +386,21 @@ For each complete candidate, the live validator should require:
 Two raw matches that decode to the same complete recipe are aliases. Two distinct
 complete recipes that both validate are an ambiguity and must fail closed.
 
-## Promotion readiness and open work
+## Promotion status and open work
 
-The evidence is sufficient to implement both closed decoders and fixture tests.
-It is not yet sufficient to paste literal production values into a catalog.
+The unique XeDecrypt code locator is promoted into the current Pattern Catalog
+without persisting its decoded RVA. GNames and the other target families retain
+their own existing promotion state.
 
-Before promotion:
+Remaining hardening work:
 
-- add byte fixtures for both `GNames` sites and several differently keyed
-  `XeDecrypt` consumers;
+- retain byte fixtures for the accepted XeDecrypt consumer, both `GNames` sites,
+  and differently keyed research consumers;
 - add negative fixtures for malformed final `mov`, wrong argument registers,
   unbounded routines, field overlap, wrong chunk arithmetic, and incomplete root
   chains;
-- make canonicalization explicit so storage aliases and duplicate consumer sites
-  do not become multiple candidates;
+- preserve semantic canonicalization so storage aliases and duplicate consumer
+  sites do not become multiple candidates;
 - ensure runtime outcomes distinguish no match, decoder rejection, semantic
   rejection, ambiguity, and success; and
 - revisit the current single-`routine_storage_rva` representation so it cannot
@@ -370,6 +430,10 @@ The following read-only observations produced this note:
 - Cheat Engine v12, attached read-only to the current `TslGame.exe`, supplied the
   live pattern counts, routine bytes, root-chain values, decoded root fields,
   chunk-table population, and initial name samples.
+- Cheat Engine and Ghidra independently confirmed the promoted XeDecrypt
+  function-level locator at RVA `0x335454`, and Cheat Engine established the 59
+  complete-table and 297 tail-only match counts that disqualify the supplied
+  data locator.
 
 These observations may be retained as test fixtures tied to the PE hash. They
 must be re-derived for another build.

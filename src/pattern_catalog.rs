@@ -1,0 +1,993 @@
+//! Closed, validated Pattern Catalog input for the narrow current-invocation
+//! bootstrap and GWorld pattern exception.
+//!
+//! The catalog deliberately describes only *where to enumerate instruction
+//! candidates* and which reviewed Rust decoder to invoke.  It cannot carry a
+//! selected address, layout, key, transform, or fallback value; those facts
+//! must still be accepted from live semantic evidence by the owning detector.
+
+use crate::bootstrap::{CapturedModule, DecodedCandidateCatalog};
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::Path;
+
+pub const PATTERN_CATALOG_SCHEMA_VERSION: u32 = 1;
+const MAX_CATALOG_ENTRIES: usize = 64;
+const MAX_AOB_BYTES: usize = 512;
+const MAX_PATTERN_MATCHES: u32 = 8_192;
+
+/// Review-draft candidates copied only from the repository's bounded research
+/// and already-supported instruction families.  This intentionally omits
+/// GObjects, UObjectLayout, and ReflectionLayout: the research records semantic
+/// evidence for those families, but no reviewed current-build AOB grammar that
+/// can honestly be promoted into a production catalog.
+const RESEARCH_SEED_DRAFT: &str = r#"# Research-seeded Pattern Catalog review draft.
+#
+# This file is intentionally incomplete. Add reviewed g_objects,
+# u_object_layout, and reflection_layout entries before using it for capture.
+# Pattern entries may enumerate code sites only; never add resolved addresses,
+# layouts, transforms, match ordering, or fallback values.
+schema_version: 1
+patterns:
+  - id: tslgame-xedecrypt-uobject-index-consumer-v2
+    target: xe_decrypt
+    aob: "48 89 5C 24 08 57 48 83 EC 30 48 8B F9 84 D2 0F 85 ?? ?? ?? ?? 8B 51 20 81 F2 ?? ?? ?? ?? 8B C2 8B DA C1 E8 ?? 25 ?? ?? ?? ?? C1 E2 ?? 0B C2 C1 CB ?? 35 ?? ?? ?? ?? 33 D8 3B 1D ?? ?? ?? ?? 7D ?? 48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0"
+    decoder: xe_decrypt_storage_v1
+    max_matches: 4
+  - id: tslgame-gnames-unreal-names-accessor-v1
+    target: g_names
+    aob: "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??"
+    decoder: g_names_storage_v1
+    max_matches: 8
+  - id: tslgame-gworld-direct-store-v1
+    target: g_world
+    aob: "48 89 05 ?? ?? ?? ?? 48 83 C4 28 C3 C7 44 24 ?? ?? ?? ?? ?? C7 44 24 ?? ?? ?? ?? ?? 48 8B 44 24 ?? 48 89 05 ?? ?? ?? ?? 48 83 C4 28 C3"
+    decoder: g_world_direct_store_v1
+    max_matches: 64
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternTargetKind {
+    XeDecrypt,
+    GNames,
+    GObjects,
+    UObjectLayout,
+    ReflectionLayout,
+    GWorld,
+}
+
+impl PatternTargetKind {
+    pub const ALL: [Self; 6] = [
+        Self::XeDecrypt,
+        Self::GNames,
+        Self::GObjects,
+        Self::UObjectLayout,
+        Self::ReflectionLayout,
+        Self::GWorld,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XeDecrypt => "xe_decrypt",
+            Self::GNames => "g_names",
+            Self::GObjects => "g_objects",
+            Self::UObjectLayout => "u_object_layout",
+            Self::ReflectionLayout => "reflection_layout",
+            Self::GWorld => "g_world",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternDecoderKind {
+    /// Decodes a RIP-relative XeDecrypt routine-storage reference, then lets
+    /// the bootstrap validator establish the routine ABI and keyed pair.
+    XeDecryptStorageV1,
+    /// Decodes GNames consumer/accessor storage references.  Registry shape
+    /// and all recipes remain live semantic validation work.
+    GNamesStorageV1,
+    /// Decodes GObjects storage references.  Item/count recipes remain typed
+    /// candidate facts validated before the complete walk.
+    GObjectsStorageV1,
+    /// Preserves a code site for the reviewed UObject tuple decoder.
+    UObjectLayoutV1,
+    /// Preserves a code site for the reviewed reflection-layout decoder.
+    ReflectionLayoutV1,
+    /// Decodes RIP-relative direct-store targets for GWorld enumeration.
+    GWorldDirectStoreV1,
+}
+
+impl PatternDecoderKind {
+    fn supports(self, target: PatternTargetKind) -> bool {
+        matches!(
+            (self, target),
+            (Self::XeDecryptStorageV1, PatternTargetKind::XeDecrypt)
+                | (Self::GNamesStorageV1, PatternTargetKind::GNames)
+                | (Self::GObjectsStorageV1, PatternTargetKind::GObjects)
+                | (Self::UObjectLayoutV1, PatternTargetKind::UObjectLayout)
+                | (
+                    Self::ReflectionLayoutV1,
+                    PatternTargetKind::ReflectionLayout
+                )
+                | (Self::GWorldDirectStoreV1, PatternTargetKind::GWorld)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatternEntry {
+    /// Stable policy identity, never an accepted current-build value.
+    pub id: String,
+    pub target: PatternTargetKind,
+    pub aob: String,
+    pub decoder: PatternDecoderKind,
+    /// A bounded upper limit on raw AOB sites for this family.  The limit
+    /// prevents a malformed catalog from turning a capture into an unbounded
+    /// scan while never ranking or selecting candidates.
+    pub max_matches: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatternCatalog {
+    pub schema_version: u32,
+    pub patterns: Vec<PatternEntry>,
+}
+
+/// A catalog that has passed every structural check.  The tuple field makes it
+/// impossible for production capture to accidentally receive a partially
+/// parsed or unvalidated catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedPatternCatalog(PatternCatalog);
+
+/// Structurally valid catalog text initialized from repository research.  A
+/// draft is not promoted to capture authority merely by being generated; the
+/// missing-family list remains explicit until a human adds reviewed entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchCatalogDraft {
+    catalog: ValidatedPatternCatalog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedCatalogEntry {
+    pub id: String,
+    pub target: PatternTargetKind,
+    pub decoder: PatternDecoderKind,
+    pub decoded: DecodedCandidateCatalog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPatternCatalog {
+    entries: Vec<DecodedCatalogEntry>,
+}
+
+#[derive(Default)]
+struct PatternEntryBuilder {
+    id: Option<String>,
+    target: Option<PatternTargetKind>,
+    aob: Option<String>,
+    decoder: Option<PatternDecoderKind>,
+    max_matches: Option<u32>,
+}
+
+impl PatternEntryBuilder {
+    fn set(&mut self, line: usize, key: &str, value: &str) -> anyhow::Result<()> {
+        match key {
+            "id" if self.id.is_none() => self.id = Some(parse_scalar(value, line)?),
+            "target" if self.target.is_none() => {
+                self.target =
+                    Some(parse_target(&parse_scalar(value, line)?).with_context(|| {
+                        format!("Pattern Catalog line {line} has an unknown target kind")
+                    })?)
+            }
+            "aob" if self.aob.is_none() => self.aob = Some(parse_scalar(value, line)?),
+            "decoder" if self.decoder.is_none() => {
+                self.decoder =
+                    Some(parse_decoder(&parse_scalar(value, line)?).with_context(|| {
+                        format!("Pattern Catalog line {line} has an unknown decoder kind")
+                    })?)
+            }
+            "max_matches" if self.max_matches.is_none() => {
+                let value = parse_scalar(value, line)?;
+                self.max_matches = Some(value.parse::<u32>().with_context(|| {
+                    format!("Pattern Catalog line {line} max_matches must be a decimal u32")
+                })?)
+            }
+            "id" | "target" | "aob" | "decoder" | "max_matches" => {
+                anyhow::bail!("Pattern Catalog line {line} repeats entry field '{key}'")
+            }
+            _ => anyhow::bail!(
+                "Pattern Catalog line {line} contains unknown entry field '{key}'; resolved values, scripts, and fallback fields are not allowed"
+            ),
+        }
+        Ok(())
+    }
+
+    fn finish(self, line: usize) -> anyhow::Result<PatternEntry> {
+        Ok(PatternEntry {
+            id: self.id.with_context(|| {
+                format!("Pattern Catalog entry ending at line {line} is missing id")
+            })?,
+            target: self.target.with_context(|| {
+                format!("Pattern Catalog entry ending at line {line} is missing target")
+            })?,
+            aob: self.aob.with_context(|| {
+                format!("Pattern Catalog entry ending at line {line} is missing aob")
+            })?,
+            decoder: self.decoder.with_context(|| {
+                format!("Pattern Catalog entry ending at line {line} is missing decoder")
+            })?,
+            max_matches: self.max_matches.with_context(|| {
+                format!("Pattern Catalog entry ending at line {line} is missing max_matches")
+            })?,
+        })
+    }
+}
+
+/// Parse the intentionally tiny YAML surface accepted by this closed schema.
+/// Bringing in a general YAML evaluator would allow features the catalog does
+/// not need (tags, aliases, nested values, executable-looking objects), so the
+/// loader accepts only scalar root fields and scalar list-entry fields.
+fn parse_closed_yaml(source: &str) -> anyhow::Result<PatternCatalog> {
+    let mut schema_version = None;
+    let mut patterns_declared = false;
+    let mut patterns = Vec::new();
+    let mut current: Option<PatternEntryBuilder> = None;
+    let mut last_line = 0usize;
+
+    for (line, indent, content) in yaml_lines(source)? {
+        last_line = line;
+        if indent == 0 {
+            if let Some(entry) = current.take() {
+                patterns.push(entry.finish(line.saturating_sub(1))?);
+            }
+            let (key, value) = yaml_key_value(&content, line)?;
+            match key {
+                "schema_version" if schema_version.is_none() => {
+                    let value = parse_scalar(value, line)?;
+                    schema_version = Some(value.parse::<u32>().with_context(|| {
+                        format!("Pattern Catalog line {line} schema_version must be a decimal u32")
+                    })?);
+                }
+                "patterns" if !patterns_declared => {
+                    if !value.trim().is_empty() {
+                        anyhow::bail!(
+                            "Pattern Catalog line {line} patterns must be a block list, not an inline value"
+                        );
+                    }
+                    patterns_declared = true;
+                }
+                "schema_version" | "patterns" => {
+                    anyhow::bail!("Pattern Catalog line {line} repeats root field '{key}'")
+                }
+                _ => {
+                    anyhow::bail!("Pattern Catalog line {line} contains unknown root field '{key}'")
+                }
+            }
+            continue;
+        }
+
+        if !patterns_declared {
+            anyhow::bail!(
+                "Pattern Catalog line {line} defines an entry before the patterns root field"
+            );
+        }
+        if let Some(rest) = content.strip_prefix("- ") {
+            if indent != 2 {
+                anyhow::bail!(
+                    "Pattern Catalog line {line} list entries must use two-space indentation"
+                );
+            }
+            if let Some(entry) = current.take() {
+                patterns.push(entry.finish(line.saturating_sub(1))?);
+            }
+            let (key, value) = yaml_key_value(rest, line)?;
+            let mut entry = PatternEntryBuilder::default();
+            entry.set(line, key, value)?;
+            current = Some(entry);
+            continue;
+        }
+        if indent != 4 {
+            anyhow::bail!(
+                "Pattern Catalog line {line} entry fields must use four-space indentation"
+            );
+        }
+        let (key, value) = yaml_key_value(&content, line)?;
+        current
+            .as_mut()
+            .context("Pattern Catalog entry field appeared before a list item")?
+            .set(line, key, value)?;
+    }
+    if let Some(entry) = current {
+        patterns.push(entry.finish(last_line)?);
+    }
+    let schema_version = schema_version.context("Pattern Catalog is missing schema_version")?;
+    if !patterns_declared {
+        anyhow::bail!("Pattern Catalog is missing patterns");
+    }
+    Ok(PatternCatalog {
+        schema_version,
+        patterns,
+    })
+}
+
+fn yaml_lines(source: &str) -> anyhow::Result<Vec<(usize, usize, String)>> {
+    source
+        .lines()
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let line = index + 1;
+            if raw.contains('\t') {
+                return Some(Err(anyhow::anyhow!(
+                    "Pattern Catalog line {line} contains a tab; use spaces only"
+                )));
+            }
+            let without_comment = strip_yaml_comment(raw).trim_end();
+            if without_comment.trim().is_empty() {
+                return None;
+            }
+            let indent = without_comment.len() - without_comment.trim_start().len();
+            Some(Ok((line, indent, without_comment[indent..].to_owned())))
+        })
+        .collect()
+}
+
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in raw.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if character == '\\' => escaped = true,
+            Some(delimiter) if character == delimiter => quote = None,
+            None if matches!(character, '\'' | '"') => quote = Some(character),
+            None if character == '#' => return &raw[..index],
+            _ => {}
+        }
+    }
+    raw
+}
+
+fn yaml_key_value(line: &str, number: usize) -> anyhow::Result<(&str, &str)> {
+    let (key, value) = line.split_once(':').context(format!(
+        "Pattern Catalog line {number} must use key: value syntax"
+    ))?;
+    let key = key.trim();
+    if key.is_empty() {
+        anyhow::bail!("Pattern Catalog line {number} has an empty key");
+    }
+    Ok((key, value.trim()))
+}
+
+fn parse_scalar(value: &str, line: usize) -> anyhow::Result<String> {
+    if value.is_empty() {
+        anyhow::bail!("Pattern Catalog line {line} requires a scalar value");
+    }
+    if matches!(
+        value.chars().next(),
+        Some('[' | '{' | '&' | '*' | '!' | '|' | '>')
+    ) {
+        anyhow::bail!(
+            "Pattern Catalog line {line} uses a YAML collection, tag, alias, or multiline scalar that this closed schema does not permit"
+        );
+    }
+    let bytes = value.as_bytes();
+    match (bytes.first(), bytes.last()) {
+        (Some(b'\''), Some(b'\'')) if value.len() >= 2 => {
+            Ok(value[1..value.len() - 1].replace("''", "'"))
+        }
+        (Some(b'"'), Some(b'"')) if value.len() >= 2 => {
+            unescape_double_quoted(&value[1..value.len() - 1], line)
+        }
+        (Some(b'\'' | b'"'), _) | (_, Some(b'\'' | b'"')) => {
+            anyhow::bail!("Pattern Catalog line {line} has an unterminated quoted scalar")
+        }
+        _ => Ok(value.to_owned()),
+    }
+}
+
+fn unescape_double_quoted(value: &str, line: usize) -> anyhow::Result<String> {
+    let mut output = String::new();
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        let escaped = characters.next().context(format!(
+            "Pattern Catalog line {line} ends with an incomplete escape"
+        ))?;
+        match escaped {
+            '\\' => output.push('\\'),
+            '"' => output.push('"'),
+            'n' => output.push('\n'),
+            'r' => output.push('\r'),
+            't' => output.push('\t'),
+            _ => anyhow::bail!("Pattern Catalog line {line} uses unsupported escape \\{escaped}"),
+        }
+    }
+    Ok(output)
+}
+
+fn parse_target(value: &str) -> anyhow::Result<PatternTargetKind> {
+    match value {
+        "xe_decrypt" => Ok(PatternTargetKind::XeDecrypt),
+        "g_names" => Ok(PatternTargetKind::GNames),
+        "g_objects" => Ok(PatternTargetKind::GObjects),
+        "u_object_layout" => Ok(PatternTargetKind::UObjectLayout),
+        "reflection_layout" => Ok(PatternTargetKind::ReflectionLayout),
+        "g_world" => Ok(PatternTargetKind::GWorld),
+        _ => anyhow::bail!("{value}"),
+    }
+}
+
+fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
+    match value {
+        "xe_decrypt_storage_v1" => Ok(PatternDecoderKind::XeDecryptStorageV1),
+        "g_names_storage_v1" => Ok(PatternDecoderKind::GNamesStorageV1),
+        "g_objects_storage_v1" => Ok(PatternDecoderKind::GObjectsStorageV1),
+        "u_object_layout_v1" => Ok(PatternDecoderKind::UObjectLayoutV1),
+        "reflection_layout_v1" => Ok(PatternDecoderKind::ReflectionLayoutV1),
+        "g_world_direct_store_v1" => Ok(PatternDecoderKind::GWorldDirectStoreV1),
+        _ => anyhow::bail!("{value}"),
+    }
+}
+
+impl PatternCatalog {
+    pub fn parse_yaml(source: &str) -> anyhow::Result<Self> {
+        parse_closed_yaml(source)
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("read Pattern Catalog {}", path.display()))?;
+        Self::parse_yaml(&source)
+            .with_context(|| format!("parse Pattern Catalog {}", path.display()))
+    }
+
+    pub fn validate(self) -> anyhow::Result<ValidatedPatternCatalog> {
+        if self.schema_version != PATTERN_CATALOG_SCHEMA_VERSION {
+            anyhow::bail!(
+                "unsupported Pattern Catalog schema {} (expected {})",
+                self.schema_version,
+                PATTERN_CATALOG_SCHEMA_VERSION
+            );
+        }
+        if self.patterns.is_empty() || self.patterns.len() > MAX_CATALOG_ENTRIES {
+            anyhow::bail!(
+                "Pattern Catalog must contain 1 through {MAX_CATALOG_ENTRIES} entries, found {}",
+                self.patterns.len()
+            );
+        }
+
+        let mut ids = BTreeSet::new();
+        for entry in &self.patterns {
+            validate_id(&entry.id)?;
+            if !ids.insert(&entry.id) {
+                anyhow::bail!(
+                    "Pattern Catalog contains duplicate stable ID '{}'",
+                    entry.id
+                );
+            }
+            if !entry.decoder.supports(entry.target) {
+                anyhow::bail!(
+                    "Pattern Catalog entry '{}' uses decoder {:?}, which is not authorized for target {:?}",
+                    entry.id,
+                    entry.decoder,
+                    entry.target
+                );
+            }
+            if !(1..=MAX_PATTERN_MATCHES).contains(&entry.max_matches) {
+                anyhow::bail!(
+                    "Pattern Catalog entry '{}' max_matches {} is outside 1..={MAX_PATTERN_MATCHES}",
+                    entry.id,
+                    entry.max_matches
+                );
+            }
+            let pattern = crate::bootstrap::AobPattern::parse(&entry.aob).with_context(|| {
+                format!("Pattern Catalog entry '{}' has an invalid AOB", entry.id)
+            })?;
+            if pattern.bytes.len() > MAX_AOB_BYTES {
+                anyhow::bail!(
+                    "Pattern Catalog entry '{}' AOB has {} bytes (maximum {MAX_AOB_BYTES})",
+                    entry.id,
+                    pattern.bytes.len()
+                );
+            }
+        }
+
+        Ok(ValidatedPatternCatalog(self))
+    }
+}
+
+impl ValidatedPatternCatalog {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        PatternCatalog::load(path)?.validate()
+    }
+
+    pub fn entries(&self) -> &[PatternEntry] {
+        &self.0.patterns
+    }
+
+    pub fn entries_for(&self, target: PatternTargetKind) -> impl Iterator<Item = &PatternEntry> {
+        self.entries()
+            .iter()
+            .filter(move |entry| entry.target == target)
+    }
+
+    pub fn missing_capture_targets(&self) -> Vec<PatternTargetKind> {
+        PatternTargetKind::ALL
+            .into_iter()
+            .filter(|target| self.entries_for(*target).next().is_none())
+            .collect()
+    }
+
+    /// Production capture requires a complete policy surface before the first
+    /// live read.  A target may have multiple alternatives but every required
+    /// target family must be represented; catalog ordering is never meaningful.
+    pub fn require_capture_coverage(&self) -> anyhow::Result<()> {
+        let missing = self
+            .missing_capture_targets()
+            .into_iter()
+            .map(|target| target.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "Pattern Catalog is incomplete before capture; missing target families: {}",
+                missing.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Decode every applicable alternative.  A failure caused by an individual
+    /// pattern's malformed instructions is retained as zero decoded candidates
+    /// rather than silently falling through to catalog order; a caller's typed
+    /// semantic validator decides the final missing/ambiguous outcome.
+    pub fn decode_all(&self, module: &CapturedModule) -> anyhow::Result<DecodedPatternCatalog> {
+        let mut entries = Vec::with_capacity(self.entries().len());
+        for entry in self.entries() {
+            let decoded =
+                crate::bootstrap::decode_pattern_candidates(module, &entry.id, &entry.aob)
+                    .with_context(|| format!("decode Pattern Catalog entry '{}'", entry.id))?;
+            if decoded.raw_site_count > entry.max_matches {
+                anyhow::bail!(
+                    "Pattern Catalog entry '{}' matched {} sites, exceeding its bounded maximum {}",
+                    entry.id,
+                    decoded.raw_site_count,
+                    entry.max_matches
+                );
+            }
+            entries.push(DecodedCatalogEntry {
+                id: entry.id.clone(),
+                target: entry.target,
+                decoder: entry.decoder,
+                decoded,
+            });
+        }
+        Ok(DecodedPatternCatalog { entries })
+    }
+}
+
+impl ResearchCatalogDraft {
+    pub fn from_repository_research() -> anyhow::Result<Self> {
+        let catalog = PatternCatalog::parse_yaml(RESEARCH_SEED_DRAFT)
+            .context("parse repository research Pattern Catalog draft")?
+            .validate()
+            .context("validate repository research Pattern Catalog draft")?;
+        Ok(Self { catalog })
+    }
+
+    pub fn catalog(&self) -> &ValidatedPatternCatalog {
+        &self.catalog
+    }
+
+    pub fn source(&self) -> &'static str {
+        RESEARCH_SEED_DRAFT
+    }
+
+    pub fn missing_capture_targets(&self) -> Vec<PatternTargetKind> {
+        self.catalog.missing_capture_targets()
+    }
+
+    /// Create a new draft without ever truncating or replacing an existing
+    /// operator-reviewed catalog.
+    pub fn write_new(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("create Pattern Catalog directory {}", parent.display())
+            })?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "create new Pattern Catalog {} (existing files are never overwritten)",
+                    path.display()
+                )
+            })?;
+        file.write_all(self.source().as_bytes())
+            .with_context(|| format!("write Pattern Catalog draft {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("flush Pattern Catalog draft {}", path.display()))
+    }
+}
+
+impl DecodedPatternCatalog {
+    pub fn entries(&self) -> &[DecodedCatalogEntry] {
+        &self.entries
+    }
+
+    pub fn entries_for(
+        &self,
+        target: PatternTargetKind,
+    ) -> impl Iterator<Item = &DecodedCatalogEntry> {
+        self.entries()
+            .iter()
+            .filter(move |entry| entry.target == target)
+    }
+
+    pub fn raw_site_count(&self, target: PatternTargetKind) -> u32 {
+        self.entries_for(target)
+            .map(|entry| entry.decoded.raw_site_count)
+            .sum()
+    }
+
+    pub fn decoded_candidate_count(&self, target: PatternTargetKind) -> u32 {
+        self.entries_for(target)
+            .map(|entry| entry.decoded.decoded_candidate_count)
+            .sum()
+    }
+
+    /// Initialization smoke gate only.  This proves that a research-seeded
+    /// grammar still enumerates decodable current-module instructions; it does
+    /// not accept any candidate or replace target-specific live semantics.
+    pub fn require_every_entry_decoded(&self) -> anyhow::Result<()> {
+        let unresolved = self
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.decoded.raw_site_count == 0 || entry.decoded.decoded_candidate_count == 0
+            })
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        if !unresolved.is_empty() {
+            anyhow::bail!(
+                "Pattern Catalog research probe found no decodable current-module candidate for: {}",
+                unresolved.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Canonicalized RIP-relative candidates for closed storage/direct-store
+    /// decoder kinds.  The data-flow decoder owns the interpretation; this
+    /// helper only exposes instruction-derived module-relative targets, never
+    /// an accepted result or a match order.
+    pub fn rip_relative_targets(&self, target: PatternTargetKind) -> BTreeSet<u32> {
+        let mut targets = BTreeSet::new();
+        for entry in self.entries_for(target) {
+            for candidate in &entry.decoded.candidates {
+                for address in &candidate.rip_relative_targets {
+                    if let Ok(rva) = u32::try_from(*address) {
+                        targets.insert(rva);
+                    }
+                }
+            }
+        }
+        targets
+    }
+
+    /// Per-family accounting used in typed evidence.  It intentionally does
+    /// not expose raw site ordering or absolute addresses.
+    pub fn pattern_accounting(&self, target: PatternTargetKind) -> BTreeMap<String, (u32, u32)> {
+        self.entries_for(target)
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    (
+                        entry.decoded.raw_site_count,
+                        entry.decoded.decoded_candidate_count,
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+
+fn validate_id(id: &str) -> anyhow::Result<()> {
+    let mut characters = id.chars();
+    let Some(first) = characters.next() else {
+        anyhow::bail!("Pattern Catalog stable ID cannot be empty");
+    };
+    if !first.is_ascii_lowercase()
+        || !characters.all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '-'
+                || character == '_'
+        })
+    {
+        anyhow::bail!("Pattern Catalog stable ID '{id}' must match ^[a-z][a-z0-9_-]*$");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootstrap::ExecutableSection;
+    use crate::engine::ModuleIdentity;
+
+    const VERIFIED_XE_CONSUMER_AOB: &str = "48 89 5C 24 08 57 48 83 EC 30 48 8B F9 84 D2 0F 85 ?? ?? ?? ?? 8B 51 20 81 F2 ?? ?? ?? ?? 8B C2 8B DA C1 E8 ?? 25 ?? ?? ?? ?? C1 E2 ?? 0B C2 C1 CB ?? 35 ?? ?? ?? ?? 33 D8 3B 1D ?? ?? ?? ?? 7D ?? 48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0";
+
+    fn materialize_aob(source: &str) -> Vec<u8> {
+        source
+            .split_ascii_whitespace()
+            .map(|token| {
+                if token == "??" {
+                    0
+                } else {
+                    u8::from_str_radix(token, 16).expect("fixture AOB byte")
+                }
+            })
+            .collect()
+    }
+
+    fn complete_catalog() -> String {
+        r#"
+schema_version: 1
+patterns:
+  - id: xe-primary
+    target: xe_decrypt
+    aob: "48 8B 05 ?? ?? ?? ??"
+    decoder: xe_decrypt_storage_v1
+    max_matches: 4
+  - id: gnames-primary
+    target: g_names
+    aob: "48 8B 0D ?? ?? ?? ??"
+    decoder: g_names_storage_v1
+    max_matches: 4
+  - id: gobjects-primary
+    target: g_objects
+    aob: "48 8B 15 ?? ?? ?? ??"
+    decoder: g_objects_storage_v1
+    max_matches: 4
+  - id: uobject-primary
+    target: u_object_layout
+    aob: "48 8B 1D ?? ?? ?? ??"
+    decoder: u_object_layout_v1
+    max_matches: 4
+  - id: reflection-primary
+    target: reflection_layout
+    aob: "48 8B 35 ?? ?? ?? ??"
+    decoder: reflection_layout_v1
+    max_matches: 4
+  - id: gworld-primary
+    target: g_world
+    aob: "48 89 05 ?? ?? ?? ??"
+    decoder: g_world_direct_store_v1
+    max_matches: 4
+"#
+        .into()
+    }
+
+    #[test]
+    fn valid_catalog_is_closed_and_requires_all_capture_families() {
+        let catalog = PatternCatalog::parse_yaml(&complete_catalog())
+            .unwrap()
+            .validate()
+            .unwrap();
+        catalog.require_capture_coverage().unwrap();
+        assert_eq!(catalog.entries().len(), 6);
+    }
+
+    #[test]
+    fn repository_catalog_keeps_the_verified_xedecrypt_consumer_contract() {
+        let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let entry = catalog
+            .entries()
+            .iter()
+            .find(|entry| entry.target == PatternTargetKind::XeDecrypt)
+            .expect("repository catalog has an XeDecrypt locator");
+        assert_eq!(entry.id, "tslgame-xedecrypt-uobject-index-consumer-v2");
+        assert_eq!(entry.aob, VERIFIED_XE_CONSUMER_AOB);
+        assert_eq!(entry.decoder, PatternDecoderKind::XeDecryptStorageV1);
+        assert_eq!(entry.max_matches, 4);
+
+        let site_rva = 0x1000u32;
+        let storage_rva = 0x3000u32;
+        let mut bytes = materialize_aob(&entry.aob);
+        assert_eq!(&bytes[0x52..0x55], &[0x48, 0x8B, 0x05]);
+        let displacement = i64::from(storage_rva) - i64::from(site_rva + 0x59);
+        bytes[0x55..0x59].copy_from_slice(&(displacement as i32).to_le_bytes());
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x4000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: site_rva,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::XeDecrypt), 1);
+        assert_eq!(
+            decoded.decoded_candidate_count(PatternTargetKind::XeDecrypt),
+            1
+        );
+        assert!(
+            decoded
+                .rip_relative_targets(PatternTargetKind::XeDecrypt)
+                .contains(&storage_rva)
+        );
+    }
+
+    #[test]
+    fn research_init_is_a_structurally_valid_but_explicitly_incomplete_draft() {
+        let draft = ResearchCatalogDraft::from_repository_research().unwrap();
+        assert_eq!(draft.catalog().entries().len(), 3);
+        assert_eq!(
+            draft.missing_capture_targets(),
+            vec![
+                PatternTargetKind::GObjects,
+                PatternTargetKind::UObjectLayout,
+                PatternTargetKind::ReflectionLayout
+            ]
+        );
+        let error = draft
+            .catalog()
+            .require_capture_coverage()
+            .expect_err("research must not fabricate unresolved catalog families")
+            .to_string();
+        assert!(error.contains("g_objects"));
+        assert!(error.contains("u_object_layout"));
+        assert!(error.contains("reflection_layout"));
+        assert!(draft.catalog().entries().iter().all(|entry| {
+            !entry.aob.contains("0x")
+                && !entry.id.contains('.')
+                && entry.max_matches <= MAX_PATTERN_MATCHES
+        }));
+    }
+
+    #[test]
+    fn research_init_round_trips_and_never_overwrites_operator_work() {
+        let root = std::env::temp_dir().join(format!(
+            "dumper_pattern_catalog_init_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("pattern-catalog.yaml");
+        let draft = ResearchCatalogDraft::from_repository_research().unwrap();
+        draft.write_new(&path).unwrap();
+        let loaded = ValidatedPatternCatalog::load(&path).unwrap();
+        assert_eq!(loaded, draft.catalog().clone());
+
+        let error = draft
+            .write_new(&path)
+            .expect_err("init must not overwrite an existing catalog");
+        assert!(format!("{error:#}").contains("never overwritten"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), draft.source());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn research_probe_rejects_a_seed_that_no_longer_decodes_current_instructions() {
+        let decoded = DecodedPatternCatalog {
+            entries: vec![DecodedCatalogEntry {
+                id: "stale-research-seed".into(),
+                target: PatternTargetKind::GObjects,
+                decoder: PatternDecoderKind::GObjectsStorageV1,
+                decoded: DecodedCandidateCatalog {
+                    pattern_family_id: "stale-research-seed".into(),
+                    raw_site_count: 0,
+                    decoded_candidate_count: 0,
+                    raw_site_rvas: vec![],
+                    candidates: vec![],
+                },
+            }],
+        };
+        let error = decoded
+            .require_every_entry_decoded()
+            .expect_err("a zero-match seed must stop probed initialization")
+            .to_string();
+        assert!(error.contains("stale-research-seed"));
+        assert!(error.contains("no decodable current-module candidate"));
+    }
+
+    #[test]
+    fn catalog_rejects_static_or_executable_shapes_before_any_capture() {
+        for forbidden in ["rva: 123", "offset: 16", "script: return 1", "fallback: 0"] {
+            let source = complete_catalog().replacen(
+                "max_matches: 4",
+                &format!("max_matches: 4\n    {forbidden}"),
+                1,
+            );
+            assert!(PatternCatalog::parse_yaml(&source).is_err(), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn catalog_rejects_duplicate_ids_unknown_kinds_and_decoder_mismatches() {
+        let duplicate = complete_catalog().replace("gnames-primary", "xe-primary");
+        assert!(
+            PatternCatalog::parse_yaml(&duplicate)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        let unknown_target = complete_catalog().replace("xe_decrypt", "unknown_target");
+        assert!(PatternCatalog::parse_yaml(&unknown_target).is_err());
+
+        let mismatch = complete_catalog().replace(
+            "decoder: xe_decrypt_storage_v1",
+            "decoder: g_names_storage_v1",
+        );
+        assert!(
+            PatternCatalog::parse_yaml(&mismatch)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        // The catalog is a closed policy interface.  Convenient spellings are
+        // aliases in disguise and would make a review unable to tell exactly
+        // which vocabulary was accepted.
+        let target_alias = complete_catalog().replace("xe_decrypt", "xedecrypt");
+        assert!(PatternCatalog::parse_yaml(&target_alias).is_err());
+        let decoder_alias =
+            complete_catalog().replace("xe_decrypt_storage_v1", "xedecrypt_storage_v1");
+        assert!(PatternCatalog::parse_yaml(&decoder_alias).is_err());
+    }
+
+    #[test]
+    fn decode_all_canonicalizes_equivalent_rip_targets_across_sites() {
+        let catalog = PatternCatalog::parse_yaml(&complete_catalog())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let mut bytes = vec![0x90; 0x40];
+        for start in [0x00usize, 0x10] {
+            bytes[start..start + 3].copy_from_slice(&[0x48, 0x8B, 0x05]);
+            let target = 0x30i64;
+            let displacement = target - (start as i64 + 7);
+            bytes[start + 3..start + 7].copy_from_slice(&(displacement as i32).to_le_bytes());
+        }
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+        let decoded = catalog.decode_all(&module).unwrap();
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::XeDecrypt), 2);
+        assert_eq!(
+            decoded.rip_relative_targets(PatternTargetKind::XeDecrypt),
+            BTreeSet::from([0x30])
+        );
+    }
+}

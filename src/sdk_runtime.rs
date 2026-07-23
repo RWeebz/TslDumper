@@ -2,10 +2,12 @@ use crate::decrypt::PointerDecrypt;
 use crate::memory::{MemoryReader, MemoryTuning};
 use crate::names::{GNames, NameWalkStatus};
 use crate::objects::{GObjects, ObjectWalkStatus};
+#[cfg(test)]
 use crate::sdk_snapshot::{
     CandidateAccounting, CaptureResult, DiscoveryOutcome, RuntimeDiscoveryRecord,
-    RuntimeDiscoveryValue, RuntimeOffsetId, SemanticAnchor, ValidationEvidence,
-    ValidationPredicate,
+    RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathEdge, RuntimePathLocation,
+    RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe, RuntimeTransitionKind,
+    SemanticAnchor, ValidationEvidence, ValidationPredicate,
 };
 use anyhow::Context;
 
@@ -37,6 +39,7 @@ pub struct TraversalSummary {
     pub reflection_omissions: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub struct SinglePassResult {
     pub capture: CaptureResult,
@@ -70,77 +73,19 @@ pub struct CompletedGObjectsStage {
     pub(crate) summary: TraversalSummary,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReflectionLinkCandidate {
-    offset: u64,
-    edges: usize,
-}
-
-fn has_acyclic_links(edges: &std::collections::BTreeMap<u64, u64>) -> bool {
-    for start in edges.keys() {
-        let mut seen = std::collections::BTreeSet::from([*start]);
-        let mut current = *start;
-        while let Some(next) = edges.get(&current).copied() {
-            if next == 0 {
-                break;
-            }
-            if !seen.insert(next) {
-                return false;
-            }
-            current = next;
-        }
-    }
-    true
-}
-
-fn probe_reflection_type_links(
-    memory: &impl MemoryReader,
-    objects: &crate::objects::ObjectSnapshot,
-) -> Vec<ReflectionLinkCandidate> {
-    let mut fan_in = std::collections::BTreeMap::<u64, usize>::new();
-    for object in &objects.objects {
-        *fan_in.entry(object.class_ptr).or_default() += 1;
-    }
-    let type_nodes = fan_in
-        .into_iter()
-        .filter_map(|(address, count)| {
-            (count >= 2 && objects.get(address).is_some()).then_some(address)
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    if type_nodes.len() < 2 {
-        return Vec::new();
-    }
-    let mut candidates = Vec::new();
-    for offset in (0u64..=0x100).step_by(8) {
-        let mut edges = std::collections::BTreeMap::new();
-        let mut non_null = 0usize;
-        let mut valid = true;
-        for node in &type_nodes {
-            let Ok(target) = node
-                .checked_add(offset)
-                .ok_or(())
-                .and_then(|address| memory.read_u64(address).map_err(|_| ()))
-            else {
-                valid = false;
-                break;
-            };
-            if target != 0 {
-                non_null += 1;
-                if !type_nodes.contains(&target) {
-                    valid = false;
-                    break;
-                }
-            }
-            edges.insert(*node, target);
-        }
-        if valid && non_null >= 2 && has_acyclic_links(&edges) {
-            candidates.push(ReflectionLinkCandidate {
-                offset,
-                edges: non_null,
-            });
-        }
-    }
-    candidates
+/// Retained state after reflection ABI/layout selection.  It still owns the
+/// original complete GNames and GObjects snapshots; no downstream code can
+/// construct this stage without consuming the preceding typestates.
+pub(crate) struct CompletedReflectionStage {
+    pub(crate) provenance: crate::sdk_snapshot::SdkProvenance,
+    pub(crate) decrypt_recipe: crate::bootstrap_discovery::DiscoveredDecrypt,
+    pub(crate) gnames_recipe: crate::bootstrap_discovery::DiscoveredGNames,
+    pub(crate) gobjects_recipe: crate::bootstrap_discovery::DiscoveredGObjects,
+    pub(crate) layout: crate::engine::Ue4Layout,
+    pub(crate) bootstrap_records: Vec<crate::sdk_snapshot::BootstrapDiscoveryRecord>,
+    pub(crate) names: GNames,
+    pub(crate) objects: crate::objects::ObjectSnapshot,
+    pub(crate) summary: TraversalSummary,
 }
 
 pub fn complete_gnames_stage<M, D>(
@@ -230,16 +175,122 @@ where
 /// class/struct/property identities without another registry walk.
 pub(crate) fn complete_reflection_layout_stage<M: MemoryReader>(
     memory: &M,
+    captured_module: &crate::bootstrap::CapturedModule,
+    catalog: &crate::pattern_catalog::DecodedPatternCatalog,
     completed: CompletedGObjectsStage,
-) -> anyhow::Result<crate::bootstrap_discovery::DiscoveredBootstrap> {
-    let type_links = probe_reflection_type_links(memory, &completed.objects);
-    anyhow::bail!(
-        "GObjects Walk completed (reported={}, accepted={}) from one semantic tuple (array storage RVA 0x{:08X}); {} retained-object type-link candidates survived, but a complete reflection layout is required before SDK capture",
-        completed.summary.objects_reported,
-        completed.summary.objects_accepted,
-        completed.gobjects_recipe.array_storage_rva,
-        type_links.len(),
+) -> anyhow::Result<CompletedReflectionStage> {
+    let selected = crate::reflection_layout::select_from_catalog(
+        memory,
+        captured_module,
+        catalog,
+        &completed.names,
+        &completed.objects,
     )
+    .context("select one complete reflection ABI/layout from retained snapshots")?;
+    let crate::reflection_layout::SelectedReflectionLayout {
+        value,
+        accounting,
+        anchors,
+        validations,
+    } = selected;
+    let mut layout = completed.layout.clone();
+    layout.ufield_next = u64::from(value.ufield_next);
+    layout.ustruct_children = u64::from(value.ustruct_children);
+    layout.ustruct_child_properties = u64::from(value.ustruct_child_properties);
+    layout.ustruct_properties_size = u64::from(value.ustruct_properties_size);
+    layout.ustruct_min_alignment = u64::from(value.ustruct_min_alignment);
+    layout.ustruct_super = u64::from(value.ustruct_super);
+    layout.uproperty_array_dim = u64::from(value.uproperty_array_dim);
+    layout.uproperty_element_size = u64::from(value.uproperty_element_size);
+    layout.uproperty_flags = u64::from(value.uproperty_flags);
+    layout.uproperty_offset = u64::from(value.property_offset_storage);
+    layout.uproperty_offset_encoding = value.property_offset_encoding;
+    layout.uproperty_type_data = u64::from(value.uproperty_type_data);
+    layout.uproperty_type_data_2 = u64::from(value.uproperty_type_data_2);
+    layout.bool_byte_offset = u64::from(value.bool_byte_offset);
+    layout.bool_byte_mask = u64::from(value.bool_byte_mask);
+    layout.bool_field_mask = u64::from(value.bool_field_mask);
+    layout.uenum_names = u64::from(value.uenum_names);
+    layout.uenum_name_index = u64::from(value.uenum_name_index);
+    layout.ufunction_flags = u64::from(value.ufunction_flags);
+
+    // The GObjects walk intentionally happens before reflection selection, so
+    // its object records cannot know the selected UField/FField next-member
+    // displacement yet.  Refresh just that member over the already retained
+    // object identities.  This is not a registry walk: it neither touches the
+    // GObjects array nor discovers additional objects, and it keeps later
+    // declaration traversal anchored to the same snapshot.
+    let mut objects = completed.objects;
+    refresh_retained_field_links(memory, &mut objects, layout.ufield_next)
+        .context("refresh retained reflection field links from the selected layout")?;
+
+    let mut bootstrap_records = completed.bootstrap_records;
+    bootstrap_records.push(
+        crate::sdk_snapshot::BootstrapDiscoveryRecord::ReflectionLayout(
+            crate::sdk_snapshot::ReflectionLayoutEvidence {
+                outcome: crate::sdk_snapshot::DiscoveryOutcome::Unique { value },
+                build: completed.provenance.build.clone(),
+                capture_id: completed.provenance.capture_id.clone(),
+                accounting,
+                anchors,
+                validations,
+                dependencies: vec![
+                    crate::sdk_snapshot::DiscoveryDependency {
+                        discovery: crate::sdk_snapshot::DiscoveryReference::Bootstrap(
+                            crate::sdk_snapshot::BootstrapDiscoveryId::GObjects,
+                        ),
+                        build: completed.provenance.build.clone(),
+                        capture_id: completed.provenance.capture_id.clone(),
+                    },
+                    crate::sdk_snapshot::DiscoveryDependency {
+                        discovery: crate::sdk_snapshot::DiscoveryReference::Bootstrap(
+                            crate::sdk_snapshot::BootstrapDiscoveryId::UObjectLayout,
+                        ),
+                        build: completed.provenance.build.clone(),
+                        capture_id: completed.provenance.capture_id.clone(),
+                    },
+                ],
+            },
+        ),
+    );
+    crate::sdk_snapshot::validate_preconsumption_bootstrap(
+        &completed.provenance,
+        &bootstrap_records,
+    )
+    .context("validate retained bootstrap and selected reflection evidence")?;
+    Ok(CompletedReflectionStage {
+        provenance: completed.provenance,
+        decrypt_recipe: completed.decrypt_recipe,
+        gnames_recipe: completed.gnames_recipe,
+        gobjects_recipe: completed.gobjects_recipe,
+        layout,
+        bootstrap_records,
+        names: completed.names,
+        objects,
+        summary: completed.summary,
+    })
+}
+
+fn refresh_retained_field_links(
+    memory: &impl MemoryReader,
+    objects: &mut crate::objects::ObjectSnapshot,
+    field_next_offset: u64,
+) -> anyhow::Result<()> {
+    for object in &mut objects.objects {
+        let address = object.addr.checked_add(field_next_offset).with_context(|| {
+            format!(
+                "selected reflection next-link address overflowed at 0x{:016X} + 0x{field_next_offset:X}",
+                object.addr
+            )
+        })?;
+        object.field_next = memory.read_u64(address).with_context(|| {
+            format!(
+                "read selected reflection next-link at 0x{:016X} + 0x{field_next_offset:X}",
+                object.addr
+            )
+        })?;
+    }
+    Ok(())
 }
 
 impl TraversalSummary {
@@ -386,6 +437,7 @@ impl TraversalSummary {
     }
 }
 
+#[cfg(test)]
 fn log_runtime_discovery(record: &RuntimeDiscoveryRecord) {
     tracing::info!(
         discovery = ?record.id,
@@ -397,6 +449,7 @@ fn log_runtime_discovery(record: &RuntimeDiscoveryRecord) {
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn capture_single_pass<M, D>(
     memory: &M,
@@ -497,6 +550,16 @@ where
                     .into(),
             }],
             dependencies: Vec::new(),
+            path: Some(RuntimePathRecipe {
+                edges: vec![RuntimePathEdge {
+                    source: RuntimePathRole::Module,
+                    destination: RuntimePathRole::World,
+                    location: RuntimePathLocation::ModuleRva(discovery.rva),
+                    pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                    transition: RuntimeTransitionKind::ModuleStorage,
+                }],
+                array: None,
+            }),
         };
         Some((discovery, record))
     };
@@ -602,14 +665,6 @@ mod tests {
     };
     use crate::memory::FakeMemory;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn reflection_link_probe_rejects_cycles_beyond_self_links() {
-        let acyclic = std::collections::BTreeMap::from([(1, 2), (2, 3), (3, 0)]);
-        let cyclic = std::collections::BTreeMap::from([(1, 2), (2, 3), (3, 1)]);
-        assert!(has_acyclic_links(&acyclic));
-        assert!(!has_acyclic_links(&cyclic));
-    }
 
     struct IdentityDecrypt;
 
