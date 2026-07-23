@@ -10,6 +10,41 @@ not current authority where it conflicts with ADR 0009 or
 
 **Date:** 2026-07-17
 
+## Accepted operational baseline
+
+This ADR is the **Operational SDK Baseline** for Dumper: a capture performs one
+complete GNames Walk and one complete GObjects Walk, retains both results for
+reflection and rendering, uses an explicit Memory Transport, and produces
+deterministic TslDumper-compatible SDK artifacts without rescanning either
+registry. This behavioral contract remains accepted.
+
+The baseline is not permission to restore this ADR's historical Bootstrap
+Profiles or to treat TslDumper patterns, known layouts, keys, RVAs, prior SDK
+indexes, or generated values as production authority. ADR 0009, ADR 0010,
+ADR 0011, ADR 0012, and `docs/CONTEXT.md` govern how current-invocation evidence
+must discover and validate every value consumed by the baseline.
+
+The operational boundary is one deep `LiveCapture` module. Its public interface
+accepts an attached Memory Reader, captured module, validated Pattern Catalog,
+and Capture Request, and returns one detached Capture Result. The caller cannot
+sequence bootstrap, registry, reflection, or runtime stages independently.
+`LiveCapture` owns their ordering and retained handoffs, which makes the one-walk
+contract enforceable instead of conventional. Attachment, catalog parsing, and
+artifact writes remain outside this module as adapters.
+
+`LiveCapture` also owns live GWorld resolution and bounded World/Level/Actor and
+component traversal for Runtime Semantic Discovery. It returns accepted runtime
+records with the SDK Snapshot; ephemeral object addresses remain internal. The
+detached Offset Generator performs no process attachment. It derives Property
+Offsets from the SDK and consumes captured Runtime Discovery records for Native
+Offsets, failing when a required record is absent.
+
+Each production capture attempts every supported runtime detector once. Optional
+missing or ambiguous discoveries are retained as typed omissions and do not
+discard a valid SDK Snapshot. Full offset generation is stricter: every result
+required by its selection manifest must be accepted, or no complete generated
+catalog is emitted.
+
 ## Context
 
 The normal SDK Dump path has grown into an automatic recovery and validation

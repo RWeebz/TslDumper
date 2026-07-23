@@ -46,13 +46,24 @@ authority.
 
 ## Canonical terms
 
+### Operational SDK Baseline
+
+The preserved ADR 0007 behavior: one complete GNames Walk and one complete
+GObjects Walk per capture, with retained results feeding reflection, rendering,
+and detached artifacts through an explicit Memory Transport. It is an
+operational contract, not authority for a profile, pattern match, layout, key,
+RVA, or generated offset.
+
+_Avoid_: last good known state, ADR 0007 rollback, profile-driven baseline.
+
 ### PE Dump
 
 A captured representation of the target module's PE metadata and available
 image sections. A PE Dump is evidence about one image, not authority for an
-offset. Production discovery must not require the module's executable `.text`
-section to be captured. If a selected decrypt target itself cannot be read by
-the chosen Memory Transport, that bootstrap capability is unsupported and
+offset, and writing a reconstructed PE Dump is never required for capture.
+Authorized pattern discovery does require its bounded live search regions to be
+readable through the chosen Memory Transport. If those bytes or a selected
+decrypt target cannot be read, that bootstrap capability is unsupported and
 fails closed.
 
 ### Signature Scanning
@@ -60,13 +71,48 @@ fails closed.
 Searching bytes for an AOB or wildcard pattern. For reflected properties and
 ordinary runtime/native offsets, Signature Scanning and match locations remain
 research/test tools only. A narrow exception permits current-invocation pattern
-families to enumerate XeDecrypt, GObjects, and GWorld storage candidates only.
-GNames, UObject decoder/layout, and reflection-bootstrap candidates must come
-from bounded live semantic enumeration without a static AOB family. A match is
-never authority by itself:
+families to enumerate XeDecrypt, GNames, GObjects, UObject decoder/layout code
+sites, reflection-layout access sites, and GWorld storage candidates. For layout
+targets, the match identifies code to decode; the YAML never supplies the
+resulting offset, transform, or layout. A match is never authority by itself:
 instruction decoding must derive the candidate, and bounded live registry/object
 semantics must select exactly one candidate. Match order and historical RVAs are
 never tie-breakers.
+
+### Pattern Catalog
+
+The schema-versioned YAML configuration loaded by production at runtime to
+define the narrowly authorized Signature Scanning families and their bounded
+instruction-decoding grammars. It may describe how to enumerate and decode
+candidates; it may not contain an accepted address, RVA, key, engine layout,
+resolved offset, build-specific tie-breaker, or fallback value. Catalog contents
+are discovery policy, not discovery evidence. Live semantic validation remains
+the authority for every decoded candidate.
+
+Each target kind may have multiple pattern alternatives. Production evaluates
+all applicable alternatives, decodes all matches, and canonicalizes equivalent
+decoded candidates across sites and pattern families before semantic
+validation. Catalog order, first-match selection, and family priority never
+rank or select a candidate.
+
+Each catalog entry uses a closed declarative interface: a unique stable ID, an
+authorized target kind, an AOB, and a typed decoder kind. Decoder kinds are
+implemented and tested in Rust using instruction semantics. The YAML does not
+contain executable scripts, arbitrary expressions, or raw byte-displacement
+extraction recipes. A new instruction shape requires a new reviewed decoder
+kind and tests.
+
+Instruction decoding returns a target-specific candidate, never an untyped
+address. The closed candidate kinds are XeDecrypt, GNames, GObjects,
+UObjectLayout, ReflectionLayout, and GWorld, each carrying only the decoded
+target, recipe, transform, or layout facts needed by its corresponding
+validator. Every kind has distinct semantic invariants and typed evidence;
+values cannot be reinterpreted across kinds or accepted by a generic pointer
+validator.
+
+The Pattern Catalog is distinct from the Offset Manifest. The former describes
+how bootstrap/GWorld candidates may be enumerated; the latter describes which
+semantic outputs consumers want generated.
 
 ### XeDecrypt
 
@@ -80,7 +126,12 @@ oracle.
 
 The target's live name registry. Bootstrap must discover enough of its storage,
 layout, pointer recipes, counts, and chunk behavior to prove strong name
-semantics before the one complete GNames Walk.
+semantics before the one complete GNames Walk. `GNames` is the domain concept,
+not a promise of one engine layout. The current UE4.16.3-based TslGame lineage
+and the TslDumper behavioral reference use a chunked `TNameEntryArray` of
+`FNameEntry` pointers; do not label that observed shape `FNamePool`. A future
+target with a true pool layout requires a separate registry-layout adapter and
+its own live invariants.
 
 ### GObjects
 
@@ -152,6 +203,17 @@ The production capture is one deep live-capture module. Callers request a
 capture; the implementation owns the dependency ordering, bounded probes,
 accounting, and evidence construction.
 
+The public production interface accepts an attached Memory Reader, captured
+module, validated Pattern Catalog, and Capture Request, then returns one
+detached Capture Result. The caller does not invoke bootstrap stages, registry
+walks, reflection traversal, or runtime discovery individually. `LiveCapture`
+owns all of those operations and retains their intermediate snapshots so no
+downstream stage can trigger another complete registry walk.
+
+Process attachment, YAML/file parsing, and final artifact writes remain outside
+`LiveCapture`. This keeps transport and filesystem adapters replaceable while
+making the exactly-once live operation enforceable at one interface.
+
 ### 1. Bootstrap Semantic Discovery
 
 Bootstrap occurs before GObjects Reflection and establishes only the facts
@@ -167,8 +229,9 @@ as applicable:
 Bootstrap candidates must be accepted by structural and semantic invariants,
 not by persisted code locations or a byte-pattern match alone. Reproducible
 current-invocation pattern families may enumerate candidates for the narrow
-bootstrap/GWorld exception; decoded targets still require exactly-one live
-semantic validation.
+bootstrap/GWorld exception, including code sites whose decoded instructions
+propose core UObject and reflection-layout facts; decoded candidates still
+require exactly-one live semantic validation.
 
 ### 2. GObjects Reflection
 
@@ -184,10 +247,28 @@ memory, and exact class identities. It covers GWorld and native consumer facts
 such as world ownership chains, actor arrays, runtime transforms, temporal
 velocity, skeletal storage, and trajectory configuration.
 
+This work runs inside `LiveCapture` while the process is attached. The capture
+resolves the current ephemeral UWorld through the validated GWorld candidate and
+retained Object Snapshot, traverses the required live World/Level/Actor and
+component relationships, and completes every requested runtime detector before
+returning. Absolute live object addresses are traversal state, not generated
+offsets and not detached authority.
+
+A production capture attempts every supported runtime detector once. A missing,
+ambiguous, unsupported, or read-failed optional detector becomes a typed
+omission; it does not invalidate an otherwise complete SDK Snapshot. Detector
+failures never substitute an old or default value.
+
 Runtime probes are bounded and share the retained snapshots. They do not rescan
 GNames or GObjects. Fields such as historical `OBJECT_ID` aliases that describe
 core UObject/FName layout remain bootstrap facts; they are not ordinary runtime
 offsets merely because consumers expose them.
+
+The detached Offset Generator does not attach to a process or perform Runtime
+Semantic Discovery. It resolves Property Offsets from exact SDK declarations and
+consumes already accepted Runtime Discovery records for Native Offsets. If a
+required detector was not completed by `LiveCapture`, generation fails with a
+missing result and a new capture is required.
 
 ## The bootstrap circular dependency
 
@@ -292,8 +373,11 @@ operator debug tooling. They are **oracles after discovery**:
    comparison.
 
 Cheat Engine and Ghidra are read-only verification and research instruments for
-this policy. Their observations may help design invariants and may verify a
-completed discovery, but production capture cannot consume their values.
+this policy. Their decoded observations may help design invariants, proposed
+pattern families, instruction-decoder fixtures, and post-selection assertions.
+Those proposals must be reviewed into version-controlled definitions and tests.
+Production capture cannot invoke the tools or consume their observed addresses
+or values.
 
 A temporary legacy implementation used during migration is not an exception.
 It must not be a production fallback or release feature and must ultimately be
@@ -323,11 +407,11 @@ semantics must not change selection.
 
 ### Capability and encrypted-code independence
 
-Fixtures make captured module `.text` encrypted or unreadable while preserving
-writable semantic roots and any separately readable selected decrypt target.
-Consumer discovery must not depend on Signature Scanning. If all required
-decrypt targets are unreadable, bootstrap reports unsupported rather than using
-an RVA or copied routine.
+Fixtures make authorized pattern search regions or selected decrypt targets
+unreadable and prove bootstrap reports unsupported rather than using an RVA,
+copied routine, old output, or static fallback. Property Offset resolution and
+ordinary post-walk Runtime Semantic Discovery do not introduce additional
+Signature Scanning dependencies.
 
 ### Single-pass handoff and provenance
 

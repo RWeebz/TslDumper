@@ -1,0 +1,140 @@
+# Dumper
+
+Dumper captures the current TslGame process, walks the Unreal name and object
+registries, renders a package-organized C++ SDK, and derives selected consumer
+offsets from the retained capture. `docs/CONTEXT.md` is the normative authority
+and glossary; the ADRs under `docs/adr/` record how the architecture evolved.
+
+## Current target and Unreal Engine lineage
+
+The current live research dump has PE timestamp `0x6A59CC87`, image size
+`0x19CE9000`, and SHA-256
+`17F13F0B9E100CEC5A02150604FFCC97477C7CBFCDCE606F62BCBD86045D9F20`.
+A module-bounded live scan found two `++UE4+Release-4.16` descriptors and no
+`++UE4+Release-4.23` descriptor.
+
+The archived `v2607.1.1.101` dump (timestamp `0x6A57791B`, image size
+`0x1A61E000`) additionally contains compiled 4.16.0- and 4.16.3-shaped
+engine-version records. Its hash-labeled file is preserved beside the current
+dump for reproducible comparison.
+
+The defensible description is:
+
+> A customized PUBG Unreal Engine 4.16.3-based fork that may contain later
+> backports.
+
+Do not label this target UE 4.23 or UE 4.27, and do not import stock-engine
+numeric layouts as production authority. The complete evidence, hash,
+disassembly, primary-source citations, and limitations are recorded in
+[`docs/research/tslgame-unreal-engine-version.md`](docs/research/tslgame-unreal-engine-version.md).
+
+For this lineage, `GNames` means the observed chunked `TNameEntryArray` of
+`FNameEntry` pointers used by the TslDumper reference. Do not assume the later
+`FNamePool` representation. `GNames` remains the architecture-level registry
+concept so another engine lineage can supply a different validated layout
+adapter.
+
+## Operational SDK Baseline
+
+ADR 0007 defines the surviving operational contract:
+
+1. attach through one explicitly selected Memory Transport;
+2. discover and validate the bootstrap facts required for the current capture;
+3. complete one GNames Walk and retain its Name Snapshot;
+4. complete one GObjects Walk and retain its Object Snapshot;
+5. capture reflection declarations from those retained snapshots;
+6. render deterministic TslDumper-compatible SDK artifacts; and
+7. derive selected Property Offsets and Runtime Semantic Discovery results
+   without rescanning either registry.
+
+The production boundary is one deep `LiveCapture` operation. The CLI attaches
+the selected Memory Transport, loads and validates the Pattern Catalog, calls
+the capture once, and writes the returned detached result. Bootstrap stages and
+registry walks are not public CLI choreography.
+
+While attached, `LiveCapture` resolves the current UWorld and traverses the
+required live World, Level, Actor, and component relationships for Runtime
+Semantic Discovery. The detached Offset Generator never needs the ephemeral
+UWorld address: it consumes the resulting typed runtime records and derives
+reflected Property Offsets from the SDK. A missing runtime record requires a new
+capture, not an offline guess.
+
+Every supported runtime detector is attempted once. Optional failures are
+recorded as typed omissions so `sdk-dump` can preserve a valid SDK; full offset
+generation fails when its selection manifest requires an omitted result.
+
+The read-only `../reference/TslDumper` is a behavioral and output-format oracle.
+Its patterns can inform narrowly authorized current-invocation candidate
+enumeration, but its matches, addresses, keys, layouts, and offsets are not
+accepted evidence by themselves.
+
+See
+[`docs/adr/0007-single-pass-profile-driven-sdk-dump.md`](docs/adr/0007-single-pass-profile-driven-sdk-dump.md)
+and [`docs/CONTEXT.md`](docs/CONTEXT.md).
+
+## Discovery authority
+
+Every production value must come from exactly one of the closed authority
+classes defined by ADR 0009:
+
+- Bootstrap Semantic Discovery;
+- GObjects Reflection; or
+- Runtime Semantic Discovery.
+
+ADR 0010 permits pattern families to enumerate candidates for XeDecrypt, GNames,
+GObjects, UObject decoder/layout code sites, reflection-layout access sites, and
+GWorld. The implementation must decode each candidate from current instructions
+and require exactly one live semantic survivor. Layout offsets, transforms, and
+keys cannot be supplied by the YAML.
+
+The intended production source for those families is a schema-versioned YAML
+Pattern Catalog loaded at runtime. It contains patterns and bounded decoding
+grammars, never resolved addresses, keys, layouts, offsets, or fallback values.
+This runtime catalog interface is an accepted architecture decision but is not
+yet implemented by the current CLI. Production only needs to load and validate
+it before discovery; an invalid catalog stops the dump before artifacts are
+generated. All applicable alternatives are evaluated and equivalent decoded
+candidates are deduplicated; YAML order never selects the winner.
+
+Each entry supplies a stable ID, authorized target kind, AOB, and a closed typed
+decoder name. Instruction-aware decoding is implemented in Rust; the YAML does
+not carry scripts or raw displacement-offset recipes.
+
+Decoders return typed XeDecrypt, GNames, GObjects, UObjectLayout,
+ReflectionLayout, or GWorld candidates. Each is accepted only by its
+target-specific live semantic validator, never by generic pointer plausibility
+or reinterpretation as another target kind.
+
+Ghidra and Cheat Engine are research/test adapters. Their decoded observations
+may be turned into reviewed, version-controlled pattern families, decoder
+fixtures, and post-selection assertions. Production does not invoke either tool
+and never accepts a tool-observed address or value as authority.
+
+## Current implementation status
+
+The self-contained Rust suite currently passes, but the production live path is
+not yet complete. It deliberately stops after the GObjects Walk because complete
+reflection-layout discovery has not been implemented. Full offset generation
+also lacks Runtime Semantic Discovery for skeletal storage and trajectory
+configuration.
+
+Historical generated artifacts demonstrate the desired SDK output, but their
+legacy evidence schemas are not authority for a new capture. Do not describe
+the current branch as live-ready until a current-schema end-to-end capture proves
+the Operational SDK Baseline and artifact generation.
+
+## Commands
+
+```text
+dumper run
+dumper sdk-dump
+dumper pe-dump
+dumper offset-generator
+```
+
+`dumper pe-dump` is the independent research path for reconstructing the current
+live module as `output/TslGame_dump.exe`; it does not enter SDK discovery.
+
+Use `cargo test --all-targets` for the self-contained suite. Live validation
+requires an explicitly available TslGame process and the selected Memory
+Transport.
