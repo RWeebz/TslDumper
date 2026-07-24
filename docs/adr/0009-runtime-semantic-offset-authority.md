@@ -1,6 +1,7 @@
 # Runtime semantic authority for bootstrap and generated offsets
 
-**Status:** Accepted
+**Status:** Accepted; runtime ordering and the one-attachment boundary are
+superseded by ADR 0013. The closed authority model remains accepted.
 
 **Date:** 2026-07-19
 
@@ -79,8 +80,10 @@ current module and live memory
   -> one complete GNames Walk
   -> GObjects and core UObject discovery
   -> one complete GObjects Walk
-  -> GWorld discovery
   -> reflection-layout discovery and declaration capture
+  -> verify and emit the SDK and SDK index
+  -> detach and reattach to the same PID
+  -> GWorld discovery from the retained Object Snapshot
   -> bounded runtime-offset discovery
 ```
 
@@ -320,8 +323,9 @@ Their historical text and other preserved decisions remain decision history.
   carry typed evidence, candidate accounting, and invocation identity.
 - Offline schema-2 indexes and current generated values cannot be promoted into
   the new evidence model; a new live semantic capture is required.
-- Runtime probes remain local to one deep capture module and reuse the retained
-  snapshots, preserving the single-pass traversal contract.
+- Runtime probes remain local to the deep `LiveRuntimeCapture` operation and
+  reuse snapshots retained by `LiveCapture`, preserving the single-pass
+  traversal contract across the SDK-first reattachment seam.
 - Architecture enforcement cannot pass repository-wide until the legacy
   production path and prohibited manifest fields are removed. This ADR governs
   that migration immediately: new code may not add another static authority or

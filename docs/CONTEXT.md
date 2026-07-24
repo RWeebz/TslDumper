@@ -199,20 +199,29 @@ labeling its stored numbers as semantic evidence.
 
 ## Discovery stages and dependencies
 
-The production capture is one deep live-capture module. Callers request a
-capture; the implementation owns the dependency ordering, bounded probes,
-accounting, and evidence construction.
+The production pipeline has two deep live operations separated by a durable
+SDK boundary. Callers do not invoke bootstrap typestates, registry walks,
+reflection traversal, or individual runtime detectors; each deep module owns
+its dependency ordering, bounded probes, accounting, and evidence construction.
 
-The public production interface accepts an attached Memory Reader, captured
-module, validated Pattern Catalog, and Capture Request, then returns one
-detached Capture Result. The caller does not invoke bootstrap stages, registry
-walks, reflection traversal, or runtime discovery individually. `LiveCapture`
-owns all of those operations and retains their intermediate snapshots so no
-downstream stage can trigger another complete registry walk.
+`LiveCapture` accepts the first attached Memory Reader, captured module,
+validated Pattern Catalog, and Capture Request. It owns bootstrap, the one
+complete walk of each registry, and reflection declaration capture, then
+returns a detached Capture Result plus a private current-session runtime
+handoff. The SDK and SDK index are verified and written before this attachment
+is closed.
 
-Process attachment, YAML/file parsing, and final artifact writes remain outside
-`LiveCapture`. This keeps transport and filesystem adapters replaceable while
-making the exactly-once live operation enforceable at one interface.
+`LiveRuntimeCapture` accepts a fresh attachment to the same PID, a freshly
+captured matching module, the SDK index reloaded from JSON, the validated
+Pattern Catalog, and the private handoff. It owns GWorld and all requested
+Runtime Semantic Discovery. The handoff retains the Object Snapshot so this
+phase cannot trigger another complete registry walk; its ephemeral addresses
+are never serialized as detached authority.
+
+Process attachment, YAML/file parsing, the durable JSON handoff, and final
+artifact writes remain outside both deep modules. This keeps transport and
+filesystem adapters replaceable while making the exactly-once registry
+operation enforceable at their interfaces.
 
 ### 1. Bootstrap Semantic Discovery
 
@@ -247,12 +256,12 @@ memory, and exact class identities. It covers GWorld and native consumer facts
 such as world ownership chains, actor arrays, runtime transforms, temporal
 velocity, skeletal storage, and trajectory configuration.
 
-This work runs inside `LiveCapture` while the process is attached. The capture
-resolves the current ephemeral UWorld through the validated GWorld candidate and
-retained Object Snapshot, traverses the required live World/Level/Actor and
-component relationships, and completes every requested runtime detector before
-returning. Absolute live object addresses are traversal state, not generated
-offsets and not detached authority.
+This work runs inside `LiveRuntimeCapture` after the SDK is durable and the CLI
+has reattached to the same PID. It resolves the current ephemeral UWorld through
+the validated GWorld candidate and retained Object Snapshot, traverses the
+required live World/Level/Actor and component relationships, and completes every
+requested runtime detector before returning. Absolute live object addresses are
+traversal state, not generated offsets and not detached authority.
 
 A production capture attempts every supported runtime detector once. A missing,
 ambiguous, unsupported, or read-failed optional detector becomes a typed
@@ -267,8 +276,8 @@ offsets merely because consumers expose them.
 The detached Offset Generator does not attach to a process or perform Runtime
 Semantic Discovery. It resolves Property Offsets from exact SDK declarations and
 consumes already accepted Runtime Discovery records for Native Offsets. If a
-required detector was not completed by `LiveCapture`, generation fails with a
-missing result and a new capture is required.
+required detector was not completed by `LiveRuntimeCapture`, generation fails
+with a missing result and a new capture is required.
 
 ## The bootstrap circular dependency
 
@@ -287,10 +296,12 @@ current module and live memory
   -> one complete GNames Walk
   -> GObjects and core UObject discovery
   -> one complete GObjects Walk
-  -> GWorld discovery
   -> reflection-layout discovery and declaration capture
+  -> verify and emit the SDK and SDK index
+  -> detach and reattach to the same PID
+  -> GWorld discovery from the retained Object Snapshot
   -> bounded runtime-offset discovery
-  -> detached SDK index and generated artifacts
+  -> enriched SDK index and generated artifacts
 ```
 
 Some stages constrain one another and may use bounded candidate probes, but a
@@ -413,11 +424,13 @@ copied routine, old output, or static fallback. Property Offset resolution and
 ordinary post-walk Runtime Semantic Discovery do not introduce additional
 Signature Scanning dependencies.
 
-### Single-pass handoff and provenance
+### Two-attachment handoff and provenance
 
 Tests prove one complete GNames Walk and one complete GObjects Walk, deny later
-registry access, verify release-mode terminal accounting, reject build/capture
-mismatches, and enforce the generated constant/provenance bijection.
+registry access, cross a JSON serialization/deserialization boundary, verify
+the same PID and module/build provenance on reattachment, verify release-mode
+terminal accounting, reject build/capture mismatches, and enforce the generated
+constant/provenance bijection.
 
 Architecture-policy tests inspect production structure and configuration rather
 than banning words repository-wide. Historical ADR text, diagnostics, and

@@ -704,6 +704,7 @@ pub fn discover_component_transform_from_retained_actors(
     objects: &ObjectSnapshot,
     snapshot: &SdkSnapshot,
     selected_actor_addresses: &[u64],
+    sampling: crate::capture_profile::RuntimeSampling,
 ) -> ComponentTransformDiscovery {
     let root_component = SdkSelector {
         package: "Engine".into(),
@@ -881,7 +882,7 @@ pub fn discover_component_transform_from_retained_actors(
         .iter()
         .filter_map(|address| objects.get(*address))
         .filter(|object| actor_classes.contains(&object.class_ptr))
-        .take(MAX_COMPONENT_TRANSFORM_SAMPLES)
+        .take(sampling.component_sample_limit)
         .collect::<Vec<_>>();
     if actor_samples.len() < 2 {
         return unresolved_component_transform(
@@ -1407,6 +1408,7 @@ pub fn discover_component_velocity_from_transform(
     objects: &ObjectSnapshot,
     snapshot: &SdkSnapshot,
     transform: &ComponentTransformDiscovery,
+    sampling: crate::capture_profile::RuntimeSampling,
 ) -> RuntimeDiscoveryRecord {
     let transform_value = match (
         transform.component_to_world.outcome.value(),
@@ -1510,7 +1512,7 @@ pub fn discover_component_velocity_from_transform(
         .samples
         .iter()
         .copied()
-        .take(MAX_COMPONENT_VELOCITY_SAMPLES)
+        .take(sampling.component_sample_limit)
         .collect::<Vec<_>>();
     if samples.len() < 2 {
         return unresolved_component_velocity(
@@ -1538,8 +1540,8 @@ pub fn discover_component_velocity_from_transform(
         .collect::<Vec<_>>();
     let epoch_one = CapturedRanges::capture(memory, &requests);
     let epoch_one_completed = std::time::Instant::now();
-    std::thread::sleep(std::time::Duration::from_nanos(
-        MIN_COMPONENT_VELOCITY_ELAPSED_NANOS,
+    std::thread::sleep(std::time::Duration::from_millis(
+        sampling.temporal_interval_millis,
     ));
     let epoch_two = CapturedRanges::capture(memory, &requests);
     let elapsed_nanos = epoch_one_completed

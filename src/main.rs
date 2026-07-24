@@ -28,7 +28,6 @@ mod tui;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use memory::{AttachedProcess, MemoryTransport, MemoryTuning};
-use offset_generator::SelectionManifest;
 use pe_dumper::PeDumper;
 use sdk_snapshot::{RequestedOutputs, SdkSnapshot};
 use std::io::IsTerminal;
@@ -68,7 +67,7 @@ enum Commands {
 }
 
 #[derive(Args, Debug, Clone)]
-struct LiveArgs {
+struct CaptureArgs {
     /// Live-memory transport
     #[arg(long, value_enum, default_value_t = MemoryTransport::Process)]
     memory_transport: MemoryTransport,
@@ -87,13 +86,31 @@ struct LiveArgs {
     /// Also reconstruct TslGame_dump.exe in the output directory
     #[arg(long)]
     dump_pe: bool,
+    /// Maximum Actor/component identities used by each bounded runtime detector
+    #[arg(long, default_value_t = 4_096)]
+    runtime_sample_limit: usize,
+    /// Delay between temporal runtime samples in milliseconds
+    #[arg(long, default_value_t = 50)]
+    runtime_interval_ms: u64,
+}
+
+#[derive(Args, Debug, Clone)]
+struct LiveArgs {
+    #[command(flatten)]
+    capture: CaptureArgs,
+    /// Rolling semantic offset selection manifest
+    #[arg(long, default_value = DEFAULT_SELECTIONS)]
+    selections: PathBuf,
+    /// Generate immediately after capture without opening the TUI
+    #[arg(long)]
+    generate: bool,
 }
 
 #[derive(Args, Debug, Clone)]
 struct SdkDumpArgs {
     #[command(flatten)]
-    live: LiveArgs,
-    /// Also write the machine-readable SDK index to this path
+    capture: CaptureArgs,
+    /// Machine-readable SDK index path (defaults to <output>/sdk-index.json)
     #[arg(long)]
     sdk_index: Option<PathBuf>,
 }
@@ -161,12 +178,6 @@ struct OffsetGeneratorArgs {
     generate: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReviewDecision {
-    Generate,
-    Review,
-}
-
 fn main() -> anyhow::Result<()> {
     initialize_tracing();
     let cli = Cli::parse_from(normalized_args(std::env::args_os()));
@@ -207,13 +218,13 @@ fn initialize_tracing() {
 }
 
 fn run_sdk_dump(args: SdkDumpArgs) -> anyhow::Result<()> {
-    let output = workspace_write_path(&args.live.output)?;
-    let index = args
-        .sdk_index
-        .as_deref()
-        .map(workspace_write_path)
-        .transpose()?;
-    capture_and_emit(&args.live, &output, index.as_deref())?;
+    let output = workspace_write_path(&args.capture.output)?;
+    let index = workspace_write_path(
+        &args
+            .sdk_index
+            .unwrap_or_else(|| output.join("sdk-index.json")),
+    )?;
+    capture_and_emit(&args.capture, &output, &index)?;
     Ok(())
 }
 
@@ -289,39 +300,33 @@ fn run_pattern_catalog_init(args: PatternCatalogInitArgs) -> anyhow::Result<()> 
 }
 
 fn run_full(args: LiveArgs) -> anyhow::Result<()> {
-    let output = workspace_write_path(&args.output)?;
+    let output = workspace_write_path(&args.capture.output)?;
     let index_path = workspace_write_path(&output.join("sdk-index.json"))?;
     let rust_path = workspace_write_path(&output.join("offsets.rs"))?;
-    let selections_path = workspace_write_path(Path::new(DEFAULT_SELECTIONS))?;
+    let selections_path = workspace_write_path(&args.selections)?;
 
-    let snapshot = capture_and_emit(&args, &output, Some(&index_path))?;
+    let snapshot = capture_and_emit(&args.capture, &output, &index_path)?;
     let manifest = offset_generator::load_or_new_manifest(&selections_path)
         .context("load the semantic offset selector manifest after preserving SDK outputs")?;
-    match review_decision(&snapshot, &manifest) {
-        ReviewDecision::Generate => {
-            let provenance_path = offset_generator::save_and_generate(
-                &snapshot,
-                &manifest,
-                &selections_path,
-                &rust_path,
-            )?;
-            tracing::info!(
-                path = %rust_path.display(),
-                provenance = %provenance_path.display(),
-                "Generated semantic SDK offsets"
-            );
-            Ok(())
-        }
-        ReviewDecision::Review if interactive_terminal() => {
-            tui::run(snapshot, manifest, selections_path, rust_path)
-        }
-        ReviewDecision::Review => anyhow::bail!(
+    if args.generate {
+        let provenance_path =
+            offset_generator::generate_artifacts(&snapshot, &manifest, &rust_path)?;
+        tracing::info!(
+            path = %rust_path.display(),
+            provenance = %provenance_path.display(),
+            "Generated semantic SDK offsets"
+        );
+        return Ok(());
+    }
+    if !interactive_terminal() {
+        anyhow::bail!(
             "SDK offset review requires an interactive terminal; SDK and index were preserved. Run: dumper offset-generator --index \"{}\" --selections \"{}\" --output \"{}\"",
             index_path.display(),
             selections_path.display(),
             rust_path.display()
-        ),
+        );
     }
+    tui::run(snapshot, manifest, selections_path, rust_path)
 }
 
 fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
@@ -330,8 +335,7 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
     let index = SdkSnapshot::load(&args.index)?;
     let manifest = offset_generator::load_or_new_manifest(&selections)?;
     if args.generate {
-        let provenance_path =
-            offset_generator::save_and_generate(&index, &manifest, &selections, &output)?;
+        let provenance_path = offset_generator::generate_artifacts(&index, &manifest, &output)?;
         tracing::info!(
             path = %output.display(),
             provenance = %provenance_path.display(),
@@ -351,9 +355,9 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
 }
 
 fn capture_and_emit(
-    args: &LiveArgs,
+    args: &CaptureArgs,
     output: &Path,
-    index_path: Option<&Path>,
+    index_path: &Path,
 ) -> anyhow::Result<SdkSnapshot> {
     let pattern_catalog = pattern_catalog::ValidatedPatternCatalog::load(&args.pattern_catalog)
         .with_context(|| {
@@ -369,71 +373,238 @@ fn capture_and_emit(
         .with_context(|| format!("create SDK output directory {}", output.display()))?;
     let tuning = MemoryTuning::default();
     tuning.validate()?;
+    let runtime_sampling = capture_profile::RuntimeSampling {
+        component_sample_limit: args.runtime_sample_limit,
+        temporal_interval_millis: args.runtime_interval_ms,
+    };
+    runtime_sampling.validate()?;
+    let capture_request =
+        capture_profile::CaptureRequest::first_milestone().with_runtime_sampling(runtime_sampling);
     memory::configure_compute_workers(tuning.compute_workers)?;
-    let attached =
-        AttachedProcess::attach(args.memory_transport, &args.process, &args.driver, tuning)?;
-    let module_base = attached.module_base;
-    let game_version = game_version::detect_from_memory(&attached.memory, module_base)
-        .context("detect live TslGame version metadata")?;
-    let captured_module = bootstrap::capture_executable_sections(&attached.memory, module_base)?;
-    let result = live_capture::LiveCapture::new(
-        &attached.memory,
-        module_base,
-        &captured_module,
-        &pattern_catalog,
-        capture_profile::CaptureRequest::first_milestone(),
-        game_version,
-        attached.tuning,
-    )
-    .capture()?;
-    for diagnostic in &result.capture.diagnostics {
-        tracing::debug!(diagnostic, "Reflection metadata omission");
-    }
-    require_dumpable_snapshot(&result.capture.snapshot, &result.summary)?;
+    let sdk_phase = (|| -> anyhow::Result<_> {
+        let attached =
+            AttachedProcess::attach(args.memory_transport, &args.process, &args.driver, tuning)
+                .context("attach SDK/declaration capture phase")?;
+        let module_base = attached.module_base;
+        let game_version = game_version::detect_from_memory(&attached.memory, module_base)
+            .context("detect live TslGame version metadata")?;
+        let captured_module =
+            bootstrap::capture_executable_sections(&attached.memory, module_base)?;
+        let result = live_capture::LiveCapture::new(
+            &attached.memory,
+            module_base,
+            &captured_module,
+            &pattern_catalog,
+            capture_request.clone(),
+            game_version,
+            attached.tuning,
+        )
+        .capture()?;
+        for diagnostic in &result.capture.diagnostics {
+            tracing::debug!(diagnostic, "Reflection metadata omission");
+        }
+        require_dumpable_snapshot(&result.capture.snapshot, &result.summary)?;
 
-    result.capture.snapshot.emit_with_registries(
-        RequestedOutputs {
-            cpp_directory: Some(output.to_path_buf()),
-            index_path: index_path.map(Path::to_path_buf),
-        },
-        Some(&result.capture.registries),
-    )?;
-    if args.dump_pe {
-        let path = output.join("TslGame_dump.exe");
-        PeDumper::new(&attached.memory, module_base)
-            .dump_to_file(&path)
-            .with_context(|| format!("write optional PE dump {}", path.display()))?;
-    }
+        if args.dump_pe {
+            let path = output.join("TslGame_dump.exe");
+            PeDumper::new(&attached.memory, module_base)
+                .dump_to_file(&path)
+                .with_context(|| format!("write optional PE dump {}", path.display()))?;
+        }
+        result.capture.snapshot.emit_with_registries(
+            RequestedOutputs {
+                cpp_directory: Some(output.to_path_buf()),
+                index_path: Some(index_path.to_path_buf()),
+            },
+            Some(&result.capture.registries),
+        )?;
+        tracing::info!(
+            pid = attached.pid,
+            output = %output.display(),
+            "SDK and detached JSON emitted; closing the first attachment before runtime discovery"
+        );
+        Ok((
+            result.capture.snapshot,
+            result.runtime_handoff,
+            result.summary,
+            attached.pid,
+        ))
+    })();
+    let (sdk_snapshot, runtime_handoff, summary, first_pid) =
+        preserve_capture_failure(sdk_phase, output, CapturePhase::SdkCapture)?;
+
+    drop(sdk_snapshot);
+    let runtime_phase = (|| -> anyhow::Result<_> {
+        let detached_snapshot = SdkSnapshot::load(index_path)
+            .context("reload the emitted SDK JSON before runtime reattachment")?;
+        let attached =
+            AttachedProcess::attach(args.memory_transport, &args.process, &args.driver, tuning)
+                .context("reattach runtime/GWorld discovery phase")?;
+        require_same_runtime_process(first_pid, attached.pid)?;
+        let captured_module =
+            bootstrap::capture_executable_sections(&attached.memory, attached.module_base)?;
+        let runtime_snapshot = live_capture::LiveRuntimeCapture::new(
+            &attached.memory,
+            attached.module_base,
+            &captured_module,
+            &pattern_catalog,
+            detached_snapshot,
+            runtime_handoff,
+        )
+        .capture()?;
+        runtime_snapshot
+            .write_index(index_path)
+            .context("replace the base SDK JSON with completed runtime evidence")?;
+        Ok(runtime_snapshot)
+    })();
+    let runtime_snapshot =
+        preserve_capture_failure(runtime_phase, output, CapturePhase::RuntimeReattach)?;
     tracing::info!(
-        gnames_chunk_size = format!("0x{:X}", result.summary.configured_gnames_chunk_size),
-        names_reported = result.summary.names_reported,
-        names_accepted = result.summary.names_accepted,
-        names_empty = result.summary.names_empty,
-        names_invalid = result.summary.names_invalid,
-        names_invalid_mapping = result.summary.names_invalid_mapping,
-        names_non_resident = result.summary.names_non_resident,
-        names_partial = result.summary.names_partial,
-        names_mapping_changed = result.summary.names_mapping_changed,
-        names_transport_failed = result.summary.names_transport_failed,
-        names_unreadable = result.summary.names_unreadable,
-        names_undecodable = result.summary.names_undecodable,
-        objects_reported = result.summary.objects_reported,
-        objects_accepted = result.summary.objects_accepted,
-        objects_empty = result.summary.objects_empty,
-        objects_invalid = result.summary.objects_invalid,
-        objects_invalid_mapping = result.summary.objects_invalid_mapping,
-        objects_non_resident = result.summary.objects_non_resident,
-        objects_partial = result.summary.objects_partial,
-        objects_mapping_changed = result.summary.objects_mapping_changed,
-        objects_transport_failed = result.summary.objects_transport_failed,
-        objects_unreadable = result.summary.objects_unreadable,
-        objects_undecodable = result.summary.objects_undecodable,
-        reflection_omissions = result.summary.reflection_omissions,
-        sdk_packages = result.capture.snapshot.packages.len(),
+        gnames_chunk_size = format!("0x{:X}", summary.configured_gnames_chunk_size),
+        names_reported = summary.names_reported,
+        names_accepted = summary.names_accepted,
+        names_empty = summary.names_empty,
+        names_invalid = summary.names_invalid,
+        names_invalid_mapping = summary.names_invalid_mapping,
+        names_non_resident = summary.names_non_resident,
+        names_partial = summary.names_partial,
+        names_mapping_changed = summary.names_mapping_changed,
+        names_transport_failed = summary.names_transport_failed,
+        names_unreadable = summary.names_unreadable,
+        names_undecodable = summary.names_undecodable,
+        objects_reported = summary.objects_reported,
+        objects_accepted = summary.objects_accepted,
+        objects_empty = summary.objects_empty,
+        objects_invalid = summary.objects_invalid,
+        objects_invalid_mapping = summary.objects_invalid_mapping,
+        objects_non_resident = summary.objects_non_resident,
+        objects_partial = summary.objects_partial,
+        objects_mapping_changed = summary.objects_mapping_changed,
+        objects_transport_failed = summary.objects_transport_failed,
+        objects_unreadable = summary.objects_unreadable,
+        objects_undecodable = summary.objects_undecodable,
+        reflection_omissions = summary.reflection_omissions,
+        sdk_packages = runtime_snapshot.packages.len(),
         output = %output.display(),
-        "SDK dump completed"
+        "Two-attachment SDK and runtime capture completed"
     );
-    Ok(result.capture.snapshot)
+    Ok(runtime_snapshot)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CapturePhase {
+    SdkCapture,
+    RuntimeReattach,
+}
+
+impl CapturePhase {
+    fn stage(self) -> &'static str {
+        match self {
+            Self::SdkCapture => "sdk_capture",
+            Self::RuntimeReattach => "runtime_reattach",
+        }
+    }
+
+    fn sdk_preserved(self) -> bool {
+        matches!(self, Self::RuntimeReattach)
+    }
+}
+
+fn preserve_capture_failure<T>(
+    result: anyhow::Result<T>,
+    output: &Path,
+    phase: CapturePhase,
+) -> anyhow::Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            match write_capture_failure(output, phase, &error) {
+                Ok(path) => tracing::error!(
+                    path = %path.display(),
+                    stage = phase.stage(),
+                    sdk_preserved = phase.sdk_preserved(),
+                    "Capture phase failed; diagnostic bundle written"
+                ),
+                Err(bundle_error) => tracing::error!(
+                    stage = phase.stage(),
+                    sdk_preserved = phase.sdk_preserved(),
+                    error = %bundle_error,
+                    "Capture phase failed and its diagnostic bundle could not be written"
+                ),
+            }
+            Err(error)
+        }
+    }
+}
+
+fn write_capture_failure(
+    output: &Path,
+    phase: CapturePhase,
+    error: &anyhow::Error,
+) -> anyhow::Result<PathBuf> {
+    let diagnostics = output.join("diagnostics");
+    std::fs::create_dir_all(&diagnostics).with_context(|| {
+        format!(
+            "create capture diagnostics directory {}",
+            diagnostics.display()
+        )
+    })?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("capture diagnostic timestamp precedes Unix epoch")?
+        .as_nanos();
+    let path = diagnostics.join(format!("capture-failure-{nonce}.json"));
+    let runtime_failure = error.downcast_ref::<live_capture::RuntimeCaptureFailure>();
+    let reflection_failure = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reflection_layout::ReflectionRoleFailure>());
+    let runtime_discoveries = runtime_failure
+        .map(|failure| failure.snapshot().runtime_discoveries.as_slice())
+        .unwrap_or_default();
+    let mut candidate_accounting = runtime_discoveries
+        .iter()
+        .map(|record| {
+            serde_json::json!({
+                "id": record.id,
+                "status": record.outcome.status(),
+                "accounting": record.accounting,
+            })
+        })
+        .collect::<Vec<_>>();
+    if let Some(failure) = reflection_failure {
+        candidate_accounting.push(serde_json::json!({
+            "id": failure.role(),
+            "status": "failed",
+            "accounting": failure.accounting(),
+        }));
+    }
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "stage": phase.stage(),
+        "sdk_preserved": phase.sdk_preserved(),
+        "error": format!("{error:#}"),
+        "candidate_accounting": candidate_accounting,
+        "accounting_status": if runtime_failure.is_some() {
+            "retained_runtime_outcomes"
+        } else if reflection_failure.is_some() {
+            "retained_reflection_role_outcome"
+        } else {
+            "unavailable_before_typed_failure_boundary"
+        },
+        "runtime_discoveries": runtime_discoveries,
+    });
+    std::fs::write(&path, serde_json::to_vec_pretty(&document)?)
+        .with_context(|| format!("write capture diagnostic bundle {}", path.display()))?;
+    Ok(path)
+}
+
+fn require_same_runtime_process(sdk_pid: u32, runtime_pid: u32) -> anyhow::Result<()> {
+    if sdk_pid != runtime_pid {
+        anyhow::bail!(
+            "runtime reattachment selected PID {runtime_pid}, but SDK capture used PID {sdk_pid}; refusing stale retained addresses"
+        );
+    }
+    Ok(())
 }
 
 fn require_dumpable_snapshot(
@@ -450,20 +621,6 @@ fn require_dumpable_snapshot(
         );
     }
     Ok(())
-}
-
-fn review_decision(index: &SdkSnapshot, manifest: &SelectionManifest) -> ReviewDecision {
-    if manifest.reflection.is_empty() {
-        return ReviewDecision::Review;
-    }
-    if offset_generator::classify_manifest(index, manifest)
-        .iter()
-        .all(offset_generator::SelectionResolution::can_generate)
-    {
-        ReviewDecision::Generate
-    } else {
-        ReviewDecision::Review
-    }
 }
 
 fn interactive_terminal() -> bool {
@@ -510,12 +667,7 @@ fn lexical_normalize(path: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdk_snapshot::{
-        AggregateKind, BoundaryKind, NormalizedType, SDK_INDEX_SCHEMA_VERSION, SdkAggregate,
-        SdkPackage, SdkProperty, SdkSelector,
-    };
     use clap::CommandFactory;
-    use std::collections::BTreeMap;
 
     #[test]
     fn help_exposes_product_and_research_commands() {
@@ -645,77 +797,146 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_non_unchanged_selections_require_review() {
-        let index = SdkSnapshot::default();
-        assert_eq!(
-            review_decision(&index, &SelectionManifest::default()),
-            ReviewDecision::Review
-        );
+    fn runtime_reattach_requires_the_sdk_capture_pid() {
+        require_same_runtime_process(36544, 36544).unwrap();
+        let error = require_same_runtime_process(36544, 40000)
+            .expect_err("a different runtime PID would make retained addresses stale")
+            .to_string();
+        assert!(error.contains("refusing stale retained addresses"));
     }
 
     #[test]
-    fn exact_selectors_generate_without_numeric_acceptance_but_missing_selectors_require_review() {
-        let index = SdkSnapshot {
-            schema_version: SDK_INDEX_SCHEMA_VERSION,
-            provenance: sdk_snapshot::test_provenance("v1", 1, 2),
-            packages: BTreeMap::from([(
-                "Engine".into(),
-                SdkPackage {
-                    classes: vec![SdkAggregate {
-                        kind: AggregateKind::Class,
-                        package: "Engine".into(),
-                        name: "Actor".into(),
-                        cpp_name: "AActor".into(),
-                        super_cpp_name: None,
-                        super_size: 0,
-                        size: 0x100,
-                        alignment: 8,
-                        properties: vec![SdkProperty {
-                            name: "RootComponent".into(),
-                            cpp_type: "USceneComponent*".into(),
-                            offset: 0x20,
-                            element_size: 8,
-                            array_dim: 1,
-                            size: 8,
-                            flags: 0,
-                            bool_mask: None,
-                            normalized_type: NormalizedType {
-                                boundary: BoundaryKind::UObjectReference,
-                                target: None,
-                            },
-                        }],
-                        functions: vec![],
-                    }],
-                    ..SdkPackage::default()
-                },
-            )]),
-            bootstrap_discoveries: vec![],
-            runtime_discoveries: vec![],
-        };
-        let mut manifest = SelectionManifest {
-            schema_version: offset_generator::SELECTION_SCHEMA_VERSION,
-            profile: crate::capture_profile::OutputProfile::FirstMilestone,
-            reflection: vec![offset_generator::ReflectionSelection {
-                name: "ROOT_COMPONENT".into(),
-                selector: offset_generator::ReflectionSelector::ExactPath {
-                    path: vec![SdkSelector {
-                        package: "Engine".into(),
-                        owner_kind: AggregateKind::Class,
-                        owner: "Actor".into(),
-                        property: "RootComponent".into(),
-                    }],
-                },
-            }],
-        };
+    fn capture_failure_bundle_preserves_the_original_error_and_phase_authority() {
+        let root = std::env::temp_dir().join(format!(
+            "dumper_failure_bundle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let error = preserve_capture_failure::<()>(
+            Err(anyhow::anyhow!("reflection layout did not close")),
+            &root,
+            CapturePhase::SdkCapture,
+        )
+        .expect_err("the primary capture error must remain the command error");
+        assert!(
+            error
+                .to_string()
+                .contains("reflection layout did not close")
+        );
 
-        assert_eq!(review_decision(&index, &manifest), ReviewDecision::Generate);
-        let offset_generator::ReflectionSelector::ExactPath { path } =
-            &mut manifest.reflection[0].selector
-        else {
-            unreachable!()
+        let diagnostics = std::fs::read_dir(root.join("diagnostics"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(diagnostics[0].path()).unwrap()).unwrap();
+        assert_eq!(document["stage"], "sdk_capture");
+        assert_eq!(document["sdk_preserved"], false);
+        assert!(
+            document["error"]
+                .as_str()
+                .unwrap()
+                .contains("reflection layout did not close")
+        );
+        assert_eq!(
+            document["accounting_status"],
+            "unavailable_before_typed_failure_boundary"
+        );
+        assert_eq!(
+            document["candidate_accounting"].as_array().unwrap().len(),
+            0
+        );
+
+        let mut snapshot = SdkSnapshot::default();
+        snapshot
+            .runtime_discoveries
+            .push(capture_profile::unsupported_optional_record(
+                sdk_snapshot::RuntimeOffsetId::GWorld,
+                snapshot.provenance.build.clone(),
+                snapshot.provenance.capture_id.clone(),
+                "no unique live World",
+            ));
+        let runtime_error = live_capture::RuntimeCaptureFailure::new(
+            snapshot,
+            anyhow::anyhow!("runtime profile did not close"),
+        );
+        let path = write_capture_failure(
+            &root,
+            CapturePhase::RuntimeReattach,
+            &anyhow::Error::new(runtime_error),
+        )
+        .unwrap();
+        let runtime_document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            runtime_document["accounting_status"],
+            "retained_runtime_outcomes"
+        );
+        assert_eq!(
+            runtime_document["candidate_accounting"][0]["status"],
+            "unsupported"
+        );
+        assert_eq!(
+            runtime_document["runtime_discoveries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_generate_and_selections_are_explicit_cli_modes() {
+        let default =
+            Cli::try_parse_from(["dumper", "run", "--pattern-catalog", "reviewed.yaml"]).unwrap();
+        let Commands::Run(default) = default.command else {
+            panic!("expected run command");
         };
-        path[0].property = "Missing".into();
-        assert_eq!(review_decision(&index, &manifest), ReviewDecision::Review);
+        assert!(!default.generate);
+        assert_eq!(default.selections, PathBuf::from(DEFAULT_SELECTIONS));
+
+        let generate = Cli::try_parse_from([
+            "dumper",
+            "run",
+            "--pattern-catalog",
+            "reviewed.yaml",
+            "--generate",
+            "--selections",
+            "custom.toml",
+        ])
+        .unwrap();
+        let Commands::Run(generate) = generate.command else {
+            panic!("expected run command");
+        };
+        assert!(generate.generate);
+        assert_eq!(generate.selections, PathBuf::from("custom.toml"));
+
+        assert!(
+            Cli::try_parse_from([
+                "dumper",
+                "sdk-dump",
+                "--pattern-catalog",
+                "reviewed.yaml",
+                "--generate",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "dumper",
+                "sdk-dump",
+                "--pattern-catalog",
+                "reviewed.yaml",
+                "--selections",
+                "ignored.toml",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -802,16 +1023,19 @@ mod tests {
         let catalog = root.join("malformed.yaml");
         let output = root.join("capture-output");
         std::fs::write(&catalog, "schema_version: 1\npatterns: []\n").unwrap();
-        let args = LiveArgs {
+        let args = CaptureArgs {
             memory_transport: MemoryTransport::Process,
             driver: "127.0.0.1:9095".into(),
             process: "must-not-attach.exe".into(),
             output: output.clone(),
             pattern_catalog: catalog,
             dump_pe: false,
+            runtime_sample_limit: 4_096,
+            runtime_interval_ms: 50,
         };
 
-        let error = capture_and_emit(&args, &output, None)
+        let index = output.join("sdk-index.json");
+        let error = capture_and_emit(&args, &output, &index)
             .expect_err("a malformed catalog must stop before attachment/output promotion");
         assert!(format!("{error:#}").contains("Pattern Catalog"));
         assert!(
@@ -846,16 +1070,19 @@ patterns:
 "#,
         )
         .unwrap();
-        let args = LiveArgs {
+        let args = CaptureArgs {
             memory_transport: MemoryTransport::Process,
             driver: "127.0.0.1:9095".into(),
             process: "must-not-attach.exe".into(),
             output: output.clone(),
             pattern_catalog: catalog,
             dump_pe: false,
+            runtime_sample_limit: 4_096,
+            runtime_interval_ms: 50,
         };
 
-        let error = capture_and_emit(&args, &output, None)
+        let index = output.join("sdk-index.json");
+        let error = capture_and_emit(&args, &output, &index)
             .expect_err("incomplete catalog coverage must fail before attachment");
         let error = format!("{error:#}");
         assert!(error.contains("complete Pattern Catalog coverage before attachment"));

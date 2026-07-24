@@ -720,6 +720,7 @@ pub struct AttachedProcess {
     pub memory: SelectedMemory,
     pub module_base: u64,
     pub tuning: MemoryTuning,
+    pub pid: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -781,6 +782,7 @@ impl AttachedProcess {
             memory,
             module_base,
             tuning,
+            pid: selected.pid,
         })
     }
 }

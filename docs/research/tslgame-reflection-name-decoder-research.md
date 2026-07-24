@@ -540,3 +540,70 @@ through live GNames. Until the reflection-ABI and production-discovery questions
 close with exactly-one current-invocation evidence, however, reflection-layout
 discovery must still report unsupported/ambiguous instead of consuming a
 research fixture.
+
+## 2026-07-24 reflection-layout promotion update
+
+The current target is the customized UE4.16.3-based TslGame lineage documented
+in [tslgame-unreal-engine-version.md](tslgame-unreal-engine-version.md). Its
+retained reflection nodes close as legacy UObject-backed `UField`/`UProperty`
+objects. Production must not relabel this graph as the later native
+`FField`/`FProperty` model.
+
+The observed module identity is PE timestamp `0x6A59CC87`, image size
+`0x19CE9000`, SHA-256
+`17F13F0B9E100CEC5A02150604FFCC97477C7CBFCDCE606F62BCBD86045D9F20`.
+The reviewed current-build code locators are:
+
+- `tslgame-reflection-ustruct-linker-v2`, whose linker site was observed at RVA
+  `0x644CF0`; and
+- `tslgame-reflection-field-constructor-v2`, whose initializer site was
+  observed at RVA `0x6C32F2`.
+
+Each locator had one live/static match in this build. The RVAs are research
+identity only. The production catalog stores the AOB and closed
+`reflection_layout_v2` decoder kind; it derives bounded member-displacement
+candidates from current module bytes and never selects by the recorded RVA.
+
+The exactly-one legacy layout closed as follows:
+
+| Semantic role | Selected member |
+|---|---:|
+| `UField::Next` | `+0x30` |
+| `UStruct::SuperStruct` | `+0x38` |
+| `UStruct::PropertiesSize` | `+0x50` |
+| `UStruct::Children` | `+0x70` |
+| `UStruct::MinAlignment` | `+0xD0` |
+| `UProperty::ArrayDim` / `ElementSize` | `+0x38` / `+0x3C` |
+| `UProperty::PropertyFlags` | `+0x48` |
+| plain owner-relative property offset | `+0x50` |
+| property type references | `+0x90` / `+0x98` |
+| `UBoolProperty` byte offset/masks | `+0x91` / `+0x92` / `+0x93` |
+| `UEnum::Names` / entry FName index | `+0x48` / `+0x0` |
+| `UFunction::FunctionFlags` | `+0x124` |
+
+The field-chain evidence distinguishes roles that happen to be numerically
+nearby. `UStruct + 0x70` produced mixed `UProperty`/`UFunction` Children chains.
+`+0x58` was a property-only PropertyLink head and `UProperty + 0x80` was its
+separate property-only successor, so neither may impersonate legacy Children or
+`UField::Next`. The dominant `+0x30` Next chain retained 649 of 653 same-owner
+links; four retained outliers were accounted rather than silently discarded.
+The sparse `+0x40` links were rejected. The old address-selected property
+offset at `+0x60`, the unrelated aggregate counter at `+0x280`, the enum entry
+word at `+0x4`, and neighboring function words were also rejected by their
+semantic cohorts.
+
+Replay fixtures preserve both reviewed instruction regions. Tests require one
+complete layout and cover truncated grammar, stack-frame displacement
+exclusion, ambiguous alignments, unrelated aggregate counters, omitted and
+wrong field links, property-only heads, sparse coincidental chains, and bounded
+metadata outliers. The outlier policy allows at most five percent (with one
+small-cohort allowance) while still requiring positive role-specific evidence;
+it is not a fallback to a known layout.
+
+A live release capture with the earlier all-samples metadata predicate reached
+this selector after exactly 1,146,000 GNames entries and 226,912 GObjects slots,
+then failed closed at `ArrayDim`/`ElementSize` because of a retained outlier.
+The bounded-cohort regression is now covered offline. The requested final live
+rerun was not performed because Windows UAC consent for protected-process
+attachment was canceled; this is a validation limitation, not authority for a
+different ABI or layout.

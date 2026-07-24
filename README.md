@@ -47,17 +47,17 @@ ADR 0007 defines the surviving operational contract:
 7. derive selected Property Offsets and Runtime Semantic Discovery results
    without rescanning either registry.
 
-The production boundary is one deep `LiveCapture` operation. The CLI attaches
-the selected Memory Transport, loads and validates the Pattern Catalog, calls
-the capture once, and writes the returned detached result. Bootstrap stages and
-registry walks are not public CLI choreography.
+The production boundary has two deep operations. `LiveCapture` owns bootstrap,
+the one complete walk of each registry, and reflection declarations. The CLI
+then writes the SDK and `sdk-index.json`, closes the first attachment, reloads
+and verifies the JSON, and reattaches to the same PID. `LiveRuntimeCapture` owns
+GWorld and the requested World, Level, Actor, and component Runtime Semantic
+Discovery without rescanning either registry.
 
-While attached, `LiveCapture` resolves the current UWorld and traverses the
-required live World, Level, Actor, and component relationships for Runtime
-Semantic Discovery. The detached Offset Generator never needs the ephemeral
-UWorld address: it consumes the resulting typed runtime records and derives
-reflected Property Offsets from the SDK. A missing runtime record requires a new
-capture, not an offline guess.
+The detached Offset Generator never needs the ephemeral UWorld address: it
+consumes the resulting typed runtime records and derives reflected Property
+Offsets from the SDK. A missing runtime record requires a new capture, not an
+offline guess. See ADR 0013 for the SDK-first failure and provenance contract.
 
 Every supported runtime detector is attempted once. Optional failures are
 recorded as typed omissions so `sdk-dump` can preserve a valid SDK; full offset
@@ -111,11 +111,11 @@ and never accepts a tool-observed address or value as authority.
 
 ## Current implementation status
 
-The self-contained current-schema replay crosses the complete `LiveCapture` and
-detached generation seam. A fresh production run still requires a reviewed,
-fully covered current-invocation Pattern Catalog and live acceptance evidence;
-historical generated artifacts and research observations are not authority for
-that run.
+The self-contained current-schema replay crosses `LiveCapture`, real SDK JSON
+serialization/deserialization, `LiveRuntimeCapture`, and detached generation.
+A fresh production run still requires a reviewed, fully covered
+current-invocation Pattern Catalog and live acceptance evidence; historical
+generated artifacts and research observations are not authority for that run.
 
 ## Commands
 

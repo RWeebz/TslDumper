@@ -1,11 +1,13 @@
 # Single-pass, profile-driven SDK dump
 
-**Status:** Superseded in part by ADR 0008 and ADR 0009. The single-pass
-traversal and explicit memory-transport decisions remain accepted. ADR 0009
-supersedes exact manually maintained Bootstrap Profiles, numeric current-build
-layouts, and all other static production authority; bootstrap must instead be
-proved by current-invocation semantic evidence. The historical text below is
-not current authority where it conflicts with ADR 0009 or
+**Status:** Superseded in part by ADR 0008, ADR 0009, and ADR 0013. The
+single-pass traversal and explicit memory-transport decisions remain accepted.
+ADR 0013 supersedes the one-attachment runtime boundary with an SDK-first
+detach/reattach seam. ADR 0009 supersedes exact manually maintained Bootstrap
+Profiles, numeric current-build layouts, and all other static production
+authority; bootstrap must instead be proved by current-invocation semantic
+evidence. The historical text below is not current authority where it conflicts
+with ADR 0009 or
 `docs/CONTEXT.md`.
 
 **Date:** 2026-07-17
@@ -24,20 +26,20 @@ indexes, or generated values as production authority. ADR 0009, ADR 0010,
 ADR 0011, ADR 0012, and `docs/CONTEXT.md` govern how current-invocation evidence
 must discover and validate every value consumed by the baseline.
 
-The operational boundary is one deep `LiveCapture` module. Its public interface
-accepts an attached Memory Reader, captured module, validated Pattern Catalog,
-and Capture Request, and returns one detached Capture Result. The caller cannot
-sequence bootstrap, registry, reflection, or runtime stages independently.
-`LiveCapture` owns their ordering and retained handoffs, which makes the one-walk
-contract enforceable instead of conventional. Attachment, catalog parsing, and
-artifact writes remain outside this module as adapters.
+The historical operational boundary was one deep `LiveCapture` module. Its
+public interface accepted an attached Memory Reader, captured module, validated
+Pattern Catalog, and Capture Request, and returned one detached Capture Result.
+The caller could not sequence bootstrap, registry, reflection, or runtime stages
+independently. `LiveCapture` owned their ordering and retained handoffs, which
+made the one-walk contract enforceable instead of conventional. Attachment,
+catalog parsing, and artifact writes remained outside this module as adapters.
 
-`LiveCapture` also owns live GWorld resolution and bounded World/Level/Actor and
-component traversal for Runtime Semantic Discovery. It returns accepted runtime
-records with the SDK Snapshot; ephemeral object addresses remain internal. The
-detached Offset Generator performs no process attachment. It derives Property
-Offsets from the SDK and consumes captured Runtime Discovery records for Native
-Offsets, failing when a required record is absent.
+Historically, `LiveCapture` also owned live GWorld resolution and bounded
+World/Level/Actor and component traversal for Runtime Semantic Discovery. ADR
+0013 moves those operations into `LiveRuntimeCapture` after the durable SDK
+boundary. The detached Offset Generator still performs no process attachment.
+It derives Property Offsets from the SDK and consumes captured Runtime Discovery
+records for Native Offsets, failing when a required record is absent.
 
 Each production capture attempts every supported runtime detector once. Optional
 missing or ambiguous discoveries are retained as typed omissions and do not

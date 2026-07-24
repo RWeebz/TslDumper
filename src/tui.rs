@@ -195,7 +195,7 @@ impl TuiState {
         self.resolutions = classify_manifest(&self.index, &self.manifest);
         self.saved_selection = self
             .saved_selection
-            .min(self.manifest.reflection.len().saturating_sub(1));
+            .min(self.saved_item_count().saturating_sub(1));
     }
 
     #[cfg(test)]
@@ -342,6 +342,36 @@ impl TuiState {
         Ok(())
     }
 
+    fn automatic_lines(&self) -> Vec<String> {
+        let mut lines = self
+            .index
+            .bootstrap_discoveries
+            .iter()
+            .map(|record| {
+                format!(
+                    "[auto/read-only] bootstrap {:?} status={}",
+                    record.id(),
+                    record.status_name()
+                )
+            })
+            .collect::<Vec<_>>();
+        lines.extend(self.index.runtime_discoveries.iter().map(|record| {
+            let status = record.outcome.status();
+            match record.outcome.value() {
+                Some(value) => format!(
+                    "[auto/read-only] runtime {:?} status={status:?} value={value:?}",
+                    record.id
+                ),
+                None => format!("[auto/read-only] runtime {:?} status={status:?}", record.id),
+            }
+        }));
+        lines
+    }
+
+    fn saved_item_count(&self) -> usize {
+        self.manifest.reflection.len() + self.automatic_lines().len()
+    }
+
     pub fn request_quit(&mut self) {
         if self.dirty && !self.quit_confirmation {
             self.quit_confirmation = true;
@@ -420,8 +450,8 @@ impl TuiState {
                         (self.browser_selection + 1).min(self.filtered_rows.len().saturating_sub(1))
                 }
                 Pane::Saved => {
-                    self.saved_selection = (self.saved_selection + 1)
-                        .min(self.manifest.reflection.len().saturating_sub(1))
+                    self.saved_selection =
+                        (self.saved_selection + 1).min(self.saved_item_count().saturating_sub(1))
                 }
             },
             KeyCode::Char('/') => self.input_mode = InputMode::Search(self.search.clone()),
@@ -641,14 +671,12 @@ fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
     let start = state
         .saved_selection
         .saturating_sub(capacity.saturating_sub(1));
-    let items = state
+    let mut items = state
         .manifest
         .reflection
         .iter()
         .zip(&state.resolutions)
         .enumerate()
-        .skip(start)
-        .take(capacity)
         .map(|(index, (entry, resolution))| {
             let path = match &entry.selector {
                 ReflectionSelector::ExactPath { path } => path
@@ -687,6 +715,30 @@ fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
             )))
         })
         .collect::<Vec<_>>();
+    let selection_count = items.len();
+    items.extend(
+        state
+            .automatic_lines()
+            .into_iter()
+            .enumerate()
+            .map(|(automatic_index, line)| {
+                let index = selection_count + automatic_index;
+                let style = if index == state.saved_selection {
+                    Style::default()
+                        .bg(Color::Blue)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                ListItem::new(Line::from(Span::styled(line, style)))
+            }),
+    );
+    let items = items
+        .into_iter()
+        .skip(start)
+        .take(capacity)
+        .collect::<Vec<_>>();
     let border = if state.active_pane == Pane::Saved {
         Color::Yellow
     } else {
@@ -697,7 +749,7 @@ fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border))
-                .title("Saved offsets"),
+                .title("Selections + automatic read-only"),
         ),
         area,
     );
@@ -891,6 +943,32 @@ mod tests {
         assert!(!state.should_quit);
         state.request_quit();
         assert!(state.should_quit);
+    }
+
+    #[test]
+    fn automatic_discoveries_are_visible_but_not_editable_selections() {
+        let mut state = state();
+        state.index.runtime_discoveries[0].outcome =
+            crate::sdk_snapshot::DiscoveryOutcome::Unsupported {
+                diagnostic: "runtime state was unsuitable".into(),
+            };
+        let lines = state.automatic_lines();
+        assert!(lines.iter().any(|line| line.contains("bootstrap Decrypt")));
+        assert!(lines.iter().any(|line| {
+            line.contains("runtime GWorld") && line.contains("status=Unsupported")
+        }));
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("[auto/read-only]"))
+        );
+        assert!(state.manifest.reflection.is_empty());
+        state.active_pane = Pane::Saved;
+        for _ in 0..lines.len() + 2 {
+            state.handle_normal_key(KeyCode::Down);
+        }
+        assert_eq!(state.saved_selection, lines.len() - 1);
+        assert!(state.selected_saved_index().is_none());
     }
 
     #[test]

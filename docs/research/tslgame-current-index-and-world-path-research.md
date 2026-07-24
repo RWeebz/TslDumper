@@ -439,3 +439,44 @@ The evidence is sufficient to reject the whole-mask decoder and the retained-UOb
 6. add positive fixtures and adversarial negatives before promotion.
 
 The transient process addresses, offsets, keys, and array contents in this note remain current-build fixtures. They must not become policy constants merely because they closed successfully in this session.
+
+## 2026-07-24 implementation update: SDK-first runtime reattachment
+
+The earlier “one deep `LiveCapture` attachment” recommendation is superseded by
+[ADR 0013](../adr/0013-sdk-first-runtime-reattach.md). Production now preserves
+the exactly-once registry rule across two process attachments:
+
+```text
+first attachment
+  -> bootstrap and one complete GNames/GObjects Walk
+  -> reflection declarations
+  -> verify and emit the C++ SDK plus sdk-index.json
+  -> close the process handle
+
+second attachment to the same PID
+  -> reload and verify sdk-index.json
+  -> verify module identity and capture provenance
+  -> restore the accepted current-session XeDecrypt recipe
+  -> discover GWorld and the remaining runtime paths
+  -> enrich sdk-index.json
+```
+
+The non-serialized runtime handoff retains the Object Snapshot, decrypt recipe,
+capture request, and provenance. This keeps absolute addresses private and
+ephemeral while allowing the runtime phase to identify the current World
+without another registry scan. Replay instrumentation proves the second phase
+performs zero GObjects-array reads.
+
+The phase boundary also changes failure behavior. A first-phase failure emits
+only an `sdk_capture` diagnostic. Once the SDK and base JSON exist, a
+second-phase failure preserves them and writes a `runtime_reattach` diagnostic
+with `sdk_preserved = true`; it cannot publish partial or stale runtime values.
+Automatic bootstrap/runtime discoveries are visible as read-only TUI rows, and
+generation is an explicit `--generate` mode rather than an accidental
+consequence of selector state.
+
+The two-phase replay and focused tests pass. A final protected-process run was
+requested but Windows UAC consent was canceled, so live completion of the new
+second phase remains unverified in this session. The earlier live evidence and
+the numbers in this research note remain diagnostics/fixtures, not production
+selection authority.

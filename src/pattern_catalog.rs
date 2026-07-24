@@ -100,6 +100,10 @@ pub enum PatternDecoderKind {
     UObjectLayoutV1,
     /// Preserves a code site for the reviewed reflection-layout decoder.
     ReflectionLayoutV1,
+    /// Enumerates member-displacement candidates from the reviewed current
+    /// reflection linker and constructor sites. Live retained-state semantics
+    /// still assign every layout role and require one complete result.
+    ReflectionLayoutV2,
     /// Decodes RIP-relative direct-store targets for GWorld enumeration.
     GWorldDirectStoreV1,
 }
@@ -114,6 +118,10 @@ impl PatternDecoderKind {
                 | (Self::UObjectLayoutV1, PatternTargetKind::UObjectLayout)
                 | (
                     Self::ReflectionLayoutV1,
+                    PatternTargetKind::ReflectionLayout
+                )
+                | (
+                    Self::ReflectionLayoutV2,
                     PatternTargetKind::ReflectionLayout
                 )
                 | (Self::GWorldDirectStoreV1, PatternTargetKind::GWorld)
@@ -450,6 +458,7 @@ fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
         "g_objects_storage_v1" => Ok(PatternDecoderKind::GObjectsStorageV1),
         "u_object_layout_v1" => Ok(PatternDecoderKind::UObjectLayoutV1),
         "reflection_layout_v1" => Ok(PatternDecoderKind::ReflectionLayoutV1),
+        "reflection_layout_v2" => Ok(PatternDecoderKind::ReflectionLayoutV2),
         "g_world_direct_store_v1" => Ok(PatternDecoderKind::GWorldDirectStoreV1),
         _ => anyhow::bail!("{value}"),
     }
@@ -772,6 +781,21 @@ impl ValidatedPatternCatalog {
     /// live read.  A target may have multiple alternatives but every required
     /// target family must be represented; catalog ordering is never meaningful.
     pub fn require_capture_coverage(&self) -> anyhow::Result<()> {
+        #[cfg(not(test))]
+        {
+            let legacy_reflection = self
+                .entries()
+                .iter()
+                .filter(|entry| entry.decoder == PatternDecoderKind::ReflectionLayoutV1)
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>();
+            if !legacy_reflection.is_empty() {
+                anyhow::bail!(
+                    "production capture rejects legacy ordered reflection_layout_v1 entries; replace with semantic reflection_layout_v2 entries: {}",
+                    legacy_reflection.join(", ")
+                );
+            }
+        }
         let missing = self
             .missing_capture_targets()
             .into_iter()

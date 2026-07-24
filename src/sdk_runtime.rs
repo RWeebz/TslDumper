@@ -627,6 +627,7 @@ where
                 &object_snapshot,
                 &capture.snapshot,
                 &actor_array.actor_addresses,
+                crate::capture_profile::RuntimeSampling::default(),
             );
         let transform_records = component_transform.records();
         for record in [transform_records.0, transform_records.1] {
@@ -640,6 +641,7 @@ where
             &object_snapshot,
             &capture.snapshot,
             &component_transform,
+            crate::capture_profile::RuntimeSampling::default(),
         );
         log_runtime_discovery(&component_velocity);
         capture

@@ -1189,7 +1189,6 @@ pub fn provenance_path_for(output_path: &Path) -> PathBuf {
     output_path.with_file_name(format!("{stem}-provenance.json"))
 }
 
-#[cfg(test)]
 pub fn generate_artifacts(
     index: &SdkSnapshot,
     manifest: &SelectionManifest,
@@ -1209,15 +1208,10 @@ pub fn save_and_generate(
     manifest_path: &Path,
     output_path: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let catalog = resolve_catalog(index, manifest)?;
-    let rust = render_rust(&catalog)?;
-    let provenance = render_provenance_json(&catalog)?;
     let manifest_contents =
         toml::to_string_pretty(manifest).context("serialize selection manifest")?;
     save_manifest_bytes(manifest_path, manifest_contents.as_bytes())?;
-    let provenance_path = provenance_path_for(output_path);
-    write_artifact_pair(output_path, rust.as_bytes(), &provenance_path, &provenance)?;
-    Ok(provenance_path)
+    generate_artifacts(index, manifest, output_path)
 }
 
 fn save_manifest_bytes(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
@@ -1531,6 +1525,40 @@ mod tests {
         assert!(generate_artifacts(&ambiguous, &manifest, &output).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), b"old rust\n");
         assert_eq!(std::fs::read(&provenance).unwrap(), b"old provenance\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_interactive_generation_still_preserves_the_manifest_draft() {
+        let root = std::env::temp_dir().join(format!(
+            "offset_generator_draft_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest_path = root.join("selections.toml");
+        let output = root.join("offsets.rs");
+        std::fs::write(&output, b"old rust\n").unwrap();
+        let manifest = SelectionManifest {
+            schema_version: SELECTION_SCHEMA_VERSION,
+            profile: OutputProfile::FirstMilestone,
+            reflection: vec![selection(
+                "MISSING_FIELD",
+                vec![step(
+                    "Engine",
+                    AggregateKind::Class,
+                    "Actor",
+                    "DoesNotExist",
+                )],
+            )],
+        };
+
+        assert!(save_and_generate(&fixture(), &manifest, &manifest_path, &output).is_err());
+        assert_eq!(load_manifest(&manifest_path).unwrap(), manifest);
+        assert_eq!(std::fs::read(&output).unwrap(), b"old rust\n");
         let _ = std::fs::remove_dir_all(root);
     }
 

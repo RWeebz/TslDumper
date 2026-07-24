@@ -1,9 +1,10 @@
-//! The one deep production capture operation.
+//! The two deep production capture operations.
 //!
 //! Adapters attach to a process, capture its PE sections, parse/validate the
-//! catalog, and write detached artifacts.  This module owns everything in
-//! between: ordered bootstrap, exactly one complete registry walk each,
-//! reflection/declarations, and requested runtime semantic discovery.
+//! catalog, and write detached artifacts. [`LiveCapture`] owns ordered
+//! bootstrap, exactly one complete registry walk each, and declarations.
+//! [`LiveRuntimeCapture`] consumes the verified SDK after the deliberate
+//! detach/reattach seam and owns requested runtime semantic discovery.
 
 use crate::capture_profile::CaptureRequest;
 use crate::memory::{MemoryReader, MemoryTuning};
@@ -23,7 +24,46 @@ use anyhow::Context;
 pub struct LiveCaptureResult {
     pub capture: CaptureResult,
     pub summary: TraversalSummary,
+    pub runtime_handoff: RuntimeHandoff,
 }
+
+/// Current-session state retained across the deliberate detach/reattach seam.
+/// It is never serialized into the authoritative SDK index: absolute object
+/// addresses are valid only while the same target PID remains alive.
+#[derive(Debug)]
+pub struct RuntimeHandoff {
+    provenance: crate::sdk_snapshot::SdkProvenance,
+    decrypt_recipe: crate::bootstrap_discovery::DiscoveredDecrypt,
+    objects: crate::objects::ObjectSnapshot,
+    request: CaptureRequest,
+}
+
+/// Carries typed runtime outcomes across an unsuccessful profile gate so the
+/// CLI can preserve their candidate accounting in the failure bundle without
+/// publishing them as an authoritative SDK index.
+#[derive(Debug)]
+pub struct RuntimeCaptureFailure {
+    snapshot: crate::sdk_snapshot::SdkSnapshot,
+    source: anyhow::Error,
+}
+
+impl RuntimeCaptureFailure {
+    pub(crate) fn new(snapshot: crate::sdk_snapshot::SdkSnapshot, source: anyhow::Error) -> Self {
+        Self { snapshot, source }
+    }
+
+    pub fn snapshot(&self) -> &crate::sdk_snapshot::SdkSnapshot {
+        &self.snapshot
+    }
+}
+
+impl std::fmt::Display for RuntimeCaptureFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for RuntimeCaptureFailure {}
 
 /// A non-stage-oriented capture request.  The type intentionally does not
 /// expose bootstrap or registry typestates to the CLI; those values are owned
@@ -67,6 +107,7 @@ where
 
     pub fn capture(self) -> anyhow::Result<LiveCaptureResult> {
         self.tuning.validate()?;
+        self.request.runtime_sampling.validate()?;
         // This check and the decoded catalog operate only on detached module
         // bytes.  A malformed/incomplete catalog therefore causes zero live
         // discovery reads and no possible artifact promotion.
@@ -125,14 +166,13 @@ where
             &decoded_catalog,
             completed_gobjects,
         )?;
-        self.capture_retained(completed, &decrypt, &decoded_catalog)
+        self.capture_retained(completed, &decrypt)
     }
 
     fn capture_retained(
         &self,
         completed: crate::sdk_runtime::CompletedReflectionStage,
         decrypt: &impl crate::decrypt::PointerDecrypt,
-        decoded_catalog: &crate::pattern_catalog::DecodedPatternCatalog,
     ) -> anyhow::Result<LiveCaptureResult> {
         tracing::debug!(
             decrypt_storage_rva = format!("0x{:08X}", completed.decrypt_recipe.routine_storage_rva),
@@ -150,155 +190,291 @@ where
         .capture(completed.provenance.clone())
         .context("capture exact reflection declarations from retained snapshots")?;
         capture.snapshot.bootstrap_discoveries = completed.bootstrap_records;
+        let mut summary = completed.summary;
+        summary.reflection_omissions = capture.diagnostics.len();
+        capture.snapshot.verify().context(
+            "verify bootstrap and declarations before crossing the runtime reattach seam",
+        )?;
+        let runtime_handoff = RuntimeHandoff {
+            provenance: completed.provenance,
+            decrypt_recipe: completed.decrypt_recipe,
+            objects: completed.objects,
+            request: self.request.clone(),
+        };
+        Ok(LiveCaptureResult {
+            capture,
+            summary,
+            runtime_handoff,
+        })
+    }
+}
 
-        if !self.request.should_run(RuntimeOffsetId::GWorld) {
+/// The second attachment phase. Its interface accepts only a verified detached
+/// SDK and the private same-session handoff produced by [`LiveCapture`]. The
+/// implementation owns every runtime detector and never reopens either
+/// registry walk.
+pub struct LiveRuntimeCapture<'a, M>
+where
+    M: MemoryReader,
+{
+    memory: &'a M,
+    module_base: u64,
+    module: &'a crate::bootstrap::CapturedModule,
+    catalog: &'a crate::pattern_catalog::ValidatedPatternCatalog,
+    snapshot: crate::sdk_snapshot::SdkSnapshot,
+    handoff: RuntimeHandoff,
+}
+
+impl<'a, M> LiveRuntimeCapture<'a, M>
+where
+    M: MemoryReader,
+{
+    pub fn new(
+        memory: &'a M,
+        module_base: u64,
+        module: &'a crate::bootstrap::CapturedModule,
+        catalog: &'a crate::pattern_catalog::ValidatedPatternCatalog,
+        snapshot: crate::sdk_snapshot::SdkSnapshot,
+        handoff: RuntimeHandoff,
+    ) -> Self {
+        Self {
+            memory,
+            module_base,
+            module,
+            catalog,
+            snapshot,
+            handoff,
+        }
+    }
+
+    pub fn capture(mut self) -> anyhow::Result<crate::sdk_snapshot::SdkSnapshot> {
+        self.handoff.request.runtime_sampling.validate()?;
+        self.snapshot
+            .verify()
+            .context("verify SDK JSON before runtime reattachment discovery")?;
+        if self.snapshot.provenance != self.handoff.provenance {
+            anyhow::bail!("runtime reattachment received an SDK index from a different capture");
+        }
+        if self.module.identity != self.snapshot.provenance.build.module {
             anyhow::bail!(
-                "the selected output profile does not request GWorld, but the current runtime branch requires it"
+                "runtime reattachment module identity {} does not match SDK build {}",
+                self.module.identity,
+                self.snapshot.provenance.build.module
             );
         }
-        let discovered_gworld = crate::gworld::discover_from_catalog(
-            &completed.objects,
-            decrypt,
-            &self.module.writable_sections,
-            decoded_catalog,
+        self.catalog.require_capture_coverage()?;
+        let decoded_catalog = self
+            .catalog
+            .decode_all(self.module)
+            .context("decode validated Pattern Catalog for runtime reattachment")?;
+        let decrypt = crate::decrypt::XeDecrypt::from_discovery(
+            self.memory,
+            self.module_base,
+            &self.handoff.decrypt_recipe,
         )
-        .context(
-            "discover GWorld only from catalog-decoded direct stores and retained World identity",
-        )?;
-        let gworld_record =
-            self.gworld_record(&completed.provenance, decoded_catalog, &discovered_gworld);
-        capture.snapshot.runtime_discoveries.push(gworld_record);
+        .context("restore current-session XeDecrypt for runtime reattachment")?;
+
+        if !self.handoff.request.should_run(RuntimeOffsetId::GWorld) {
+            anyhow::bail!(
+                "the selected output profile does not request GWorld, but the runtime phase requires it"
+            );
+        }
+        let discovered_gworld = match crate::gworld::discover_from_catalog(
+            &self.handoff.objects,
+            &decrypt,
+            &self.module.writable_sections,
+            &decoded_catalog,
+        ) {
+            Ok(discovery) => discovery,
+            Err(failure) => {
+                self.snapshot
+                    .runtime_discoveries
+                    .push(gworld_failure_record(
+                        &self.snapshot.provenance,
+                        &decoded_catalog,
+                        &failure,
+                    ));
+                let error = anyhow::Error::new(failure).context(
+                    "discover GWorld from catalog stores and the SDK-capture World identities",
+                );
+                return Err(RuntimeCaptureFailure::new(self.snapshot, error).into());
+            }
+        };
+        self.snapshot.runtime_discoveries.push(gworld_record(
+            &self.snapshot.provenance,
+            &decoded_catalog,
+            &discovered_gworld,
+        ));
 
         let actor_array = crate::runtime_offsets::discover_actor_array_from_world(
             self.memory,
-            decrypt,
-            &completed.objects,
-            &capture.snapshot,
+            &decrypt,
+            &self.handoff.objects,
+            &self.snapshot,
             discovered_gworld.world_address,
         );
-        capture
-            .snapshot
+        self.snapshot
             .runtime_discoveries
             .push(actor_array.record.clone());
 
         let ownership = crate::runtime_offsets::discover_world_ownership_from_world(
             self.memory,
-            decrypt,
-            &completed.objects,
-            &capture.snapshot,
+            &decrypt,
+            &self.handoff.objects,
+            &self.snapshot,
             discovered_gworld.world_address,
         );
-        capture
-            .snapshot
+        self.snapshot
             .runtime_discoveries
             .extend(ownership.into_records());
 
         let component_transform =
             crate::runtime_offsets::discover_component_transform_from_retained_actors(
                 self.memory,
-                decrypt,
-                &completed.objects,
-                &capture.snapshot,
+                &decrypt,
+                &self.handoff.objects,
+                &self.snapshot,
                 &actor_array.actor_addresses,
+                self.handoff.request.runtime_sampling,
             );
         let component_velocity = crate::runtime_offsets::discover_component_velocity_from_transform(
             self.memory,
-            decrypt,
-            &completed.objects,
-            &capture.snapshot,
+            &decrypt,
+            &self.handoff.objects,
+            &self.snapshot,
             &component_transform,
+            self.handoff.request.runtime_sampling,
         );
-        capture
-            .snapshot
+        self.snapshot
             .runtime_discoveries
             .extend(component_transform.into_records());
-        capture
-            .snapshot
-            .runtime_discoveries
-            .push(component_velocity);
-        capture
-            .snapshot
-            .runtime_discoveries
-            .extend(self.request.deferred_omissions(&completed.provenance));
-        bind_runtime_dependencies(&mut capture.snapshot);
-
-        let mut summary = completed.summary;
-        summary.reflection_omissions = capture.diagnostics.len();
-        self.request
+        self.snapshot.runtime_discoveries.push(component_velocity);
+        self.snapshot.runtime_discoveries.extend(
+            self.handoff
+                .request
+                .deferred_omissions(&self.snapshot.provenance),
+        );
+        bind_runtime_dependencies(&mut self.snapshot);
+        if let Err(error) = self
+            .handoff
+            .request
             .requirements()
-            .require_accepted(&capture.snapshot)
-            .context("selected output profile requires a complete accepted detached capture")?;
-        Ok(LiveCaptureResult { capture, summary })
+            .require_accepted(&self.snapshot)
+            .context("runtime reattachment did not complete the selected output profile")
+        {
+            return Err(RuntimeCaptureFailure::new(self.snapshot, error).into());
+        }
+        Ok(self.snapshot)
     }
+}
 
-    fn gworld_record(
-        &self,
-        provenance: &crate::sdk_snapshot::SdkProvenance,
-        catalog: &crate::pattern_catalog::DecodedPatternCatalog,
-        discovery: &crate::gworld::GWorldDiscovery,
-    ) -> RuntimeDiscoveryRecord {
-        use crate::pattern_catalog::PatternTargetKind;
+fn gworld_record(
+    provenance: &crate::sdk_snapshot::SdkProvenance,
+    catalog: &crate::pattern_catalog::DecodedPatternCatalog,
+    discovery: &crate::gworld::GWorldDiscovery,
+) -> RuntimeDiscoveryRecord {
+    use crate::pattern_catalog::PatternTargetKind;
 
-        let mut anchors = catalog
+    let mut anchors = catalog
+        .entries_for(PatternTargetKind::GWorld)
+        .map(|entry| SemanticAnchor::PatternCandidate {
+            pattern_id: entry.id.clone(),
+            raw_match_count: entry.decoded.raw_site_count,
+            decoded_target_count: entry.decoded.decoded_candidate_count,
+        })
+        .collect::<Vec<_>>();
+    anchors.extend([
+        SemanticAnchor::ExactClassName {
+            full_name: "/Script/Engine.World".into(),
+        },
+        SemanticAnchor::RuntimeValueInvariant {
+            description: format!(
+                "catalog-decoded direct store resolved to one of {} retained exact World instances",
+                discovery.world_object_count
+            ),
+        },
+    ]);
+    RuntimeDiscoveryRecord {
+        id: RuntimeOffsetId::GWorld,
+        outcome: DiscoveryOutcome::Unique {
+            value: RuntimeDiscoveryValue::ModuleRva { rva: discovery.rva },
+        },
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+        accounting: CandidateAccounting {
+            examined: discovery.candidates_examined,
+            viable: 1,
+            accepted: 1,
+        },
+        anchors,
+        validations: vec![ValidationEvidence {
+            predicate: ValidationPredicate::ExactClassMembership,
+            sample_count: 1,
+            passed_count: 1,
+            detail: "selected module storage decodes to an exact retained World identity".into(),
+        }],
+        dependencies: vec![
+            dependency(
+                provenance,
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::Decrypt),
+            ),
+            dependency(
+                provenance,
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
+            ),
+        ],
+        path: Some(RuntimePathRecipe {
+            edges: vec![RuntimePathEdge {
+                source: RuntimePathRole::Module,
+                destination: RuntimePathRole::World,
+                location: RuntimePathLocation::ModuleRva(discovery.rva),
+                pointer_recipe: discovery.pointer_recipe,
+                transition: RuntimeTransitionKind::ModuleStorage,
+            }],
+            array: None,
+        }),
+    }
+}
+
+fn gworld_failure_record(
+    provenance: &crate::sdk_snapshot::SdkProvenance,
+    catalog: &crate::pattern_catalog::DecodedPatternCatalog,
+    failure: &crate::gworld::GWorldSelectionFailure,
+) -> RuntimeDiscoveryRecord {
+    use crate::pattern_catalog::PatternTargetKind;
+
+    let accounting = *failure.accounting();
+    let diagnostic = failure.diagnostic().to_owned();
+    RuntimeDiscoveryRecord {
+        id: RuntimeOffsetId::GWorld,
+        outcome: if accounting.viable == 0 {
+            DiscoveryOutcome::Missing { diagnostic }
+        } else {
+            DiscoveryOutcome::Ambiguous { diagnostic }
+        },
+        build: provenance.build.clone(),
+        capture_id: provenance.capture_id.clone(),
+        accounting,
+        anchors: catalog
             .entries_for(PatternTargetKind::GWorld)
             .map(|entry| SemanticAnchor::PatternCandidate {
                 pattern_id: entry.id.clone(),
                 raw_match_count: entry.decoded.raw_site_count,
                 decoded_target_count: entry.decoded.decoded_candidate_count,
             })
-            .collect::<Vec<_>>();
-        anchors.extend([
-            SemanticAnchor::ExactClassName {
-                full_name: "/Script/Engine.World".into(),
-            },
-            SemanticAnchor::RuntimeValueInvariant {
-                description: format!(
-                    "catalog-decoded direct store resolved to one of {} retained exact World instances",
-                    discovery.world_object_count
-                ),
-            },
-        ]);
-        RuntimeDiscoveryRecord {
-            id: RuntimeOffsetId::GWorld,
-            outcome: DiscoveryOutcome::Unique {
-                value: RuntimeDiscoveryValue::ModuleRva { rva: discovery.rva },
-            },
-            build: provenance.build.clone(),
-            capture_id: provenance.capture_id.clone(),
-            accounting: CandidateAccounting {
-                examined: discovery.candidates_examined,
-                viable: 1,
-                accepted: 1,
-            },
-            anchors,
-            validations: vec![ValidationEvidence {
-                predicate: ValidationPredicate::ExactClassMembership,
-                sample_count: 1,
-                passed_count: 1,
-                detail: "selected module storage decodes to an exact retained World identity"
-                    .into(),
-            }],
-            dependencies: vec![
-                dependency(
-                    provenance,
-                    DiscoveryReference::Bootstrap(BootstrapDiscoveryId::Decrypt),
-                ),
-                dependency(
-                    provenance,
-                    DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
-                ),
-            ],
-            path: Some(RuntimePathRecipe {
-                edges: vec![RuntimePathEdge {
-                    source: RuntimePathRole::Module,
-                    destination: RuntimePathRole::World,
-                    location: RuntimePathLocation::ModuleRva(discovery.rva),
-                    pointer_recipe: discovery.pointer_recipe,
-                    transition: RuntimeTransitionKind::ModuleStorage,
-                }],
-                array: None,
-            }),
-        }
+            .collect(),
+        validations: Vec::new(),
+        dependencies: vec![
+            dependency(
+                provenance,
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::Decrypt),
+            ),
+            dependency(
+                provenance,
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
+            ),
+        ],
+        path: None,
     }
 }
 
@@ -481,10 +657,14 @@ mod tests {
         component_addresses: BTreeSet<u64>,
         component_reads: Mutex<BTreeMap<u64, u32>>,
         velocity_epoch_started: Mutex<Option<Instant>>,
+        registry_reads: AtomicUsize,
     }
 
     impl MemoryReader for TemporalReplayMemory {
         fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            if (GOBJECTS_ARRAY..GOBJECTS_ARRAY + 0x10_000).contains(&address) {
+                self.registry_reads.fetch_add(1, Ordering::Relaxed);
+            }
             let mut bytes = self.base.read_bytes(address, size)?;
             if size != COMPONENT_SIZE || !self.component_addresses.contains(&address) {
                 return Ok(bytes);
@@ -1594,12 +1774,13 @@ mod tests {
                     .collect(),
                 component_reads: Mutex::new(BTreeMap::new()),
                 velocity_epoch_started: Mutex::new(None),
+                registry_reads: AtomicUsize::new(0),
             },
         }
     }
 
     #[test]
-    fn current_schema_replay_crosses_live_capture_and_detached_generation_gate() {
+    fn current_schema_replay_crosses_sdk_json_then_runtime_reattach_gate() {
         let replay = current_schema_replay();
         let result = LiveCapture::new(
             &replay.memory,
@@ -1616,6 +1797,10 @@ mod tests {
         .unwrap_or_else(|error| panic!("current-schema LiveCapture replay failed: {error:#}"));
 
         result.capture.snapshot.verify().unwrap();
+        assert!(
+            result.capture.snapshot.runtime_discoveries.is_empty(),
+            "the first attachment emits declarations before runtime discovery"
+        );
         let decrypt = result
             .capture
             .snapshot
@@ -1640,23 +1825,35 @@ mod tests {
         }));
         assert_eq!(result.summary.names_reported, 64);
         assert_eq!(result.summary.objects_reported, 37);
+        assert!(replay.memory.registry_reads.load(Ordering::Relaxed) > 0);
         assert_eq!(result.summary.reflection_omissions, 0);
-        assert!(
-            result
-                .capture
-                .snapshot
-                .runtime_discoveries
-                .iter()
-                .all(|record| {
-                    matches!(
-                        record.outcome,
-                        DiscoveryOutcome::Unique { .. } | DiscoveryOutcome::Unsupported { .. }
-                    )
-                })
+        let json = serde_json::to_vec(&result.capture.snapshot).unwrap();
+        let detached = serde_json::from_slice(&json).unwrap();
+        replay.memory.registry_reads.store(0, Ordering::Relaxed);
+        let snapshot = LiveRuntimeCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            detached,
+            result.runtime_handoff,
+        )
+        .capture()
+        .unwrap_or_else(|error| panic!("current-schema runtime reattach failed: {error:#}"));
+        assert_eq!(
+            replay.memory.registry_reads.load(Ordering::Relaxed),
+            0,
+            "the runtime reattach phase must not repeat the GObjects walk"
         );
+        assert!(snapshot.runtime_discoveries.iter().all(|record| {
+            matches!(
+                record.outcome,
+                DiscoveryOutcome::Unique { .. } | DiscoveryOutcome::Unsupported { .. }
+            )
+        }));
 
         let generated = crate::offset_generator::resolve_catalog(
-            &result.capture.snapshot,
+            &snapshot,
             &crate::offset_generator::SelectionManifest::default(),
         )
         .expect("detached generation from a verified live capture");
@@ -1670,6 +1867,196 @@ mod tests {
         assert!(generated.functions.iter().any(|function| {
             function.input_role == crate::offset_generator::FNameDecoderRole::Number
         }));
+    }
+
+    #[test]
+    fn runtime_reattach_rejects_module_and_capture_provenance_mismatches() {
+        let replay = current_schema_replay();
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "module-mismatch-replay".into(),
+            MemoryTuning::default(),
+        )
+        .capture()
+        .unwrap();
+        let mut wrong_module = replay.module.clone();
+        wrong_module.identity.timestamp ^= 1;
+        let error = LiveRuntimeCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &wrong_module,
+            &replay.catalog,
+            result.capture.snapshot,
+            result.runtime_handoff,
+        )
+        .capture()
+        .expect_err("a different module identity must invalidate retained object addresses");
+        assert!(error.to_string().contains("does not match SDK build"));
+
+        let replay = current_schema_replay();
+        let mut result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "provenance-mismatch-replay".into(),
+            MemoryTuning::default(),
+        )
+        .capture()
+        .unwrap();
+        result.runtime_handoff.provenance.capture_id =
+            crate::sdk_snapshot::CaptureId::new("different-capture").unwrap();
+        let error = LiveRuntimeCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            result.capture.snapshot,
+            result.runtime_handoff,
+        )
+        .capture()
+        .expect_err("a different capture provenance must fail before runtime discovery");
+        assert!(error.to_string().contains("different capture"));
+    }
+
+    #[test]
+    fn runtime_reattach_preserves_typed_gworld_failure_accounting() {
+        let mut replay = current_schema_replay();
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "missing-gworld-replay".into(),
+            MemoryTuning::default(),
+        )
+        .capture()
+        .unwrap();
+        let writable = replay
+            .module
+            .writable_sections
+            .iter_mut()
+            .find(|section| {
+                GWORLD_STORAGE_RVA >= section.rva
+                    && GWORLD_STORAGE_RVA + 8 <= section.rva + section.bytes.len() as u32
+            })
+            .expect("GWorld replay storage section");
+        let offset = (GWORLD_STORAGE_RVA - writable.rva) as usize;
+        writable.bytes[offset..offset + 8].fill(0);
+
+        let error = LiveRuntimeCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            result.capture.snapshot,
+            result.runtime_handoff,
+        )
+        .capture()
+        .expect_err("a GWorld store without a retained World must fail with typed evidence");
+        let failure = error
+            .downcast_ref::<RuntimeCaptureFailure>()
+            .expect("runtime failure snapshot is retained");
+        failure
+            .snapshot()
+            .verify()
+            .expect("typed GWorld omission remains internally valid diagnostic evidence");
+        let gworld = failure
+            .snapshot()
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == RuntimeOffsetId::GWorld)
+            .expect("typed GWorld failure record");
+        assert!(matches!(gworld.outcome, DiscoveryOutcome::Missing { .. }));
+        assert_eq!(gworld.accounting.examined, 1);
+        assert_eq!(gworld.accounting.viable, 0);
+        assert_eq!(gworld.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn runtime_reattach_preserves_ambiguous_gworld_candidate_accounting() {
+        let mut replay = current_schema_replay();
+        let second_storage = GWORLD_STORAGE_RVA + 8;
+        let writable = replay
+            .module
+            .writable_sections
+            .iter_mut()
+            .find(|section| {
+                second_storage >= section.rva
+                    && second_storage + 8 <= section.rva + section.bytes.len() as u32
+            })
+            .expect("second GWorld replay storage");
+        let first_offset = (GWORLD_STORAGE_RVA - writable.rva) as usize;
+        let second_offset = (second_storage - writable.rva) as usize;
+        let world = writable.bytes[first_offset..first_offset + 8].to_vec();
+        writable.bytes[second_offset..second_offset + 8].copy_from_slice(&world);
+        let second_site = 0x1B80;
+        let mut second_store =
+            write_rip_instruction([0x48, 0x89, 0x05], second_site, second_storage);
+        second_store.push(0x90);
+        replay.module.sections.push(ExecutableSection {
+            name: ".gworld-second".into(),
+            rva: second_site,
+            bytes: second_store,
+        });
+        replay.catalog = crate::pattern_catalog::PatternCatalog {
+            schema_version: crate::pattern_catalog::PATTERN_CATALOG_SCHEMA_VERSION,
+            patterns: replay
+                .catalog
+                .entries()
+                .iter()
+                .cloned()
+                .map(|mut entry| {
+                    if entry.id == "gworld" {
+                        entry.max_matches = 2;
+                    }
+                    entry
+                })
+                .collect(),
+        }
+        .validate()
+        .expect("two-site GWorld replay catalog");
+
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "ambiguous-gworld-replay".into(),
+            MemoryTuning::default(),
+        )
+        .capture()
+        .unwrap();
+        let error = LiveRuntimeCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            result.capture.snapshot,
+            result.runtime_handoff,
+        )
+        .capture()
+        .expect_err("two authorized GWorld stores must fail with typed ambiguity");
+        let failure = error
+            .downcast_ref::<RuntimeCaptureFailure>()
+            .expect("runtime ambiguity snapshot is retained");
+        let gworld = failure
+            .snapshot()
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == RuntimeOffsetId::GWorld)
+            .expect("typed ambiguous GWorld record");
+        assert!(matches!(gworld.outcome, DiscoveryOutcome::Ambiguous { .. }));
+        assert_eq!(gworld.accounting.examined, 2);
+        assert_eq!(gworld.accounting.viable, 2);
+        assert_eq!(gworld.accounting.accepted, 0);
     }
 
     #[test]

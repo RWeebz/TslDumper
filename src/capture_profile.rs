@@ -25,6 +25,34 @@ pub enum OptionalCapability {
     TrajectoryGravityZ,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSampling {
+    pub component_sample_limit: usize,
+    pub temporal_interval_millis: u64,
+}
+
+impl Default for RuntimeSampling {
+    fn default() -> Self {
+        Self {
+            component_sample_limit: 4_096,
+            temporal_interval_millis: 50,
+        }
+    }
+}
+
+impl RuntimeSampling {
+    pub fn validate(self) -> anyhow::Result<()> {
+        if !(2..=4_096).contains(&self.component_sample_limit) {
+            anyhow::bail!("runtime component sample limit must be between 2 and 4096");
+        }
+        if !(50..=10_000).contains(&self.temporal_interval_millis) {
+            anyhow::bail!("runtime temporal interval must be between 50 and 10000 milliseconds");
+        }
+        Ok(())
+    }
+}
+
 impl OptionalCapability {
     pub fn runtime_id(self) -> RuntimeOffsetId {
         match self {
@@ -40,6 +68,8 @@ pub struct CaptureRequest {
     pub profile: OutputProfile,
     #[serde(default)]
     pub requested_optional: BTreeSet<OptionalCapability>,
+    #[serde(default)]
+    pub runtime_sampling: RuntimeSampling,
 }
 
 impl Default for CaptureRequest {
@@ -53,12 +83,18 @@ impl CaptureRequest {
         Self {
             profile: OutputProfile::FirstMilestone,
             requested_optional: BTreeSet::new(),
+            runtime_sampling: RuntimeSampling::default(),
         }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn requesting(mut self, capability: OptionalCapability) -> Self {
         self.requested_optional.insert(capability);
+        self
+    }
+
+    pub fn with_runtime_sampling(mut self, sampling: RuntimeSampling) -> Self {
+        self.runtime_sampling = sampling;
         self
     }
 
@@ -256,6 +292,32 @@ mod tests {
             !requirements
                 .required_runtime
                 .contains(&RuntimeOffsetId::BoneArray)
+        );
+    }
+
+    #[test]
+    fn runtime_sampling_is_configurable_inside_hard_safety_bounds() {
+        RuntimeSampling {
+            component_sample_limit: 32,
+            temporal_interval_millis: 100,
+        }
+        .validate()
+        .unwrap();
+        assert!(
+            RuntimeSampling {
+                component_sample_limit: 1,
+                temporal_interval_millis: 100,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RuntimeSampling {
+                component_sample_limit: 32,
+                temporal_interval_millis: 10_001,
+            }
+            .validate()
+            .is_err()
         );
     }
 

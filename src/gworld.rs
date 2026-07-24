@@ -21,6 +21,30 @@ pub struct GWorldDiscovery {
     pub pointer_recipe: RuntimePointerRecipe,
 }
 
+#[derive(Debug)]
+pub(crate) struct GWorldSelectionFailure {
+    accounting: crate::sdk_snapshot::CandidateAccounting,
+    diagnostic: String,
+}
+
+impl GWorldSelectionFailure {
+    pub(crate) fn accounting(&self) -> &crate::sdk_snapshot::CandidateAccounting {
+        &self.accounting
+    }
+
+    pub(crate) fn diagnostic(&self) -> &str {
+        &self.diagnostic
+    }
+}
+
+impl std::fmt::Display for GWorldSelectionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.diagnostic)
+    }
+}
+
+impl std::error::Error for GWorldSelectionFailure {}
+
 fn world_objects(objects: &ObjectSnapshot) -> anyhow::Result<HashSet<u64>> {
     let world_class = objects
         .objects
@@ -77,7 +101,14 @@ pub fn discover(
     sections: &[WritableSection],
     module: Option<&CapturedModule>,
 ) -> anyhow::Result<GWorldDiscovery> {
-    let worlds = world_objects(objects)?;
+    let worlds = world_objects(objects).map_err(|error| GWorldSelectionFailure {
+        accounting: crate::sdk_snapshot::CandidateAccounting {
+            examined: 0,
+            viable: 0,
+            accepted: 0,
+        },
+        diagnostic: format!("identify exact retained World instances: {error:#}"),
+    })?;
     let mut candidates = BTreeMap::<(u32, RuntimePointerRecipe), u64>::new();
     let mut candidates_examined = 0u32;
     let mut pattern_match_count = 0u32;
@@ -176,14 +207,29 @@ pub(crate) fn discover_from_catalog(
     decrypt: &impl PointerDecrypt,
     sections: &[WritableSection],
     catalog: &crate::pattern_catalog::DecodedPatternCatalog,
-) -> anyhow::Result<GWorldDiscovery> {
+) -> Result<GWorldDiscovery, GWorldSelectionFailure> {
     use crate::pattern_catalog::PatternTargetKind;
 
-    let worlds = world_objects(objects)?;
+    let worlds = world_objects(objects).map_err(|error| GWorldSelectionFailure {
+        accounting: crate::sdk_snapshot::CandidateAccounting {
+            examined: 0,
+            viable: 0,
+            accepted: 0,
+        },
+        diagnostic: format!("identify exact retained World instances: {error:#}"),
+    })?;
     let targets = catalog.rip_relative_targets(PatternTargetKind::GWorld);
     let raw_sites = catalog.raw_site_count(PatternTargetKind::GWorld);
     if targets.is_empty() {
-        anyhow::bail!("validated GWorld catalog alternatives decoded no direct-store targets");
+        return Err(GWorldSelectionFailure {
+            accounting: crate::sdk_snapshot::CandidateAccounting {
+                examined: 0,
+                viable: 0,
+                accepted: 0,
+            },
+            diagnostic: "validated GWorld catalog alternatives decoded no direct-store targets"
+                .into(),
+        });
     }
     let mut candidates = BTreeMap::<(u32, RuntimePointerRecipe), u64>::new();
     for target in &targets {
@@ -195,13 +241,20 @@ pub(crate) fn discover_from_catalog(
         }
     }
     if candidates.len() != 1 {
-        anyhow::bail!(
-            "catalog-authorized GWorld direct stores produced {} viable World storages (expected one; raw sites={}, decoded targets={}, exact World objects={})",
-            candidates.len(),
-            raw_sites,
-            targets.len(),
-            worlds.len(),
-        );
+        return Err(GWorldSelectionFailure {
+            accounting: crate::sdk_snapshot::CandidateAccounting {
+                examined: targets.len().try_into().unwrap_or(u32::MAX),
+                viable: candidates.len().try_into().unwrap_or(u32::MAX),
+                accepted: 0,
+            },
+            diagnostic: format!(
+                "catalog-authorized GWorld direct stores produced {} viable World storages (expected one; raw sites={}, decoded targets={}, exact World objects={})",
+                candidates.len(),
+                raw_sites,
+                targets.len(),
+                worlds.len(),
+            ),
+        });
     }
     let (&(rva, pointer_recipe), &world_address) =
         candidates.first_key_value().expect("one candidate");
@@ -369,7 +422,7 @@ mod tests {
             sections: vec![ExecutableSection {
                 name: ".text".into(),
                 rva: instruction_rva,
-                bytes: instruction,
+                bytes: instruction.clone(),
             }],
             writable_sections: Vec::new(),
         };
@@ -404,5 +457,70 @@ mod tests {
         assert_eq!(discovery.rva, target_rva);
         assert_eq!(discovery.pointer_recipe, RuntimePointerRecipe::Raw);
         assert_eq!(discovery.candidates_examined, 1);
+
+        let missing_section = WritableSection {
+            name: ".data".into(),
+            rva: 0x5000,
+            bytes: vec![0u8; 0x40],
+        };
+        let error =
+            discover_from_catalog(&objects(), &IdentityDecrypt, &[missing_section], &catalog)
+                .expect_err("an authorized store without a retained World must fail closed");
+        let failure = error;
+        assert_eq!(failure.accounting().examined, 1);
+        assert_eq!(failure.accounting().viable, 0);
+        assert_eq!(failure.accounting().accepted, 0);
+
+        let second_instruction_rva = 0x120u32;
+        let second_target_rva = 0x5018u32;
+        let mut second_instruction = vec![0x48, 0x89, 0x05, 0, 0, 0, 0, 0xC3];
+        let second_displacement = second_target_rva as i64 - (second_instruction_rva + 7) as i64;
+        second_instruction[3..7].copy_from_slice(&(second_displacement as i32).to_le_bytes());
+        let mut two_sites = vec![0x90; 0x28];
+        two_sites[..instruction.len()].copy_from_slice(&instruction);
+        two_sites[0x20..0x20 + second_instruction.len()].copy_from_slice(&second_instruction);
+        let two_site_module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x10_000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: instruction_rva,
+                bytes: two_sites,
+            }],
+            writable_sections: Vec::new(),
+        };
+        let two_site_catalog = PatternCatalog {
+            schema_version: crate::pattern_catalog::PATTERN_CATALOG_SCHEMA_VERSION,
+            patterns: vec![PatternEntry {
+                id: "two-world-direct-stores".into(),
+                target: PatternTargetKind::GWorld,
+                aob: "48 89 05 ?? ?? ?? ?? C3".into(),
+                decoder: PatternDecoderKind::GWorldDirectStoreV1,
+                max_matches: 2,
+            }],
+        }
+        .validate()
+        .unwrap()
+        .decode_all(&two_site_module)
+        .unwrap();
+        let mut two_world_slots = vec![0u8; 0x40];
+        two_world_slots[0x08..0x10].copy_from_slice(&0x4000u64.to_le_bytes());
+        two_world_slots[0x18..0x20].copy_from_slice(&0x4000u64.to_le_bytes());
+        let error = discover_from_catalog(
+            &objects(),
+            &IdentityDecrypt,
+            &[WritableSection {
+                name: ".data".into(),
+                rva: 0x5000,
+                bytes: two_world_slots,
+            }],
+            &two_site_catalog,
+        )
+        .expect_err("two distinct authorized World stores must remain ambiguous");
+        assert_eq!(error.accounting().examined, 2);
+        assert_eq!(error.accounting().viable, 2);
+        assert_eq!(error.accounting().accepted, 0);
     }
 }
