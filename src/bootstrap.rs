@@ -313,6 +313,87 @@ pub fn capture_executable_sections(
     })
 }
 
+/// Build the locator-facing module view from a reconstructed mapped PE image.
+/// This avoids reading the executable sections a second time after pinned mode
+/// has already captured the complete image for its SHA-256 identity gate.
+pub fn captured_module_from_image(image: &[u8]) -> anyhow::Result<CapturedModule> {
+    if read_u16(image, 0) != Some(0x5A4D) {
+        anyhow::bail!("captured module image has an invalid DOS signature");
+    }
+    let pe_offset = read_u32(image, 0x3C).context("captured module image lacks e_lfanew")? as usize;
+    if read_u32(image, pe_offset) != Some(0x0000_4550) {
+        anyhow::bail!("captured module image has an invalid NT signature");
+    }
+    let coff = pe_offset + 4;
+    let section_count = read_u16(image, coff + 2).context("read PE section count")? as usize;
+    let timestamp = read_u32(image, coff + 4).context("read PE timestamp")?;
+    let optional_size = read_u16(image, coff + 16).context("read optional-header size")? as usize;
+    let optional = coff + 20;
+    let image_size = read_u32(image, optional + 0x38).context("read PE image size")?;
+    if timestamp == 0 || image_size == 0 || image.len() != image_size as usize {
+        anyhow::bail!(
+            "captured module image identity/length is unusable: timestamp=0x{timestamp:08X}, image_size=0x{image_size:08X}, captured=0x{:X}",
+            image.len()
+        );
+    }
+    let section_table = optional + optional_size;
+    let required_header = section_table
+        .checked_add(section_count.saturating_mul(40))
+        .context("PE section table overflow")?;
+    if required_header > image.len() {
+        anyhow::bail!("captured module section table extends beyond the PE image");
+    }
+
+    let mut sections = Vec::new();
+    let mut writable_sections = Vec::new();
+    for index in 0..section_count {
+        let section = section_table + index * 40;
+        let characteristics = read_u32(image, section + 36).context("read section flags")?;
+        let executable = characteristics & IMAGE_SCN_MEM_EXECUTE != 0;
+        let writable = characteristics & IMAGE_SCN_MEM_WRITE != 0;
+        if !executable && !writable {
+            continue;
+        }
+        let virtual_size = read_u32(image, section + 8).context("read section size")?;
+        let rva = read_u32(image, section + 12).context("read section RVA")?;
+        if rva == 0 || virtual_size == 0 {
+            continue;
+        }
+        let end = rva
+            .checked_add(virtual_size)
+            .filter(|end| *end <= image_size)
+            .context("captured section range exceeds the mapped PE image")?;
+        let bytes = image
+            .get(rva as usize..end as usize)
+            .context("captured section bytes are absent from the mapped PE image")?
+            .to_vec();
+        let name = section_name(&image[section..section + 8]);
+        if executable {
+            sections.push(ExecutableSection {
+                name: name.clone(),
+                rva,
+                bytes: bytes.clone(),
+            });
+        }
+        if writable {
+            writable_sections.push(WritableSection { name, rva, bytes });
+        }
+    }
+    if sections.is_empty() {
+        anyhow::bail!("captured module image contains no executable sections");
+    }
+    sections.sort_by_key(|section| section.rva);
+    writable_sections.sort_by_key(|section| section.rva);
+    Ok(CapturedModule {
+        identity: ModuleIdentity {
+            timestamp,
+            image_size,
+        },
+        sections,
+        writable_sections,
+    })
+}
+
 pub fn pattern_match_rvas(module: &CapturedModule, source: &str) -> anyhow::Result<Vec<u32>> {
     let pattern = AobPattern::parse(source)?;
     let mut matches = Vec::new();

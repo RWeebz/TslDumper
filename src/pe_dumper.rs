@@ -26,13 +26,20 @@ impl<'a, M: MemoryReader> PeDumper<'a, M> {
     }
 
     pub fn dump_to_file(&self, path: &Path) -> anyhow::Result<()> {
-        let image = self.dump_image()?;
-        let fixed = self.fix_section_headers(&image)?;
+        let fixed = self.capture_image()?;
 
         std::fs::write(path, &fixed)
             .with_context(|| format!("Failed to write PE dump to {}", path.display()))?;
 
         Ok(())
+    }
+
+    /// Capture the same reconstructed image that `dump_to_file` would write.
+    /// Pinned capture hashes these bytes before any reviewed build constants
+    /// are allowed to touch live registry memory.
+    pub fn capture_image(&self) -> anyhow::Result<Vec<u8>> {
+        let image = self.dump_image()?;
+        self.fix_section_headers(image)
     }
 
     /// Read the full PE image section-by-section to skip unmapped pages.
@@ -156,9 +163,7 @@ impl<'a, M: MemoryReader> PeDumper<'a, M> {
         Ok(image)
     }
 
-    fn fix_section_headers(&self, image: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let mut fixed = image.to_vec();
-
+    fn fix_section_headers(&self, mut fixed: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let dos_magic = u16::from_le_bytes([fixed[0], fixed[1]]);
         if dos_magic != DOS_MAGIC {
             return Err(anyhow!("Invalid DOS signature"));

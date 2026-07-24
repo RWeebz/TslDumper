@@ -5,6 +5,7 @@ use anyhow::Context;
 pub struct GObjects {
     array: u64,
     count: i32,
+    complete_walks: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,7 +137,16 @@ impl ObjectSnapshot {
 
 impl GObjects {
     pub fn new(array: u64, count: i32) -> Self {
-        Self { array, count }
+        Self {
+            array,
+            count,
+            complete_walks: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    pub(crate) fn complete_walk_count(&self) -> u8 {
+        self.complete_walks
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Read a bounded cohort of candidate UObject addresses without committing
@@ -452,8 +462,7 @@ impl GObjects {
         self.parse_object_raw(memory, decrypt, names, addr, &raw, layout)
     }
 
-    #[cfg(test)]
-    fn parse_object_raw(
+    pub(crate) fn parse_object_raw(
         &self,
         memory: &impl MemoryReader,
         decrypt: &impl PointerDecrypt,
@@ -572,6 +581,9 @@ impl GObjects {
         if walk_batch_slots == 0 {
             anyhow::bail!("GObjects walk batch slots cannot be zero");
         }
+        if self.complete_walk_count() != 0 {
+            anyhow::bail!("GObjects has already been walked for this SDK Dump invocation");
+        }
         let started_at = std::time::Instant::now();
         let count = self.count.max(0) as usize;
         let walk_span = tracing::info_span!(
@@ -676,8 +688,14 @@ impl GObjects {
                 .map(|(slot, address, raw)| {
                     let result = self
                         .parse_object_raw_cached(decrypt, names, *address, raw, layout)
-                        .and_then(|mut object| {
-                            object.index = *slot;
+                        .and_then(|object| {
+                            if object.index != *slot {
+                                anyhow::bail!(
+                                    "decoded UObject internal index {} does not match GObjects slot {}",
+                                    object.index,
+                                    slot
+                                );
+                            }
                             if !is_valid_heap_address(object.class_ptr) {
                                 anyhow::bail!("decoded class pointer is non-canonical");
                             }
@@ -730,6 +748,8 @@ impl GObjects {
             "GObjects Walk complete"
         );
         debug_assert_eq!(snapshot.entries.len(), count);
+        self.complete_walks
+            .store(1, std::sync::atomic::Ordering::Release);
         stage.complete();
         Ok(snapshot)
     }
@@ -1214,6 +1234,9 @@ mod tests {
             .uobject_size
             .max(layout.ufield_next.saturating_add(8) as usize);
         let mut accepted_raw = vec![0u8; object_read_size];
+        accepted_raw
+            [layout.uobject_internal_index as usize..layout.uobject_internal_index as usize + 4]
+            .copy_from_slice(&2u32.to_le_bytes());
         accepted_raw[layout.uobject_class as usize..layout.uobject_class as usize + 8]
             .copy_from_slice(&accepted.to_le_bytes());
         memory.write(accepted, &accepted_raw);
@@ -1237,8 +1260,16 @@ mod tests {
         let snapshot = one_worker
             .install(|| objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2))
             .unwrap();
+        assert_eq!(objects.complete_walk_count(), 1);
+        let duplicate_error = objects
+            .snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2)
+            .expect_err("one GObjects instance must deny a second complete walk");
+        assert!(format!("{duplicate_error:#}").contains("already been walked"));
+        let parallel_objects = GObjects::new(array, 5);
         let parallel_snapshot = four_workers
-            .install(|| objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2))
+            .install(|| {
+                parallel_objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2)
+            })
             .unwrap();
 
         assert_eq!(snapshot.entries.len(), 5);

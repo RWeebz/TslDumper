@@ -15,6 +15,7 @@ mod objects;
 mod offset_generator;
 mod pattern_catalog;
 mod pe_dumper;
+mod pinned_sdk;
 mod pipeline_debug;
 mod reflection_layout;
 mod runtime_offsets;
@@ -23,6 +24,7 @@ mod sdk_dump;
 mod sdk_dump_replay;
 mod sdk_runtime;
 mod sdk_snapshot;
+mod sha256;
 mod tui;
 
 use anyhow::Context;
@@ -36,6 +38,8 @@ use tracing_subscriber::prelude::*;
 
 const DEFAULT_SELECTIONS: &str = "offset-selections.toml";
 const DEFAULT_PE_DUMP: &str = "output/TslGame_dump.exe";
+const DEFAULT_RUNTIME_SAMPLE_LIMIT: usize = 4_096;
+const DEFAULT_RUNTIME_INTERVAL_MS: u64 = 50;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -50,7 +54,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Generate the SDK and index, then generate or review selected offsets
+    /// Generate the exact-build pinned SDK/dumps, or opt into semantic discovery
     Run(LiveArgs),
     /// Generate the SDK, optionally including a machine-readable index
     #[command(name = "sdk-dump")]
@@ -80,28 +84,31 @@ struct CaptureArgs {
     /// SDK output directory
     #[arg(long, default_value = "output")]
     output: PathBuf,
-    /// Closed, validated current-invocation Pattern Catalog
-    #[arg(long)]
-    pattern_catalog: PathBuf,
     /// Also reconstruct TslGame_dump.exe in the output directory
     #[arg(long)]
     dump_pe: bool,
-    /// Maximum Actor/component identities used by each bounded runtime detector
-    #[arg(long, default_value_t = 4_096)]
-    runtime_sample_limit: usize,
-    /// Delay between temporal runtime samples in milliseconds
-    #[arg(long, default_value_t = 50)]
-    runtime_interval_ms: u64,
+    /// Semantic mode: maximum identities used by each bounded runtime detector
+    #[arg(long)]
+    runtime_sample_limit: Option<usize>,
+    /// Semantic mode: delay between temporal runtime samples in milliseconds
+    #[arg(long)]
+    runtime_interval_ms: Option<u64>,
 }
 
 #[derive(Args, Debug, Clone)]
 struct LiveArgs {
     #[command(flatten)]
     capture: CaptureArgs,
-    /// Rolling semantic offset selection manifest
-    #[arg(long, default_value = DEFAULT_SELECTIONS)]
-    selections: PathBuf,
-    /// Generate immediately after capture without opening the TUI
+    /// Run the research-oriented current-invocation semantic discovery pipeline
+    #[arg(long)]
+    semantic_discovery: bool,
+    /// Semantic mode: closed, validated current-invocation Pattern Catalog
+    #[arg(long)]
+    pattern_catalog: Option<PathBuf>,
+    /// Semantic mode: rolling offset selection manifest
+    #[arg(long)]
+    selections: Option<PathBuf>,
+    /// Semantic mode: generate after capture without opening the TUI
     #[arg(long)]
     generate: bool,
 }
@@ -110,6 +117,9 @@ struct LiveArgs {
 struct SdkDumpArgs {
     #[command(flatten)]
     capture: CaptureArgs,
+    /// Closed, validated current-invocation Pattern Catalog
+    #[arg(long)]
+    pattern_catalog: PathBuf,
     /// Machine-readable SDK index path (defaults to <output>/sdk-index.json)
     #[arg(long)]
     sdk_index: Option<PathBuf>,
@@ -178,6 +188,45 @@ struct OffsetGeneratorArgs {
     generate: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunRoute {
+    BuildPinned,
+    SemanticDiscovery,
+}
+
+fn select_run_route(args: &LiveArgs) -> anyhow::Result<RunRoute> {
+    if args.semantic_discovery {
+        if args.pattern_catalog.is_none() {
+            anyhow::bail!(
+                "run --semantic-discovery requires --pattern-catalog <PATH> before attachment"
+            );
+        }
+        return Ok(RunRoute::SemanticDiscovery);
+    }
+
+    let incompatible = [
+        args.pattern_catalog.as_ref().map(|_| "--pattern-catalog"),
+        args.capture
+            .runtime_sample_limit
+            .map(|_| "--runtime-sample-limit"),
+        args.capture
+            .runtime_interval_ms
+            .map(|_| "--runtime-interval-ms"),
+        args.selections.as_ref().map(|_| "--selections"),
+        args.generate.then_some("--generate"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if !incompatible.is_empty() {
+        anyhow::bail!(
+            "build-pinned run does not accept {}. Use --semantic-discovery only when the research pipeline is intended",
+            incompatible.join(", ")
+        );
+    }
+    Ok(RunRoute::BuildPinned)
+}
+
 fn main() -> anyhow::Result<()> {
     initialize_tracing();
     let cli = Cli::parse_from(normalized_args(std::env::args_os()));
@@ -224,7 +273,7 @@ fn run_sdk_dump(args: SdkDumpArgs) -> anyhow::Result<()> {
             .sdk_index
             .unwrap_or_else(|| output.join("sdk-index.json")),
     )?;
-    capture_and_emit(&args.capture, &output, &index)?;
+    capture_and_emit(&args.capture, &args.pattern_catalog, &output, &index)?;
     Ok(())
 }
 
@@ -300,12 +349,81 @@ fn run_pattern_catalog_init(args: PatternCatalogInitArgs) -> anyhow::Result<()> 
 }
 
 fn run_full(args: LiveArgs) -> anyhow::Result<()> {
+    match select_run_route(&args)? {
+        RunRoute::BuildPinned => run_build_pinned(args),
+        RunRoute::SemanticDiscovery => run_semantic_full(args),
+    }
+}
+
+fn run_build_pinned(args: LiveArgs) -> anyhow::Result<()> {
+    let output = workspace_write_path(&args.capture.output)?;
+    let tuning = MemoryTuning::default();
+    tuning.validate()?;
+    memory::configure_compute_workers(tuning.compute_workers)?;
+    let attached = AttachedProcess::attach(
+        args.capture.memory_transport,
+        &args.capture.process,
+        &args.capture.driver,
+        tuning,
+    )
+    .context("attach the build-pinned SDK capture phase")?;
+    let pe_image = PeDumper::new(&attached.memory, attached.module_base)
+        .capture_image()
+        .context("capture the complete reconstructed image for pinned identity verification")?;
+    let captured_module = bootstrap::captured_module_from_image(&pe_image)
+        .context("parse the identity-gated pinned module image")?;
+    let description = pinned_sdk::CapturedModuleDescription {
+        module: &captured_module,
+        image_sha256: sha256::digest(&pe_image),
+    };
+    let result = pinned_sdk::capture_live(
+        &attached.memory,
+        attached.module_base,
+        description,
+        attached.tuning,
+    )
+    .context(
+        "build-pinned SDK capture failed closed; no prior artifacts were replaced. The definition may need maintenance; semantic discovery is available only through `run --semantic-discovery --pattern-catalog <PATH>`",
+    )?;
+    pinned_sdk::publish(
+        &result,
+        &output,
+        args.capture.dump_pe.then_some(pe_image.as_slice()),
+    )
+    .context("publish the complete build-pinned SDK artifact set")?;
+    tracing::info!(
+        pid = attached.pid,
+        output = %output.display(),
+        names_reported = result.summary.names_reported,
+        names_accepted = result.summary.names_accepted,
+        objects_reported = result.summary.objects_reported,
+        objects_accepted = result.summary.objects_accepted,
+        object_sanity_samples = result.summary.object_sanity_samples,
+        aggregate_sanity_samples = result.summary.aggregate_sanity_samples,
+        property_sanity_samples = result.summary.property_sanity_samples,
+        reflection_omissions = result.summary.reflection_omissions,
+        gnames_walks = result.summary.gnames_walks,
+        gobjects_walks = result.summary.gobjects_walks,
+        "Build-pinned SDK capture and transactional publication completed"
+    );
+    Ok(())
+}
+
+fn run_semantic_full(args: LiveArgs) -> anyhow::Result<()> {
     let output = workspace_write_path(&args.capture.output)?;
     let index_path = workspace_write_path(&output.join("sdk-index.json"))?;
     let rust_path = workspace_write_path(&output.join("offsets.rs"))?;
-    let selections_path = workspace_write_path(&args.selections)?;
+    let selections_path = workspace_write_path(
+        args.selections
+            .as_deref()
+            .unwrap_or_else(|| Path::new(DEFAULT_SELECTIONS)),
+    )?;
 
-    let snapshot = capture_and_emit(&args.capture, &output, &index_path)?;
+    let pattern_catalog = args
+        .pattern_catalog
+        .as_deref()
+        .expect("semantic route validation requires the Pattern Catalog");
+    let snapshot = capture_and_emit(&args.capture, pattern_catalog, &output, &index_path)?;
     let manifest = offset_generator::load_or_new_manifest(&selections_path)
         .context("load the semantic offset selector manifest after preserving SDK outputs")?;
     if args.generate {
@@ -356,14 +474,15 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
 
 fn capture_and_emit(
     args: &CaptureArgs,
+    pattern_catalog_path: &Path,
     output: &Path,
     index_path: &Path,
 ) -> anyhow::Result<SdkSnapshot> {
-    let pattern_catalog = pattern_catalog::ValidatedPatternCatalog::load(&args.pattern_catalog)
+    let pattern_catalog = pattern_catalog::ValidatedPatternCatalog::load(pattern_catalog_path)
         .with_context(|| {
             format!(
                 "load and validate Pattern Catalog before attachment: {}",
-                args.pattern_catalog.display()
+                pattern_catalog_path.display()
             )
         })?;
     pattern_catalog
@@ -374,8 +493,12 @@ fn capture_and_emit(
     let tuning = MemoryTuning::default();
     tuning.validate()?;
     let runtime_sampling = capture_profile::RuntimeSampling {
-        component_sample_limit: args.runtime_sample_limit,
-        temporal_interval_millis: args.runtime_interval_ms,
+        component_sample_limit: args
+            .runtime_sample_limit
+            .unwrap_or(DEFAULT_RUNTIME_SAMPLE_LIMIT),
+        temporal_interval_millis: args
+            .runtime_interval_ms
+            .unwrap_or(DEFAULT_RUNTIME_INTERVAL_MS),
     };
     runtime_sampling.validate()?;
     let capture_request =
@@ -689,25 +812,67 @@ mod tests {
     }
 
     #[test]
-    fn catalog_is_explicit_and_flat_live_options_select_run() {
-        let default = Cli::try_parse_from(normalized_args([
+    fn implicit_and_explicit_run_select_the_pinned_mode_without_a_catalog() {
+        for arguments in [vec!["dumper"], vec!["dumper", "run"]] {
+            let cli = Cli::try_parse_from(normalized_args(arguments)).unwrap();
+            let Commands::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            assert!(!args.semantic_discovery);
+            assert!(args.pattern_catalog.is_none());
+            assert_eq!(select_run_route(&args).unwrap(), RunRoute::BuildPinned);
+        }
+    }
+
+    #[test]
+    fn semantic_discovery_is_explicit_and_requires_its_catalog() {
+        let cli = Cli::try_parse_from([
             "dumper",
+            "run",
+            "--semantic-discovery",
             "--pattern-catalog",
             "reviewed.yaml",
-        ]))
+        ])
         .unwrap();
-        assert!(matches!(default.command, Commands::Run(_)));
-        let flat = Cli::try_parse_from(normalized_args([
-            "dumper",
-            "--memory-transport",
-            "driver",
-            "--dump-pe",
-            "--pattern-catalog",
-            "reviewed.yaml",
-        ]))
-        .unwrap();
-        assert!(matches!(flat.command, Commands::Run(_)));
-        assert!(Cli::try_parse_from(normalized_args(["dumper"])).is_err());
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(
+            select_run_route(&args).unwrap(),
+            RunRoute::SemanticDiscovery
+        );
+
+        let cli = Cli::try_parse_from(["dumper", "run", "--semantic-discovery"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(
+            select_run_route(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("--pattern-catalog")
+        );
+    }
+
+    #[test]
+    fn pinned_mode_rejects_semantic_and_post_sdk_options() {
+        for arguments in [
+            vec!["dumper", "run", "--pattern-catalog", "reviewed.yaml"],
+            vec!["dumper", "run", "--runtime-sample-limit", "64"],
+            vec!["dumper", "run", "--runtime-interval-ms", "5"],
+            vec!["dumper", "run", "--selections", "custom.toml"],
+            vec!["dumper", "run", "--generate"],
+        ] {
+            let cli = Cli::try_parse_from(arguments.clone()).unwrap();
+            let Commands::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let error = select_run_route(&args).expect_err("pinned mode must reject the option");
+            assert!(
+                error.to_string().contains("--semantic-discovery"),
+                "arguments {arguments:?} produced: {error:#}"
+            );
+        }
     }
 
     #[test]
@@ -892,17 +1057,24 @@ mod tests {
 
     #[test]
     fn run_generate_and_selections_are_explicit_cli_modes() {
-        let default =
-            Cli::try_parse_from(["dumper", "run", "--pattern-catalog", "reviewed.yaml"]).unwrap();
+        let default = Cli::try_parse_from([
+            "dumper",
+            "run",
+            "--semantic-discovery",
+            "--pattern-catalog",
+            "reviewed.yaml",
+        ])
+        .unwrap();
         let Commands::Run(default) = default.command else {
             panic!("expected run command");
         };
         assert!(!default.generate);
-        assert_eq!(default.selections, PathBuf::from(DEFAULT_SELECTIONS));
+        assert_eq!(default.selections, None);
 
         let generate = Cli::try_parse_from([
             "dumper",
             "run",
+            "--semantic-discovery",
             "--pattern-catalog",
             "reviewed.yaml",
             "--generate",
@@ -914,7 +1086,7 @@ mod tests {
             panic!("expected run command");
         };
         assert!(generate.generate);
-        assert_eq!(generate.selections, PathBuf::from("custom.toml"));
+        assert_eq!(generate.selections, Some(PathBuf::from("custom.toml")));
 
         assert!(
             Cli::try_parse_from([
@@ -946,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn production_capture_does_not_consume_embedded_bootstrap_authority() {
+    fn semantic_capture_does_not_consume_embedded_bootstrap_authority() {
         let source = include_str!("main.rs");
         let capture = source
             .split("fn capture_and_emit(")
@@ -960,7 +1132,7 @@ mod tests {
         ] {
             assert!(
                 !capture.contains(forbidden),
-                "production capture still consumes forbidden static authority: {forbidden}"
+                "semantic capture still consumes forbidden static authority: {forbidden}"
             );
         }
     }
@@ -988,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn production_capture_routes_only_through_the_validated_catalog_and_livecapture() {
+    fn semantic_capture_routes_only_through_the_validated_catalog_and_livecapture() {
         let source = include_str!("main.rs");
         let capture = source
             .split("fn capture_and_emit(")
@@ -1002,11 +1174,35 @@ mod tests {
         ] {
             assert!(
                 !capture.contains(forbidden),
-                "production capture still bypasses LiveCapture through {forbidden}"
+                "semantic capture still bypasses LiveCapture through {forbidden}"
             );
         }
         assert!(capture.contains("ValidatedPatternCatalog::load"));
         assert!(capture.contains("live_capture::LiveCapture::new"));
+    }
+
+    #[test]
+    fn pinned_capture_stops_after_sdk_publication_without_semantic_or_post_sdk_work() {
+        let source = include_str!("main.rs");
+        let capture = source
+            .split("fn run_build_pinned(")
+            .nth(1)
+            .and_then(|tail| tail.split("fn run_semantic_full(").next())
+            .expect("run_build_pinned source body");
+        assert!(capture.contains("pinned_sdk::capture_live"));
+        assert!(capture.contains("pinned_sdk::publish"));
+        for forbidden in [
+            "LiveCapture::new",
+            "LiveRuntimeCapture::new",
+            "offset_generator",
+            "tui::run",
+            "sdk-index.json",
+        ] {
+            assert!(
+                !capture.contains(forbidden),
+                "pinned capture unexpectedly invokes post-SDK/semantic work: {forbidden}"
+            );
+        }
     }
 
     #[test]
@@ -1028,14 +1224,13 @@ mod tests {
             driver: "127.0.0.1:9095".into(),
             process: "must-not-attach.exe".into(),
             output: output.clone(),
-            pattern_catalog: catalog,
             dump_pe: false,
-            runtime_sample_limit: 4_096,
-            runtime_interval_ms: 50,
+            runtime_sample_limit: None,
+            runtime_interval_ms: None,
         };
 
         let index = output.join("sdk-index.json");
-        let error = capture_and_emit(&args, &output, &index)
+        let error = capture_and_emit(&args, &catalog, &output, &index)
             .expect_err("a malformed catalog must stop before attachment/output promotion");
         assert!(format!("{error:#}").contains("Pattern Catalog"));
         assert!(
@@ -1075,14 +1270,13 @@ patterns:
             driver: "127.0.0.1:9095".into(),
             process: "must-not-attach.exe".into(),
             output: output.clone(),
-            pattern_catalog: catalog,
             dump_pe: false,
-            runtime_sample_limit: 4_096,
-            runtime_interval_ms: 50,
+            runtime_sample_limit: None,
+            runtime_interval_ms: None,
         };
 
         let index = output.join("sdk-index.json");
-        let error = capture_and_emit(&args, &output, &index)
+        let error = capture_and_emit(&args, &catalog, &output, &index)
             .expect_err("incomplete catalog coverage must fail before attachment");
         let error = format!("{error:#}");
         assert!(error.contains("complete Pattern Catalog coverage before attachment"));

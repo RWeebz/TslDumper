@@ -24,7 +24,7 @@ Use `docs/CONTEXT.md` as the normative domain, production-authority, and glossar
 
 ## ADRs
 
-ADRs live under `docs/adr/`. Consult applicable ADRs before changing related behavior and add a new numbered ADR for hard-to-reverse architectural decisions. ADR 0009 governs runtime semantic offset authority and supersedes earlier production-static authority where noted.
+ADRs live under `docs/adr/`. Consult applicable ADRs before changing related behavior and add a new numbered ADR for hard-to-reverse architectural decisions. ADR 0009 governs runtime semantic offset authority; ADR 0014 narrows it only for the exact-identity-gated default Build-Pinned SDK Capture.
 
 If proposed work contradicts an existing ADR, surface the conflict explicitly instead of silently overriding the decision.
 
@@ -33,5 +33,5 @@ If proposed work contradicts an existing ADR, surface the conflict explicitly in
 - Read `docs/CONTEXT.md` before writing PRDs, issues, plans, implementation notes, discovery code, manifests, or generated provenance.
 - Use canonical terms from the context instead of avoided synonyms.
 - Treat `docs/CONTEXT.md` as normative policy and glossary, not as a scratchpad or implementation-progress log.
-- Require every emitted constant to have an allowed authority, typed machine-readable provenance, fail-closed omission behavior, and relocation or ambiguity tests.
-- Keep known current and historical numbers confined to post-discovery test or debug oracles.
+- Require every emitted constant to have an allowed authority and fail-closed tests. Semantic outputs require typed machine-readable provenance and relocation/ambiguity tests; build-pinned SDK facts require the complete identity gate, reviewed evidence, fixed sanity tests, and limited non-semantic outputs from ADR 0014.
+- Keep known current and historical numbers confined to post-discovery test/debug oracles except for the single reviewed current-build definition authorized by ADR 0014.

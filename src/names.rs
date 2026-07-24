@@ -761,8 +761,7 @@ impl GNames {
         entries
     }
 
-    #[cfg(test)]
-    pub fn resolve(
+    pub(crate) fn resolve(
         &self,
         memory: &impl MemoryReader,
         decrypt: &impl PointerDecrypt,
@@ -924,7 +923,6 @@ fn empty_name_walk_entry(index: i32) -> NameWalkEntry {
     }
 }
 
-#[cfg(test)]
 fn read_ascii_string(
     memory: &impl MemoryReader,
     address: u64,
@@ -938,7 +936,6 @@ fn read_ascii_string(
     Ok(String::from_utf8_lossy(&bytes[..end]).to_string())
 }
 
-#[cfg(test)]
 fn read_wide_string_lossy(
     memory: &impl MemoryReader,
     address: u64,

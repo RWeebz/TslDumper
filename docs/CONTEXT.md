@@ -3,18 +3,39 @@
 This document is the normative domain and production-authority guide for the
 Dumper workspace. ADRs record why the architecture changed; this document states
 the rules contributors must apply now. If historical documentation conflicts
-with this guide, follow ADR 0009 and this guide.
+with this guide, follow ADR 0009 as scoped by ADR 0014 and this guide.
 
-## The no-static invariant
+## Production authority models
 
-> A production value may be emitted only from evidence obtained from the target
-> by one capture invocation. Persisted numbers, an undecoded byte-pattern match
-> by itself, manually verified values, and historical similarity are never
-> production authority. The narrow pattern-assisted bootstrap exception in ADR
-> 0010 still requires decoded candidates plus exactly-one live semantic
-> validation.
+Production has two explicit, non-fallback authority models:
 
-The only production authorities are:
+1. **Reviewed Build-Pinned SDK Authority** is used only by implicit execution
+   and `run` without `--semantic-discovery`. It applies to one source-defined
+   current build only after PE timestamp, `SizeOfImage`, and SHA-256 all match.
+   It may supply the reviewed XeDecrypt, GNames, GObjects, UObject, and V3
+   reflection recipes needed to emit C++ SDK headers, NamesDump, and ObjectsDump.
+   It emits no semantic SDK index, performs no Runtime Semantic Discovery, and
+   stops after transactional SDK publication.
+2. **Current-Invocation Semantic Authority** is used by
+   `run --semantic-discovery` and the existing research pipeline. It retains the
+   closed authority model from ADR 0009 and the Pattern Catalog rules from ADR
+   0010. Build-pinned facts never enter, rank, or rescue this route.
+
+There is no automatic fallback between these models. A pinned identity,
+locator, sanity, capture, or render failure leaves the prior artifact set
+unchanged. A future build requires an intentional definition update or a
+separate semantic-discovery investigation.
+
+### Current-invocation semantic invariant
+
+> In the semantic-discovery route, a production value may be emitted only from
+> evidence obtained from the target by one capture invocation. Persisted
+> numbers, an undecoded byte-pattern match by itself, manually verified values,
+> and historical similarity are never semantic authority. The narrow
+> pattern-assisted bootstrap exception in ADR 0010 still requires decoded
+> candidates plus exactly-one live semantic validation.
+
+The only authorities in the semantic-discovery route are:
 
 1. **Bootstrap Semantic Discovery** from current-invocation evidence independent
    of GObjects reflection.
@@ -26,8 +47,9 @@ A deterministic composition of values from those authorities, such as adding
 exact inline-struct Property Offsets, is a derivation from an allowed authority;
 it is not a fourth authority.
 
-The following may be recorded as validation or diagnostic metadata but may not
-generate, rank, select, disambiguate, or fill a candidate:
+In the semantic-discovery route, the following may be recorded as validation or
+diagnostic metadata but may not generate, rank, select, disambiguate, or fill a
+candidate:
 
 - a persisted RVA, address, layout, key, transform, or resolved offset;
 - an AOB/signature match location, match order, or persisted match index by itself;
@@ -39,12 +61,23 @@ generate, rank, select, disambiguate, or fill a candidate:
 - a canonical pointer or matching build identity by itself;
 - a value obtained from Cheat Engine, Ghidra, or another research instrument.
 
-No new static exception may be introduced through a comment, manifest, profile,
-fixture copied into production, fallback branch, or `src/engine.rs`. Renaming a
-number as evidence, a default, or a bootstrap definition does not change its
-authority.
+No further static exception may be introduced through a comment, manifest,
+profile, fixture copied into production, fallback branch, or `src/engine.rs`.
+Build-Pinned SDK Authority exists only behind ADR 0014's complete identity gate,
+fixed sanity suite, limited outputs, and transactional publication boundary.
+Renaming a number as evidence, a default, or a bootstrap definition does not
+extend that authority.
 
 ## Canonical terms
+
+### Build-Pinned SDK Capture
+
+The default, one-build production operation authorized by ADR 0014. It verifies
+the complete pinned module identity before resolving narrow locators or reading
+registries with reviewed layouts, performs one complete GNames Walk and one
+complete GObjects Walk, renders only from retained records, transactionally publishes
+the SDK/dumps, and stops. It is not Bootstrap Semantic Discovery and must never
+claim semantic provenance.
 
 ### Operational SDK Baseline
 
@@ -61,6 +94,9 @@ _Avoid_: last good known state, ADR 0007 rollback, profile-driven baseline.
 A captured representation of the target module's PE metadata and available
 image sections. A PE Dump is evidence about one image, not authority for an
 offset, and writing a reconstructed PE Dump is never required for capture.
+Build-Pinned SDK Capture does reconstruct the mapped image in memory because
+its SHA-256 is one mandatory identity field; writing those bytes remains
+optional.
 Authorized pattern discovery does require its bounded live search regions to be
 readable through the chosen Memory Transport. If those bytes or a selected
 decrypt target cannot be read, that bootstrap capability is unsupported and
@@ -79,10 +115,16 @@ instruction decoding must derive the candidate, and bounded live registry/object
 semantics must select exactly one candidate. Match order and historical RVAs are
 never tie-breakers.
 
+Build-Pinned SDK Capture has a separate, narrower use: after the complete module
+identity matches, three fixed bounded locators may extract XeDecrypt, GNames,
+and GObjects storage and one fixed site may reach the reviewed V3 offset program.
+Zero, out-of-range, unreadable, or multiple distinct results are fatal. This is
+not candidate ranking or Semantic Discovery.
+
 ### Pattern Catalog
 
-The schema-versioned YAML configuration loaded by production at runtime to
-define the narrowly authorized Signature Scanning families and their bounded
+The schema-versioned YAML configuration loaded by the semantic-discovery route
+to define the narrowly authorized Signature Scanning families and their bounded
 instruction-decoding grammars. It may describe how to enumerate and decode
 candidates; it may not contain an accepted address, RVA, key, engine layout,
 resolved offset, build-specific tie-breaker, or fallback value. Catalog contents
@@ -197,10 +239,10 @@ record must be admissible, internally complete, and bound to the index's build
 identity and capture ID. An old-schema or old-build index cannot be upgraded by
 labeling its stored numbers as semantic evidence.
 
-## Discovery stages and dependencies
+## Semantic-discovery stages and dependencies
 
-The production pipeline has two deep live operations separated by a durable
-SDK boundary. Callers do not invoke bootstrap typestates, registry walks,
+The semantic-discovery pipeline has two deep live operations separated by a
+durable SDK boundary. Callers do not invoke bootstrap typestates, registry walks,
 reflection traversal, or individual runtime detectors; each deep module owns
 its dependency ordering, bounded probes, accounting, and evidence construction.
 
@@ -313,6 +355,12 @@ or silently call a static engine definition.
 
 ## Fail-closed outcomes
 
+Build-Pinned SDK Capture fails before publication on identity mismatch, locator
+failure or ambiguity, unreadable roots, implausible registry metadata, a failed
+fixed UObject/reflection sample, registry traversal failure, or render failure.
+It never invokes semantic discovery as fallback. The outcome vocabulary below
+applies to the semantic-discovery detectors.
+
 Every detector has explicit `unique`, `missing`, `ambiguous`, `unsupported`, or
 `read_failed` semantics. Equivalent typed names are acceptable, but their
 behavior is fixed:
@@ -328,7 +376,7 @@ behavior is fixed:
   generation;
 - generation never substitutes zero, an old value, a default, or an existing
   output file;
-- multi-artifact generation validates everything before atomic replacement, so
+- multi-artifact generation validates everything before transactional promotion, so
   a partial catalog is never presented as complete.
 
 A valid semantic value may itself be zero, such as a member at offset zero or a
@@ -399,6 +447,12 @@ confined to structurally test-only code.
 Every production detector and emitted authority-bearing field requires tests at
 the module interface.
 
+Build-pinned tests additionally cover the complete identity conjunction before
+memory reads, bounded locator cardinality/extraction, fixed corruption cases,
+one complete walk per registry, the reviewed V3 address-selected decoder,
+retained-only rendering, transactional publication, the absence of semantic and
+post-SDK work, and byte-identical output across Memory Transports.
+
 ### Candidate accounting and ambiguity
 
 - zero viable candidates produces a missing or unsupported record with no value;
@@ -438,7 +492,11 @@ explicitly test-only oracle fixtures remain legal.
 
 ## Contributor checklist
 
-Before adding or changing an emitted constant, answer all of the following:
+Before adding or changing an emitted constant, first identify whether it belongs
+to the narrowly scoped Build-Pinned SDK Capture or the semantic-discovery route.
+For build-pinned facts, document the exact identity, reviewed evidence, bounded
+locator/sanity failure, limited output consumer, and frozen regression fixture.
+For semantic-discovery facts, answer all of the following:
 
 1. Which of the three allowed authorities produces it?
 2. What independent semantic anchors identify it without a known number?
