@@ -346,25 +346,26 @@ authority.
 
 ### Closed decoder output
 
-`gnames_unreal_names_accessor_v1` should:
+The reviewed production scope for `gnames_unreal_names_accessor_v1` is
+deliberately root-only. It must:
 
 1. decode the relative call and validate the retained-result instruction;
 2. decode the guarded consumer's key and routine-slot reference;
 3. follow only bounded, recognized control-flow shapes into the accessor;
 4. extract a typed root recipe: encrypted storage, ordered decrypt/dereference
    steps, and final root result;
-5. classify bounded constructor/grow/increment helpers before extracting object
-   size, field offsets, field keys, count widths, and chunk geometry;
-6. classify bounded name-entry readers/builders before extracting header offset,
-   header decrypt recipe, payload offset, wide-bit rule, and index shift; and
-7. reject unexpected instructions, calls, loops, field overlap, widths, or
-   arithmetic rather than widening the decoder heuristically.
+5. canonicalize the two consumer sites only when that complete root recipe
+   agrees; and
+6. reject unsupported consumer, retained-result, call, or root-chain shapes
+   rather than widening the decoder heuristically.
 
-The decoder output should be a complete `DiscoveredGNames`-style recipe, not a
-bag of probable offsets. Current validation already has useful count and chunk
-invariants in [`src/names.rs`](../../src/names.rs#L88-L215); promotion should make
-those invariants consume decoder-derived facts rather than archived fixed
-layouts.
+Constructor, grow, increment, and entry-reader observations above remain
+independent research evidence and test oracles. This decoder version does not
+turn them into a second instruction grammar. The existing bounded live GNames
+validator derives the root fields, keys, count widths, chunk geometry, and entry
+header behavior, then requires exactly one complete semantic recipe. A future
+build that cannot close those facts uniquely requires a separately reviewed
+decoder version; it is not permission to embed the observed values.
 
 ### Required validator
 

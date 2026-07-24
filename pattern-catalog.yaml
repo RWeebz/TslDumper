@@ -14,7 +14,7 @@ patterns:
   - id: tslgame-gnames-unreal-names-accessor-v1
     target: g_names
     aob: "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??"
-    decoder: g_names_storage_v1
+    decoder: gnames_unreal_names_accessor_v1
     max_matches: 8
   - id: tslgame-gobjects-index-guard-and-storage-v1
     target: g_objects

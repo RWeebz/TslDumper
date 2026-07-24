@@ -1,16 +1,16 @@
-# Graph Report - Dumper  (2026-07-23)
+# Graph Report - Dumper  (2026-07-24)
 
 ## Corpus Check
-- 140 files · ~179,307 words
+- 142 files · ~182,259 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
-- 2346 nodes · 5515 edges · 132 communities (125 shown, 7 thin omitted)
+- 2401 nodes · 5709 edges · 131 communities (124 shown, 7 thin omitted)
 - Extraction: 100% EXTRACTED · 0% INFERRED · 0% AMBIGUOUS · INFERRED: 9 edges (avg confidence: 0.8)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `c8bab8d1`
+- Built from commit: `007f619f`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -41,7 +41,7 @@
 - Pipeline Progress
 - Artifact Output
 - GWorld Discovery
-- GNames Replay
+- gworld.rs
 - Formatting Helpers
 - Issue Tracking
 - Triage Label Vocabulary
@@ -119,13 +119,10 @@
 - Q: Where should a runtime-loaded YAML PatternCatalog enter production capture?
 - CONTEXT.md
 - .new
-- engine.rs
-- gworld.rs
+- discover_fixture_ownership
 - provenance
-- gnames_replay.rs
 - CaptureId
 - Production bootstrap AOB research: `XeDecrypt` and `GNames`
-- select_xe_decrypt_recipe
 - ObjectSnapshot
 - `GNames`
 - First-milestone live acceptance procedure
@@ -135,12 +132,13 @@
 - Q: Continue the Dumper handoff with research and architectural analysis before confirming the full pipeline.
 - Q: Where should production AOB discovery meet live Ghidra and Cheat Engine evidence for current XeDecrypt and GNames?
 - SdkProperty
-- AggregateKind
+- Q: How do XeDecrypt Pattern Catalog candidates flow into patched-bytecode execution and LiveCapture acceptance?
+- Q: As based on the C:/Users/erdha/AppData/Local/Temp/dumper-handoff-dufWiD.md; we haven't test the pipeline from running the dumper. Lets run it and elevate it run as admin
 
 ## God Nodes (most connected - your core abstractions)
-1. `MemoryReader` - 81 edges
-2. `PointerDecrypt` - 76 edges
-3. `CapturedModule` - 55 edges
+1. `MemoryReader` - 83 edges
+2. `PointerDecrypt` - 82 edges
+3. `CapturedModule` - 60 edges
 4. `SdkSnapshot` - 50 edges
 5. `ObjectSnapshot` - 45 edges
 6. `GNames` - 41 edges
@@ -150,8 +148,6 @@
 10. `FakeMemory` - 34 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `current_locator_sections()` --references--> `ExecutableSection`  [EXTRACTED]
-  src/gnames_replay.rs → src/bootstrap.rs
 - `capture_single_pass()` --references--> `WritableSection`  [EXTRACTED]
   src/sdk_runtime.rs → src/bootstrap.rs
 - `frozen_fixture()` --references--> `CapturedModule`  [EXTRACTED]
@@ -160,47 +156,49 @@
   src/gnames_replay.rs → src/bootstrap.rs
 - `discover()` --references--> `CapturedModule`  [EXTRACTED]
   src/gworld.rs → src/bootstrap.rs
+- `CurrentSchemaReplay` --references--> `CapturedModule`  [EXTRACTED]
+  src/live_capture.rs → src/bootstrap.rs
 
 ## Import Cycles
 - None detected.
 
-## Communities (132 total, 7 thin omitted)
+## Communities (131 total, 7 thin omitted)
 
 ### Community 0 - "Actor Array Discovery"
-Cohesion: 0.09
-Nodes (39): catalog_entry(), catalog_rejects_duplicate_ids_unknown_kinds_and_decoder_mismatches(), catalog_rejects_static_or_executable_shapes_before_any_capture(), complete_catalog(), decode_all_canonicalizes_equivalent_rip_targets_across_sites(), DecodedCatalogEntry, DecodedPatternCatalog, materialize_aob() (+31 more)
+Cohesion: 0.07
+Nodes (65): catalog_entry(), append_keyed_call(), catalog_rejects_duplicate_ids_unknown_kinds_and_decoder_mismatches(), catalog_rejects_static_or_executable_shapes_before_any_capture(), complete_catalog(), decode_all_canonicalizes_equivalent_rip_targets_across_sites(), decode_bounded_gnames_root_recipes(), decode_gnames_consumer_accessor() (+57 more)
 
 ### Community 1 - "Bootstrap Discovery"
 Cohesion: 0.06
-Nodes (45): HANDLE, Range, AttachedProcess, batch_ranges(), capture_ranges_deduplicates_equal_live_reads(), CapturedRanges, CapturedRead, configure_compute_workers() (+37 more)
+Nodes (43): HANDLE, Range, AttachedProcess, batch_ranges(), capture_ranges_deduplicates_equal_live_reads(), CapturedRanges, CapturedRead, configure_compute_workers() (+35 more)
 
 ### Community 2 - "Process Memory Transport"
-Cohesion: 0.09
-Nodes (68): actor_array_path_generates_separate_pointer_and_array_components(), add_bootstrap_outputs(), add_decoder_function(), add_runtime_constant(), aggregate(), catalog_and_rust_have_exact_name_value_bijection_and_fixed_labels(), classify_manifest(), decoder_provenance_comment() (+60 more)
+Cohesion: 0.08
+Nodes (73): actor_array_path_generates_separate_pointer_and_array_components(), add_bootstrap_outputs(), add_decoder_function(), add_runtime_constant(), automatic_bootstrap_provenance(), catalog_and_rust_have_exact_name_value_bijection_and_fixed_labels(), classify_manifest(), decoder_provenance_comment() (+65 more)
 
 ### Community 3 - "Offset Generation"
-Cohesion: 0.09
-Nodes (48): Error, command_name(), command_scoped_read_memory_v2_uses_a_fresh_connection_and_returns_classified_result(), complete_page_walk_round_trip_covers_resident_4k_2m_and_1g_mappings(), concurrent_page_table_change_retry_count_and_failing_level_are_preserved(), decoded(), deterministic_demand_zero_page_captures_all_non_resident_evidence(), deterministic_resident_4k_page_walk_captures_all_paging_evidence() (+40 more)
+Cohesion: 0.08
+Nodes (50): Error, command_name(), command_scoped_read_memory_v2_uses_a_fresh_connection_and_returns_classified_result(), complete_page_walk_round_trip_covers_resident_4k_2m_and_1g_mappings(), concurrent_page_table_change_retry_count_and_failing_level_are_preserved(), decoded(), deterministic_demand_zero_page_captures_all_non_resident_evidence(), deterministic_resident_4k_page_walk_captures_all_paging_evidence() (+42 more)
 
 ### Community 4 - "Driver Memory Operations"
 Cohesion: 0.08
-Nodes (50): SdkModel, Sized, aggregate_order_places_local_dependencies_before_consumers(), cpp_enum_name(), cpp_identifiers(), cpp_type_name(), decode_address_selected_property_offset(), decode_optional_pointer_with() (+42 more)
+Nodes (51): SdkModel, Sized, ObjectInfo, aggregate_order_places_local_dependencies_before_consumers(), cpp_enum_name(), cpp_identifiers(), cpp_type_name(), decode_address_selected_property_offset() (+43 more)
 
 ### Community 5 - "C++ SDK Emission"
 Cohesion: 0.10
-Nodes (31): Default, Ue4Layout, bounded_item_probe_requires_a_complete_item_member(), complete_gobjects_walk_accounts_for_every_slot_without_retrying(), CountingFailureMemory, current_build_fname_ciphers_keep_primary_and_secondary_index_pairing(), DecodedFName, GObjects (+23 more)
+Nodes (30): Default, Ue4Layout, bounded_item_probe_requires_a_complete_item_member(), complete_gobjects_walk_accounts_for_every_slot_without_retrying(), CountingFailureMemory, current_build_fname_ciphers_keep_primary_and_secondary_index_pairing(), DecodedFName, GObjects (+22 more)
 
 ### Community 6 - "SDK Dump Replay"
 Cohesion: 0.09
 Nodes (46): AtomicBool, JoinHandle, capture_and_emit_from_module(), capture_and_emit_replay(), command_scoped_driver_sdk_dump_replay(), compact_driver_fixture(), current_build_fixture(), current_build_module() (+38 more)
 
 ### Community 7 - "Terminal User Interface"
-Cohesion: 0.11
-Nodes (32): CrosstermBackend, Frame, KeyCode, Rect, SdkSelector, AliasAction, BrowserRow, draw() (+24 more)
+Cohesion: 0.10
+Nodes (33): CrosstermBackend, Frame, KeyCode, Rect, step(), SdkSelector, AliasAction, BrowserRow (+25 more)
 
 ### Community 8 - "Decryption Support"
-Cohesion: 0.22
-Nodes (10): CaptureRequest, deferred_omissions_do_not_block_but_a_required_omission_does(), first_milestone_requires_only_included_runtime_results(), OptionalCapability, OutputProfile, requested_deferred_capabilities_are_visible_typed_omissions(), BTreeSet, Default (+2 more)
+Cohesion: 0.17
+Nodes (12): CaptureRequest, deferred_omissions_do_not_block_but_a_required_omission_does(), first_milestone_requires_only_included_runtime_results(), OptionalCapability, OutputProfile, ProfileRequirements, requested_deferred_capabilities_are_visible_typed_omissions(), BTreeSet (+4 more)
 
 ### Community 9 - "Pattern Bootstrap Scanning"
 Cohesion: 0.05
@@ -208,7 +206,7 @@ Nodes (40): Branch, Co-location, Cognitive Load, Completion Criterion, Context L
 
 ### Community 10 - "sdk_runtime.rs"
 Cohesion: 0.05
-Nodes (72): ResolvedBootstrap, bind_runtime_dependencies(), current_schema_replay(), current_schema_replay_crosses_live_capture_and_detached_generation_gate(), current_schema_replay_rejects_distinct_xedecrypt_routine_identities(), CurrentSchemaReplay, incomplete_catalog_fails_before_any_live_read_or_capture_result(), link_properties() (+64 more)
+Nodes (75): ResolvedBootstrap, append_gnames_keyed_call(), bind_runtime_dependencies(), current_schema_replay(), current_schema_replay_crosses_live_capture_and_detached_generation_gate(), current_schema_replay_rejects_distinct_xedecrypt_routine_identities(), CurrentSchemaReplay, gnames_accessor() (+67 more)
 
 ### Community 11 - "Engine Runtime Discovery"
 Cohesion: 0.08
@@ -223,8 +221,8 @@ Cohesion: 0.06
 Nodes (30): Before exploring, read these, Domain Docs, File structure, Flag ADR conflicts, Use the glossary's vocabulary, Conventions, Issue tracker: GitHub, Pull requests as a triage surface (+22 more)
 
 ### Community 14 - "Command Line Interface"
-Cohesion: 0.11
-Nodes (21): DecryptEvidence, GNamesEvidence, GObjectsEvidence, ReflectionLayoutEvidence, BootstrapDiscoveryRecord, false_boolean_and_zero_layout_members_are_preserved(), GObjectsValue, later_walk_success_cannot_retroactively_authorize_gnames_bootstrap() (+13 more)
+Cohesion: 0.16
+Nodes (7): DecryptEvidence, GNamesEvidence, GObjectsEvidence, ReflectionLayoutEvidence, BootstrapDiscoveryRecord, GObjectsValue, UObjectLayoutEvidence
 
 ### Community 15 - "Bootstrap Evidence Models"
 Cohesion: 0.12
@@ -247,16 +245,16 @@ Cohesion: 0.07
 Nodes (25): Learning Record Format, Numbering, Optional sections, Supersession, Template, What does _not_ qualify, When to write a learning record, MISSION.md Format (+17 more)
 
 ### Community 20 - "PE Image Dumping"
-Cohesion: 0.13
-Nodes (29): accepts_single_and_double_question_mark_wildcards_identically(), AobPattern, capture_executable_sections(), current_build_fixture_resolves_all_three_embedded_locators(), decode_pattern_candidates(), decode_rip_relative_target(), decoded_catalog_deduplicates_sites_by_complete_candidate(), decoded_catalog_keeps_distinct_key_immediates_ambiguous() (+21 more)
+Cohesion: 0.06
+Nodes (65): accepts_single_and_double_question_mark_wildcards_identically(), AobPattern, capture_executable_sections(), current_build_fixture_resolves_all_three_embedded_locators(), decode_pattern_candidates(), decode_rip_relative_target(), decoded_catalog_deduplicates_sites_by_complete_candidate(), decoded_catalog_keeps_distinct_key_immediates_ambiguous() (+57 more)
 
 ### Community 21 - "Architecture Decisions"
 Cohesion: 0.10
 Nodes (33): complete_walk_accounts_for_every_reported_name_id(), current_build_definition_decodes_the_verified_root_metadata_and_entry_header(), CurrentBuildDecrypt, decompose_index(), empty_name_walk_entry(), GNames, GNamesDereferenceEvidence, GNamesInitializationEvidence (+25 more)
 
 ### Community 22 - "gworld.rs"
-Cohesion: 0.16
-Nodes (28): align_up(), component_transform_omits_both_values_when_no_layout_agrees(), component_transform_reports_read_failed_without_selecting_partial_samples(), component_velocity_discovers_one_common_two_epoch_member_with_moving_and_stationary_samples(), component_velocity_equal_semantic_members_remain_ambiguous(), component_velocity_follows_member_relocation_without_oracle_input(), component_velocity_omits_when_no_vector_agrees_with_temporal_displacement(), component_velocity_rejects_a_stale_actor_component_identity() (+20 more)
+Cohesion: 0.25
+Nodes (19): ActorComponentPair, component_velocity_discovers_one_common_two_epoch_member_with_moving_and_stationary_samples(), component_velocity_equal_semantic_members_remain_ambiguous(), component_velocity_follows_member_relocation_without_oracle_input(), component_velocity_omits_when_no_vector_agrees_with_temporal_displacement(), component_velocity_rejects_a_stale_actor_component_identity(), component_velocity_rejects_insufficient_or_unbounded_elapsed_time(), component_velocity_rejects_root_component_identity_change_between_epochs() (+11 more)
 
 ### Community 23 - "Pipeline Progress"
 Cohesion: 0.08
@@ -267,24 +265,24 @@ Cohesion: 0.09
 Nodes (21): 1. In-process, 2. Local-substitutable, 3. Remote but owned (Ports & Adapters), 4. True external (Mock), Deepening, Dependency categories, Seam discipline, Testing strategy: replace, don't layer (+13 more)
 
 ### Community 25 - "GWorld Discovery"
-Cohesion: 0.25
-Nodes (8): Accepted current-build code locator, Closed decoder output, Current routine-pair fixture, Rejected broad consumer shape, Rejected repeated data-table locator, Required validator, Why the existing pattern is not a locator, `XeDecrypt`
+Cohesion: 0.40
+Nodes (5): Consequences, Context, Decision, Pattern-assisted current-invocation bootstrap discovery, Supersession
 
-### Community 26 - "GNames Replay"
-Cohesion: 0.16
-Nodes (8): atomic_write(), DiscoveryOutcome<T>, DiscoveryStatus, replace_file(), Path, Result, T, validate_rva()
+### Community 26 - "gworld.rs"
+Cohesion: 0.20
+Nodes (17): HashSet, WritableSection, catalog_route_uses_only_authorized_direct_store_targets_without_writable_fallback(), decoded_worlds(), discover(), discover_from_catalog(), duplicate_pattern_sites_for_one_storage_do_not_create_ambiguity(), GWorldDiscovery (+9 more)
 
 ### Community 27 - "Formatting Helpers"
 Cohesion: 0.09
 Nodes (19): ADR Format, Numbering, Optional sections, Template, What qualifies, When to offer an ADR, CONTEXT.md Format, Rules (+11 more)
 
 ### Community 28 - "Issue Tracking"
-Cohesion: 0.17
-Nodes (9): crate::engine::BitMix32, crate::engine::BitMix64, property(), From, Self, uobject_evidence_round_trips_word_and_pointer_decoders(), UObjectLayoutValue, WordDecoder32 (+1 more)
+Cohesion: 0.14
+Nodes (11): crate::engine::BitMix64, property(), From, Self, schema_five_load_requires_a_pointer_decoder_recapture(), schema_four_load_requires_actionable_live_recapture(), schema_two_load_requires_actionable_live_recapture(), uobject_evidence_round_trips_word_and_pointer_decoders() (+3 more)
 
 ### Community 29 - "Triage Label Vocabulary"
-Cohesion: 0.19
-Nodes (19): AggregateIdentity, CapturedRegistries, CaptureInput, CaptureResult, current_schema_round_trips_identity_evidence_and_zero_member_offset(), normalize_type(), ResolvedProperty, BTreeMap (+11 more)
+Cohesion: 0.12
+Nodes (33): aggregate(), property(), property(), selector_for(), typed_property(), AggregateIdentity, AggregateKind, Artifacts (+25 more)
 
 ### Community 30 - "Fail-Closed Results"
 Cohesion: 0.29
@@ -299,8 +297,8 @@ Cohesion: 0.10
 Nodes (19): 10. DecryptCIndex discovery model, 11. Provenance and repair, 1. Scope and output boundary, 2. Self-derived build profiles, 3. Signature and AOB policy, 4. Atomic live probing, 5. Persistent configuration and resolved state, 6. Offset Workbench TUI (+11 more)
 
 ### Community 33 - "FakeMemory"
-Cohesion: 0.16
-Nodes (19): actor_array_path_keeps_the_pointer_boundary_typed(), closed_models_reject_unknown_fields(), DecryptValue, fixture(), malformed_duplicate_identities_and_unsupported_schema_are_rejected(), missing_and_ambiguous_outcomes_enforce_exactly_one_semantics(), ReflectionAbi, RuntimeArrayGeometry (+11 more)
+Cohesion: 0.21
+Nodes (9): current_schema_round_trips_identity_evidence_and_zero_member_offset(), ResolvedProperty, Default, Into, Item, Iterator, SdkSnapshot, serializable_index_does_not_reload_invocation_only_registries() (+1 more)
 
 ### Community 34 - "template.sh"
 Cohesion: 0.22
@@ -351,8 +349,8 @@ Cohesion: 0.14
 Nodes (13): Completion criterion — a tight loop that goes red, Diagnosing Bugs, Minimise, Non-deterministic bugs, Phase 1 — Build a feedback loop, Phase 2 — Reproduce + minimise, Phase 3 — Hypothesise, Phase 4 — Instrument (+5 more)
 
 ### Community 46 - "Option"
-Cohesion: 0.17
-Nodes (21): RuntimeDiscoveryOutcome, ProfileRequirements, Result, dependency(), automatic_bootstrap_provenance(), GeneratedDecoderProvenance, GeneratedProvenance, runtime_dependency() (+13 more)
+Cohesion: 0.11
+Nodes (25): RuntimeDiscoveryOutcome, dependency(), runtime_dependency(), atomic_write(), CandidateAccounting, DiscoveryDependency, DiscoveryOutcome<T>, DiscoveryReference (+17 more)
 
 ### Community 47 - "Steps"
 Cohesion: 0.15
@@ -403,8 +401,8 @@ Cohesion: 0.20
 Nodes (9): Create a new note, Find index notes, Find related notes, Linking, Naming conventions, Obsidian Vault, Search for notes, Vault location (+1 more)
 
 ### Community 59 - "Required tests"
-Cohesion: 0.19
-Nodes (23): component_transform_emits_two_typed_records_from_one_common_multi_object_layout(), component_transform_equal_semantic_regions_remain_ambiguous(), component_transform_follows_relocated_layout_without_oracle_input(), component_transform_follows_relocated_translation_member_grammar(), component_transform_requires_diverse_location_samples(), component_transform_requires_exact_owned_scene_component_samples(), component_transform_requires_one_common_layout_across_all_objects(), discover_fixture_ownership() (+15 more)
+Cohesion: 0.31
+Nodes (14): component_transform_emits_two_typed_records_from_one_common_multi_object_layout(), component_transform_equal_semantic_regions_remain_ambiguous(), component_transform_follows_relocated_layout_without_oracle_input(), component_transform_follows_relocated_translation_member_grammar(), component_transform_omits_both_values_when_no_layout_agrees(), component_transform_reports_read_failed_without_selecting_partial_samples(), component_transform_requires_diverse_location_samples(), component_transform_requires_exact_owned_scene_component_samples() (+6 more)
 
 ### Community 60 - "Steps"
 Cohesion: 0.22
@@ -547,44 +545,32 @@ Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: Where should a runtime-loaded YAML PatternCatalog enter production capture?, Source Nodes
 
 ### Community 113 - "CONTEXT.md"
-Cohesion: 0.13
-Nodes (31): ActorArrayCandidate, array_layout_candidates(), decode_pointer(), discover_actor_array_candidate(), discover_actor_array_from_world(), discover_world_ownership(), is_canonical_user_address(), is_exact_instance() (+23 more)
+Cohesion: 0.17
+Nodes (23): ActorArrayCandidate, array_layout_candidates(), decode_pointer(), discover_actor_array_candidate(), discover_world_ownership(), is_canonical_user_address(), ownership_chain_read_failure_omits_all_three_values(), OwnershipChainCandidate (+15 more)
 
 ### Community 114 - ".new"
-Cohesion: 0.06
-Nodes (127): FnMut, Instruction, IntoIterator, Mnemonic, Register, CapturedModule, binary_registers(), canonical_user_address() (+119 more)
+Cohesion: 0.05
+Nodes (136): FnMut, IntoIterator, Mnemonic, CapturedModule, binary_registers(), canonical_gnames_count_transforms(), canonical_gnames_pointer_keys(), canonical_gnames_xe_keys() (+128 more)
 
-### Community 115 - "engine.rs"
-Cohesion: 0.15
-Nodes (18): current_engine(), current_fuobject_item_reads_live_pointer_at_offset_zero(), current_reflection_layout_matches_live_ue427_records(), current_secondary_name_index_uses_updated_low_word_recipe(), current_uobject_fname_uses_high_word_for_name_index(), EngineDefinition, GObjectsDefinition, LocatorDefinition (+10 more)
-
-### Community 116 - "gworld.rs"
-Cohesion: 0.20
-Nodes (17): HashSet, WritableSection, catalog_route_uses_only_authorized_direct_store_targets_without_writable_fallback(), decoded_worlds(), discover(), discover_from_catalog(), duplicate_pattern_sites_for_one_storage_do_not_create_ambiguity(), GWorldDiscovery (+9 more)
+### Community 115 - "discover_fixture_ownership"
+Cohesion: 0.29
+Nodes (12): discover_fixture_ownership(), ownership_chain_accepts_unrelated_acyclic_game_instance_outer(), ownership_chain_accepts_unrelated_acyclic_local_player_outer(), ownership_chain_discovers_mixed_pointer_recipes_without_reverse_outer_ownership(), ownership_chain_discovery_follows_every_relocated_member_and_array_component(), ownership_chain_emits_three_typed_records_from_one_unique_complete_candidate(), ownership_chain_enumerates_relocated_tarray_component_layout(), ownership_chain_equal_valued_alternative_fields_remain_ambiguous() (+4 more)
 
 ### Community 117 - "provenance"
-Cohesion: 0.22
-Nodes (17): actor_array_discovers_encrypted_data_with_raw_actor_elements(), actor_array_discovers_raw_data_with_encrypted_actor_elements(), actor_array_discovers_the_unique_bounded_tarray_of_captured_actor_instances(), actor_array_discovery_follows_member_relocation_without_an_oracle_input(), actor_array_keeps_bounded_tombstones_and_duplicates_visible_without_weakening_identity(), actor_array_keeps_duplicate_semantic_arrays_ambiguous_even_when_they_share_storage(), actor_array_omits_a_value_when_no_candidate_has_actor_semantics(), actor_array_reports_read_failed_instead_of_selecting_from_incomplete_memory() (+9 more)
-
-### Community 118 - "gnames_replay.rs"
-Cohesion: 0.21
-Nodes (15): ResolvedLocator, current_build_semantic_replay_rejects_the_diagnosed_scalar_and_accepts_the_root(), current_locator_sections(), frozen_fixture(), frozen_xe_shellcode(), GNamesReplayReport, intentionally_wrong_chunk_size_is_rejected_by_the_same_replay(), live_current_build_probe() (+7 more)
+Cohesion: 0.16
+Nodes (24): actor_array_discovers_encrypted_data_with_raw_actor_elements(), actor_array_discovers_raw_data_with_encrypted_actor_elements(), actor_array_discovers_the_unique_bounded_tarray_of_captured_actor_instances(), actor_array_discovery_follows_member_relocation_without_an_oracle_input(), actor_array_keeps_bounded_tombstones_and_duplicates_visible_without_weakening_identity(), actor_array_keeps_duplicate_semantic_arrays_ambiguous_even_when_they_share_storage(), actor_array_omits_a_value_when_no_candidate_has_actor_semantics(), actor_array_reports_read_failed_instead_of_selecting_from_incomplete_memory() (+16 more)
 
 ### Community 119 - "CaptureId"
-Cohesion: 0.17
-Nodes (15): Into, String, unsupported_optional_record(), ActorArrayProbe, CandidateWindow, component_transform_discovery(), ComponentTransformCandidate, ComponentTransformProbe (+7 more)
+Cohesion: 0.22
+Nodes (14): Into, String, unsupported_optional_record(), ObjectSnapshot, HashMap, ActorArrayProbe, CandidateWindow, ComponentTransformProbe (+6 more)
 
 ### Community 120 - "Production bootstrap AOB research: `XeDecrypt` and `GNames`"
-Cohesion: 0.17
-Nodes (12): Accessor-derived current-build fixture, Authority boundary, Closed decoder output, Evidence ledger, First-party semantic classification, `GNames`, Live semantic closure, Production bootstrap AOB research: `XeDecrypt` and `GNames` (+4 more)
-
-### Community 121 - "select_xe_decrypt_recipe"
-Cohesion: 0.23
-Nodes (5): Consequences, Context, Decision, Pattern-assisted current-invocation bootstrap discovery, Supersession
+Cohesion: 0.10
+Nodes (20): Accepted current-build code locator, Accessor-derived current-build fixture, Authority boundary, Closed decoder output, Closed decoder output, Current routine-pair fixture, Evidence ledger, First-party semantic classification (+12 more)
 
 ### Community 122 - "ObjectSnapshot"
-Cohesion: 0.26
-Nodes (15): ObjectSnapshot, HashMap, ActorComponentPair, aggregate(), captured_class_addresses(), ComponentTransformDiscovery, discover_component_transform_from_retained_actors(), discover_component_velocity_from_transform() (+7 more)
+Cohesion: 0.17
+Nodes (16): align_up(), discover_component_transform(), discover_component_transform_from_retained_actors(), discover_component_velocity_with_decrypt(), is_exact_instance(), nondegenerate_quaternion(), nondegenerate_scale(), pointer_offsets() (+8 more)
 
 ### Community 123 - "`GNames`"
 Cohesion: 0.15
@@ -599,8 +585,8 @@ Cohesion: 0.40
 Nodes (5): First-milestone reflection and runtime acceptance boundary, Purpose, Reflection ABI acceptance, Remaining live acceptance work, World and native actor-container acceptance
 
 ### Community 126 - "RuntimeDiscoveryRecord"
-Cohesion: 0.28
-Nodes (13): ActorArrayDiscovery, component_velocity_record(), ComponentVelocityCandidate, ownership_class_name(), ownership_discovery(), unresolved_actor_array(), unresolved_actor_array_discovery(), unresolved_component_velocity() (+5 more)
+Cohesion: 0.20
+Nodes (19): ActorArrayDiscovery, component_transform_discovery(), component_velocity_record(), ComponentTransformCandidate, ComponentTransformDiscovery, ComponentVelocityCandidate, discover_component_velocity_from_transform(), discover_world_ownership_from_world() (+11 more)
 
 ### Community 127 - "Q: Okay thats for GNames, what about UWorld?"
 Cohesion: 0.40
@@ -615,43 +601,48 @@ Cohesion: 0.50
 Nodes (3): Answer, Outcome, Q: Where should production AOB discovery meet live Ghidra and Cheat Engine evidence for current XeDecrypt and GNames?
 
 ### Community 130 - "SdkProperty"
-Cohesion: 0.24
-Nodes (11): property(), property(), typed_property(), Artifacts, BoundaryKind, NormalizedType, RequestedOutputs, Option (+3 more)
+Cohesion: 0.18
+Nodes (21): actor_array_path_keeps_the_pointer_boundary_typed(), closed_models_reject_unknown_fields(), DecryptValue, false_boolean_and_zero_layout_members_are_preserved(), fixture(), later_walk_success_cannot_retroactively_authorize_gnames_bootstrap(), malformed_duplicate_identities_and_unsupported_schema_are_rejected(), missing_and_ambiguous_outcomes_enforce_exactly_one_semantics() (+13 more)
 
-### Community 131 - "AggregateKind"
+### Community 132 - "Q: How do XeDecrypt Pattern Catalog candidates flow into patched-bytecode execution and LiveCapture acceptance?"
 Cohesion: 0.40
-Nodes (4): step(), AggregateKind, Display, Formatter
+Nodes (4): Answer, Outcome, Q: How do XeDecrypt Pattern Catalog candidates flow into patched-bytecode execution and LiveCapture acceptance?, Source Nodes
+
+### Community 133 - "Q: As based on the C:/Users/erdha/AppData/Local/Temp/dumper-handoff-dufWiD.md; we haven't test the pipeline from running the dumper. Lets run it and elevate it run as admin"
+Cohesion: 0.40
+Nodes (4): Answer, Outcome, Q: As based on the C:/Users/erdha/AppData/Local/Temp/dumper-handoff-dufWiD.md; we haven't test the pipeline from running the dumper. Lets run it and elevate it run as admin, Source Nodes
 
 ## Knowledge Gaps
-- **650 isolated node(s):** `block-dangerous-git.sh script`, `LiveMemory<'a>`, `ReflectionAbi`, `Context hygiene`, `On-ramps` (+645 more)
+- **656 isolated node(s):** `block-dangerous-git.sh script`, `LiveMemory<'a>`, `ReflectionAbi`, `Context hygiene`, `On-ramps` (+651 more)
   These have ≤1 connection - possible missing edges or undocumented components.
 - **7 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Work-memory lessons
 
 **Preferred sources** — corroborated by past sessions; start here.
-- `Runtime semantic authority for bootstrap and generated offsets` (4× useful, score=3.957706127)
-- `capture_single_pass()` (3× useful, score=2.969617773)
-- `bootstrap_discovery.rs` (3× useful, score=2.96933398) _(code changed — re-verify)_
-- `SdkSnapshot` (2× useful, score=1.980885967)
-- `Pattern-assisted current-invocation bootstrap discovery` (2× useful, score=1.97982609)
-- `main.rs` (2× useful, score=1.977399109)
-- `Single-pass, profile-driven SDK dump` (2× useful, score=1.976609371)
+- `Runtime semantic authority for bootstrap and generated offsets` (4× useful, score=3.92971471)
+- `capture_single_pass()` (3× useful, score=2.948614746)
+- `bootstrap_discovery.rs` (3× useful, score=2.94833296) _(code changed — re-verify)_
+- `PatternCatalog` (2× useful, score=1.988172169) _(code changed — re-verify)_
+- `SdkSnapshot` (2× useful, score=1.966875881)
+- `Pattern-assisted current-invocation bootstrap discovery` (2× useful, score=1.9658235)
+- `main.rs` (2× useful, score=1.963413684)
+- `Single-pass, profile-driven SDK dump` (2× useful, score=1.962629532)
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `MemoryReader` connect `.new` to `Bootstrap Discovery`, `game_version.rs`, `C++ SDK Emission`, `SDK Dump Replay`, `sdk_runtime.rs`, `Bootstrap Evidence Models`, `CONTEXT.md`, `PE Image Dumping`, `Architecture Decisions`, `provenance`, `gworld.rs`, `ObjectSnapshot`, ``GNames``?**
-  _High betweenness centrality (0.044) - this node is a cross-community bridge._
-- **Why does `PointerDecrypt` connect `.new` to `Driver Memory Operations`, `C++ SDK Emission`, `sdk_runtime.rs`, `Bootstrap Evidence Models`, `CONTEXT.md`, `gworld.rs`, `Architecture Decisions`, `gworld.rs`, `provenance`, `ObjectSnapshot`?**
-  _High betweenness centrality (0.032) - this node is a cross-community bridge._
-- **Why does `ObjectSnapshot` connect `ObjectSnapshot` to `Driver Memory Operations`, `C++ SDK Emission`, `sdk_runtime.rs`, `CONTEXT.md`, `gworld.rs`, `provenance`, `gworld.rs`, `CaptureId`, ``GNames``?**
-  _High betweenness centrality (0.024) - this node is a cross-community bridge._
+- **Why does `MemoryReader` connect `.new` to `Bootstrap Discovery`, `game_version.rs`, `C++ SDK Emission`, `SDK Dump Replay`, `sdk_runtime.rs`, `Bootstrap Evidence Models`, `CONTEXT.md`, `PE Image Dumping`, `Architecture Decisions`, `provenance`, `gworld.rs`, `ObjectSnapshot`, ``GNames``, `RuntimeDiscoveryRecord`?**
+  _High betweenness centrality (0.067) - this node is a cross-community bridge._
+- **Why does `PointerDecrypt` connect `.new` to `Driver Memory Operations`, `C++ SDK Emission`, `ObjectSnapshot`, `sdk_runtime.rs`, `Bootstrap Evidence Models`, `CONTEXT.md`, `Architecture Decisions`, `gworld.rs`, `provenance`, `gworld.rs`, `RuntimeDiscoveryRecord`?**
+  _High betweenness centrality (0.048) - this node is a cross-community bridge._
+- **Why does `SdkSnapshot` connect `FakeMemory` to `Process Memory Transport`, `SdkProperty`, `Driver Memory Operations`, `Terminal User Interface`, `Decryption Support`, `sdk_runtime.rs`, `Engine Runtime Discovery`, `Option`, `Command Line Interface`, `provenance`, `ObjectSnapshot`, `Issue Tracking`, `Triage Label Vocabulary`, `RuntimeDiscoveryRecord`?**
+  _High betweenness centrality (0.033) - this node is a cross-community bridge._
 - **What connects `block-dangerous-git.sh script`, `LiveMemory<'a>`, `ReflectionAbi` to the rest of the system?**
-  _650 weakly-connected nodes found - possible documentation gaps or missing edges._
+  _656 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `Actor Array Discovery` be split into smaller, more focused modules?**
-  _Cohesion score 0.0889423076923077 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.06903965599617773 - nodes in this community are weakly interconnected._
 - **Should `Bootstrap Discovery` be split into smaller, more focused modules?**
-  _Cohesion score 0.05826330532212885 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.06112616681722373 - nodes in this community are weakly interconnected._
 - **Should `Process Memory Transport` be split into smaller, more focused modules?**
-  _Cohesion score 0.08526315789473685 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.07889190003011141 - nodes in this community are weakly interconnected._

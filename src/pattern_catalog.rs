@@ -8,6 +8,7 @@
 
 use crate::bootstrap::{CapturedModule, DecodedCandidateCatalog};
 use anyhow::Context;
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -17,6 +18,8 @@ pub const PATTERN_CATALOG_SCHEMA_VERSION: u32 = 1;
 const MAX_CATALOG_ENTRIES: usize = 64;
 const MAX_AOB_BYTES: usize = 512;
 const MAX_PATTERN_MATCHES: u32 = 8_192;
+const MAX_GNAMES_ACCESSOR_BYTES: u64 = 0x800;
+const MAX_GNAMES_ACCESSOR_INSTRUCTIONS: usize = 512;
 
 /// Review-draft candidates copied only from the repository's bounded research
 /// and already-supported instruction families.  This intentionally omits
@@ -39,7 +42,7 @@ patterns:
   - id: tslgame-gnames-unreal-names-accessor-v1
     target: g_names
     aob: "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??"
-    decoder: g_names_storage_v1
+    decoder: gnames_unreal_names_accessor_v1
     max_matches: 8
   - id: tslgame-gworld-direct-store-v1
     target: g_world
@@ -87,9 +90,9 @@ pub enum PatternDecoderKind {
     /// Decodes a RIP-relative XeDecrypt routine-storage reference, then lets
     /// the bootstrap validator establish the routine ABI and keyed pair.
     XeDecryptStorageV1,
-    /// Decodes GNames consumer/accessor storage references.  Registry shape
-    /// and all recipes remain live semantic validation work.
-    GNamesStorageV1,
+    /// Follows classified UnrealNames consumers into their bounded accessor
+    /// and recovers only the encrypted root's keyed dereference recipe.
+    GNamesUnrealNamesAccessorV1,
     /// Decodes GObjects storage references.  Item/count recipes remain typed
     /// candidate facts validated before the complete walk.
     GObjectsStorageV1,
@@ -106,7 +109,7 @@ impl PatternDecoderKind {
         matches!(
             (self, target),
             (Self::XeDecryptStorageV1, PatternTargetKind::XeDecrypt)
-                | (Self::GNamesStorageV1, PatternTargetKind::GNames)
+                | (Self::GNamesUnrealNamesAccessorV1, PatternTargetKind::GNames)
                 | (Self::GObjectsStorageV1, PatternTargetKind::GObjects)
                 | (Self::UObjectLayoutV1, PatternTargetKind::UObjectLayout)
                 | (
@@ -159,6 +162,20 @@ pub struct DecodedCatalogEntry {
     pub target: PatternTargetKind,
     pub decoder: PatternDecoderKind,
     pub decoded: DecodedCandidateCatalog,
+    gnames_root_recipes: Vec<DecodedGNamesRootRecipe>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DecodedGNamesXeStep {
+    pub key: u32,
+    pub routine_storage_rva: u32,
+    pub dereference_after: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DecodedGNamesRootRecipe {
+    pub storage_rva: u32,
+    pub steps: Vec<DecodedGNamesXeStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,7 +446,7 @@ fn parse_target(value: &str) -> anyhow::Result<PatternTargetKind> {
 fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
     match value {
         "xe_decrypt_storage_v1" => Ok(PatternDecoderKind::XeDecryptStorageV1),
-        "g_names_storage_v1" => Ok(PatternDecoderKind::GNamesStorageV1),
+        "gnames_unreal_names_accessor_v1" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV1),
         "g_objects_storage_v1" => Ok(PatternDecoderKind::GObjectsStorageV1),
         "u_object_layout_v1" => Ok(PatternDecoderKind::UObjectLayoutV1),
         "reflection_layout_v1" => Ok(PatternDecoderKind::ReflectionLayoutV1),
@@ -505,6 +522,230 @@ impl PatternCatalog {
     }
 }
 
+fn executable_tail(module: &CapturedModule, rva: u32) -> Option<&[u8]> {
+    module.sections.iter().find_map(|section| {
+        let offset = rva.checked_sub(section.rva)? as usize;
+        (offset < section.bytes.len()).then(|| &section.bytes[offset..])
+    })
+}
+
+fn decode_instructions(module: &CapturedModule, rva: u32) -> Option<Vec<Instruction>> {
+    let bytes = executable_tail(module, rva)?;
+    let mut decoder = Decoder::with_ip(64, bytes, u64::from(rva), DecoderOptions::NONE);
+    let end = u64::from(rva).saturating_add(MAX_GNAMES_ACCESSOR_BYTES);
+    let mut instructions = Vec::new();
+    while decoder.can_decode()
+        && decoder.ip() < end
+        && instructions.len() < MAX_GNAMES_ACCESSOR_INSTRUCTIONS
+    {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return None;
+        }
+        let is_return = instruction.mnemonic() == Mnemonic::Ret;
+        instructions.push(instruction);
+        if is_return {
+            break;
+        }
+    }
+    (!instructions.is_empty()).then_some(instructions)
+}
+
+fn register_move(instruction: &Instruction, target: Register, source: Register) -> bool {
+    instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op0_register() == target
+        && instruction.op1_register() == source
+}
+
+fn rip_load(instruction: &Instruction, target: Register) -> Option<u32> {
+    (instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op0_register() == target
+        && instruction.op1_kind() == OpKind::Memory
+        && instruction.memory_base() == Register::RIP)
+        .then(|| u32::try_from(instruction.ip_rel_memory_address()).ok())
+        .flatten()
+}
+
+fn indirect_rax_call(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Call
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op0_register() == Register::RAX
+}
+
+fn retained_rax_move(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+        && matches!(instruction.op0_register(), Register::RSI | Register::R12)
+        && instruction.op1_register() == Register::RAX
+}
+
+fn keyed_call(
+    key: &Instruction,
+    routine: &Instruction,
+    call: &Instruction,
+) -> Option<DecodedGNamesXeStep> {
+    if key.mnemonic() != Mnemonic::Mov
+        || key.op0_kind() != OpKind::Register
+        || key.op0_register() != Register::ECX
+        || key.op1_kind() != OpKind::Immediate32
+        || !indirect_rax_call(call)
+    {
+        return None;
+    }
+    Some(DecodedGNamesXeStep {
+        key: key.immediate32(),
+        routine_storage_rva: rip_load(routine, Register::RAX)?,
+        dereference_after: false,
+    })
+}
+
+fn rax_dereference_into(instruction: &Instruction, target: Register) -> bool {
+    instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op0_register() == target
+        && instruction.op1_kind() == OpKind::Memory
+        && instruction.memory_base() == Register::RAX
+        && instruction.memory_index() == Register::None
+        && instruction.memory_displacement64() == 0
+}
+
+fn find_keyed_call(
+    instructions: &[Instruction],
+    start: usize,
+    limit: usize,
+) -> Option<(usize, DecodedGNamesXeStep)> {
+    let end = start.saturating_add(limit).min(instructions.len());
+    (start.saturating_add(2)..end)
+        .take_while(|call_index| instructions[*call_index].mnemonic() != Mnemonic::Ret)
+        .find_map(|call_index| {
+            keyed_call(
+                &instructions[call_index - 2],
+                &instructions[call_index - 1],
+                &instructions[call_index],
+            )
+            .map(|step| (call_index, step))
+        })
+}
+
+fn find_rax_dereference(instructions: &[Instruction], start: usize, limit: usize) -> Option<usize> {
+    instructions
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(limit)
+        .take_while(|(_, instruction)| instruction.mnemonic() != Mnemonic::Ret)
+        .find_map(|(index, instruction)| {
+            rax_dereference_into(instruction, Register::RDX).then_some(index)
+        })
+}
+
+fn decode_bounded_gnames_root_recipes(
+    module: &CapturedModule,
+    accessor_rva: u32,
+) -> BTreeSet<DecodedGNamesRootRecipe> {
+    let Some(instructions) = decode_instructions(module, accessor_rva) else {
+        return BTreeSet::new();
+    };
+    let mut recipes = BTreeSet::new();
+    for (storage_index, storage) in instructions.iter().enumerate() {
+        let Some(storage_rva) = rip_load(storage, Register::RCX) else {
+            continue;
+        };
+        let Some((first_call, mut first)) = find_keyed_call(&instructions, storage_index + 1, 16)
+        else {
+            continue;
+        };
+        if !instructions[storage_index + 1..first_call.saturating_sub(2)]
+            .iter()
+            .any(|instruction| register_move(instruction, Register::RDX, Register::RCX))
+        {
+            continue;
+        }
+        let Some(first_dereference) = find_rax_dereference(&instructions, first_call + 1, 96)
+        else {
+            continue;
+        };
+        let Some((second_call, mut second)) =
+            find_keyed_call(&instructions, first_dereference + 1, 16)
+        else {
+            continue;
+        };
+        let Some(second_dereference) = find_rax_dereference(&instructions, second_call + 1, 96)
+        else {
+            continue;
+        };
+        let Some((_, third)) = find_keyed_call(&instructions, second_dereference + 1, 16) else {
+            continue;
+        };
+        if storage_rva == 0
+            || storage_rva >= module.identity.image_size
+            || [
+                first.routine_storage_rva,
+                second.routine_storage_rva,
+                third.routine_storage_rva,
+            ]
+            .iter()
+            .any(|rva| *rva == 0 || *rva >= module.identity.image_size)
+            || first.routine_storage_rva != second.routine_storage_rva
+            || first.routine_storage_rva != third.routine_storage_rva
+        {
+            continue;
+        }
+        first.dereference_after = true;
+        second.dereference_after = true;
+        recipes.insert(DecodedGNamesRootRecipe {
+            storage_rva,
+            steps: vec![first, second, third],
+        });
+    }
+    recipes
+}
+
+fn decode_gnames_consumer_accessor(module: &CapturedModule, site_rva: u32) -> Option<u32> {
+    let bytes = executable_tail(module, site_rva)?;
+    let mut decoder = Decoder::with_ip(64, bytes, u64::from(site_rva), DecoderOptions::NONE);
+    let instructions = (0..9)
+        .map(|_| decoder.can_decode().then(|| decoder.decode()))
+        .collect::<Option<Vec<_>>>()?;
+    if instructions.iter().any(Instruction::is_invalid)
+        || instructions[0].mnemonic() != Mnemonic::Call
+        || instructions[0].op0_kind() != OpKind::NearBranch64
+        || !rax_dereference_into(&instructions[1], Register::RCX)
+        || instructions[2].mnemonic() != Mnemonic::Cmp
+        || instructions[2].memory_base() != Register::RIP
+        || instructions[3].mnemonic() != Mnemonic::Jne
+        || !register_move(&instructions[4], Register::RDX, Register::RCX)
+        || instructions[5].mnemonic() != Mnemonic::Mov
+        || instructions[5].op0_register() != Register::ECX
+        || instructions[5].op1_kind() != OpKind::Immediate32
+        || rip_load(&instructions[6], Register::RAX).is_none()
+        || !indirect_rax_call(&instructions[7])
+        || !retained_rax_move(&instructions[8])
+    {
+        return None;
+    }
+    let target = u32::try_from(instructions[0].near_branch_target()).ok()?;
+    executable_tail(module, target).map(|_| target)
+}
+
+fn decode_gnames_root_recipes(
+    module: &CapturedModule,
+    decoded: &DecodedCandidateCatalog,
+) -> Vec<DecodedGNamesRootRecipe> {
+    decoded
+        .raw_site_rvas
+        .iter()
+        .filter_map(|site| decode_gnames_consumer_accessor(module, *site))
+        .flat_map(|accessor| decode_bounded_gnames_root_recipes(module, accessor))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 impl ValidatedPatternCatalog {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         PatternCatalog::load(path)?.validate()
@@ -552,7 +793,7 @@ impl ValidatedPatternCatalog {
     pub fn decode_all(&self, module: &CapturedModule) -> anyhow::Result<DecodedPatternCatalog> {
         let mut entries = Vec::with_capacity(self.entries().len());
         for entry in self.entries() {
-            let decoded =
+            let mut decoded =
                 crate::bootstrap::decode_pattern_candidates(module, &entry.id, &entry.aob)
                     .with_context(|| format!("decode Pattern Catalog entry '{}'", entry.id))?;
             if decoded.raw_site_count > entry.max_matches {
@@ -563,11 +804,22 @@ impl ValidatedPatternCatalog {
                     entry.max_matches
                 );
             }
+            let gnames_root_recipes = match entry.decoder {
+                PatternDecoderKind::GNamesUnrealNamesAccessorV1 => {
+                    decode_gnames_root_recipes(module, &decoded)
+                }
+                _ => Vec::new(),
+            };
+            if entry.decoder == PatternDecoderKind::GNamesUnrealNamesAccessorV1 {
+                decoded.decoded_candidate_count =
+                    gnames_root_recipes.len().try_into().unwrap_or(u32::MAX);
+            }
             entries.push(DecodedCatalogEntry {
                 id: entry.id.clone(),
                 target: entry.target,
                 decoder: entry.decoder,
                 decoded,
+                gnames_root_recipes,
             });
         }
         Ok(DecodedPatternCatalog { entries })
@@ -644,6 +896,12 @@ impl DecodedPatternCatalog {
         self.entries_for(target)
             .map(|entry| entry.decoded.decoded_candidate_count)
             .sum()
+    }
+
+    pub fn gnames_root_recipes(&self) -> BTreeSet<DecodedGNamesRootRecipe> {
+        self.entries_for(PatternTargetKind::GNames)
+            .flat_map(|entry| entry.gnames_root_recipes.iter().cloned())
+            .collect()
     }
 
     /// Initialization smoke gate only.  This proves that a research-seeded
@@ -727,6 +985,7 @@ mod tests {
     use crate::engine::ModuleIdentity;
 
     const VERIFIED_XE_CONSUMER_AOB: &str = "48 89 5C 24 08 57 48 83 EC 30 48 8B F9 84 D2 0F 85 ?? ?? ?? ?? 8B 51 20 81 F2 ?? ?? ?? ?? 8B C2 8B DA C1 E8 ?? 25 ?? ?? ?? ?? C1 E2 ?? 0B C2 C1 CB ?? 35 ?? ?? ?? ?? 33 D8 3B 1D ?? ?? ?? ?? 7D ?? 48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0";
+    const VERIFIED_GNAMES_CONSUMER_AOB: &str = "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??";
 
     fn materialize_aob(source: &str) -> Vec<u8> {
         source
@@ -741,6 +1000,85 @@ mod tests {
             .collect()
     }
 
+    fn write_rel32(bytes: &mut [u8], displacement_offset: usize, target: u32) {
+        let instruction_end = displacement_offset + 4;
+        let displacement = i64::from(target) - instruction_end as i64;
+        bytes[displacement_offset..instruction_end]
+            .copy_from_slice(&(displacement as i32).to_le_bytes());
+    }
+
+    fn write_gnames_consumer(bytes: &mut [u8], site: usize, accessor_rva: u32, retained: [u8; 3]) {
+        let mut consumer = materialize_aob(VERIFIED_GNAMES_CONSUMER_AOB);
+        consumer[17] = 0x20;
+        consumer[22..26].copy_from_slice(&0x483E_CE62u32.to_le_bytes());
+        consumer[35..38].copy_from_slice(&retained);
+        bytes[site..site + consumer.len()].copy_from_slice(&consumer);
+        write_rel32(bytes, site + 1, accessor_rva);
+        write_rel32(bytes, site + 11, 0x340);
+        write_rel32(bytes, site + 29, 0x320);
+    }
+
+    fn write_gnames_root_accessor(
+        bytes: &mut [u8],
+        accessor: usize,
+        root_storage_rva: u32,
+        routine_storage_rva: u32,
+    ) {
+        let mut code = vec![
+            0x48, 0x8B, 0x0D, 0, 0, 0, 0, // mov rcx, [rip+root]
+            0x48, 0x8B, 0xD1, // mov rdx, rcx
+            0xB9, 0x07, 0xCE, 0x3E, 0x48, // mov ecx, key 1
+            0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip+routine]
+            0xFF, 0xD0, // call rax
+            0x48, 0x8B, 0x10, // mov rdx, [rax]
+            0xB9, 0x5E, 0xCE, 0x3E, 0x48, // mov ecx, key 2
+            0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip+routine]
+            0xFF, 0xD0, // call rax
+            0x48, 0x8B, 0x10, // mov rdx, [rax]
+            0xB9, 0x79, 0xCE, 0x3E, 0x48, // mov ecx, key 3
+            0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip+routine]
+            0xFF, 0xD0, // call rax
+            0xC3, // ret
+        ];
+        write_rel32(&mut code, 3, root_storage_rva - accessor as u32);
+        write_rel32(&mut code, 18, routine_storage_rva - accessor as u32);
+        write_rel32(&mut code, 35, routine_storage_rva - accessor as u32);
+        write_rel32(&mut code, 52, routine_storage_rva - accessor as u32);
+        bytes[accessor..accessor + code.len()].copy_from_slice(&code);
+    }
+
+    fn append_keyed_call(code: &mut Vec<u8>, accessor: usize, key: u32, routine_storage_rva: u32) {
+        code.push(0xB9);
+        code.extend_from_slice(&key.to_le_bytes());
+        let displacement_offset = code.len() + 3;
+        code.extend_from_slice(&[0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xFF, 0xD0]);
+        write_rel32(
+            code,
+            displacement_offset,
+            routine_storage_rva - accessor as u32,
+        );
+    }
+
+    fn write_branched_gnames_root_accessor(
+        bytes: &mut [u8],
+        accessor: usize,
+        root_storage_rva: u32,
+        routine_storage_rva: u32,
+    ) {
+        let mut code = vec![0x48, 0x8B, 0x0D, 0, 0, 0, 0];
+        write_rel32(&mut code, 3, root_storage_rva - accessor as u32);
+        code.extend_from_slice(&[0x48, 0x85, 0xDB, 0x75, 0x12, 0x48, 0x8B, 0xD1]);
+        append_keyed_call(&mut code, accessor, 0x483E_CE07, routine_storage_rva);
+        code.extend_from_slice(&[0xEB, 0x05, 0x48, 0x8B, 0xC1, 0x90, 0x90, 0x48, 0x8B, 0x10]);
+        code.extend_from_slice(&[0x48, 0x85, 0xDB, 0x75, 0x0F]);
+        append_keyed_call(&mut code, accessor, 0x483E_CE5E, routine_storage_rva);
+        code.extend_from_slice(&[0xEB, 0x05, 0x48, 0x8B, 0xC2, 0x90, 0x90, 0x48, 0x8B, 0x10]);
+        code.extend_from_slice(&[0x48, 0x85, 0xDB, 0x75, 0x0F]);
+        append_keyed_call(&mut code, accessor, 0x483E_CE79, routine_storage_rva);
+        code.extend_from_slice(&[0xEB, 0x05, 0x48, 0x8B, 0xC2, 0x90, 0x90, 0xC3]);
+        bytes[accessor..accessor + code.len()].copy_from_slice(&code);
+    }
+
     fn complete_catalog() -> String {
         r#"
 schema_version: 1
@@ -753,7 +1091,7 @@ patterns:
   - id: gnames-primary
     target: g_names
     aob: "48 8B 0D ?? ?? ?? ??"
-    decoder: g_names_storage_v1
+    decoder: gnames_unreal_names_accessor_v1
     max_matches: 4
   - id: gobjects-primary
     target: g_objects
@@ -902,6 +1240,7 @@ patterns:
                     raw_site_rvas: vec![],
                     candidates: vec![],
                 },
+                gnames_root_recipes: vec![],
             }],
         };
         let error = decoded
@@ -939,7 +1278,7 @@ patterns:
 
         let mismatch = complete_catalog().replace(
             "decoder: xe_decrypt_storage_v1",
-            "decoder: g_names_storage_v1",
+            "decoder: gnames_unreal_names_accessor_v1",
         );
         assert!(
             PatternCatalog::parse_yaml(&mismatch)
@@ -956,6 +1295,9 @@ patterns:
         let decoder_alias =
             complete_catalog().replace("xe_decrypt_storage_v1", "xedecrypt_storage_v1");
         assert!(PatternCatalog::parse_yaml(&decoder_alias).is_err());
+        let retired_gnames_decoder =
+            complete_catalog().replace("gnames_unreal_names_accessor_v1", "g_names_storage_v1");
+        assert!(PatternCatalog::parse_yaml(&retired_gnames_decoder).is_err());
     }
 
     #[test]
@@ -988,6 +1330,205 @@ patterns:
         assert_eq!(
             decoded.rip_relative_targets(PatternTargetKind::XeDecrypt),
             BTreeSet::from([0x30])
+        );
+    }
+
+    #[test]
+    fn gnames_accessor_sites_canonicalize_to_one_root_recipe() {
+        let catalog = PatternCatalog::parse_yaml(&format!(
+            r#"
+schema_version: 1
+patterns:
+  - id: gnames-accessor
+    target: g_names
+    aob: "{VERIFIED_GNAMES_CONSUMER_AOB}"
+    decoder: gnames_unreal_names_accessor_v1
+    max_matches: 4
+"#
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let mut bytes = vec![0x90; 0x400];
+        write_gnames_consumer(&mut bytes, 0x00, 0x100, [0x48, 0x8B, 0xF0]);
+        write_gnames_consumer(&mut bytes, 0x40, 0x100, [0x4C, 0x8B, 0xE0]);
+        write_gnames_root_accessor(&mut bytes, 0x100, 0x300, 0x320);
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::GNames), 2);
+        assert_eq!(
+            decoded.decoded_candidate_count(PatternTargetKind::GNames),
+            1
+        );
+        assert_eq!(
+            decoded.gnames_root_recipes(),
+            BTreeSet::from([DecodedGNamesRootRecipe {
+                storage_rva: 0x300,
+                steps: vec![
+                    DecodedGNamesXeStep {
+                        key: 0x483E_CE07,
+                        routine_storage_rva: 0x320,
+                        dereference_after: true,
+                    },
+                    DecodedGNamesXeStep {
+                        key: 0x483E_CE5E,
+                        routine_storage_rva: 0x320,
+                        dereference_after: true,
+                    },
+                    DecodedGNamesXeStep {
+                        key: 0x483E_CE79,
+                        routine_storage_rva: 0x320,
+                        dereference_after: false,
+                    },
+                ],
+            }])
+        );
+    }
+
+    #[test]
+    fn gnames_accessor_follows_bounded_guarded_decrypt_paths() {
+        let catalog = PatternCatalog::parse_yaml(&format!(
+            r#"
+schema_version: 1
+patterns:
+  - id: gnames-accessor
+    target: g_names
+    aob: "{VERIFIED_GNAMES_CONSUMER_AOB}"
+    decoder: gnames_unreal_names_accessor_v1
+    max_matches: 4
+"#
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let mut bytes = vec![0x90; 0x400];
+        write_gnames_consumer(&mut bytes, 0, 0x100, [0x48, 0x8B, 0xF0]);
+        write_branched_gnames_root_accessor(&mut bytes, 0x100, 0x300, 0x320);
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(
+            decoded.decoded_candidate_count(PatternTargetKind::GNames),
+            1
+        );
+        assert_eq!(decoded.gnames_root_recipes().len(), 1);
+    }
+
+    #[test]
+    fn gnames_accessor_rejects_a_malformed_retained_result() {
+        let catalog = PatternCatalog::parse_yaml(&format!(
+            r#"
+schema_version: 1
+patterns:
+  - id: gnames-accessor
+    target: g_names
+    aob: "{VERIFIED_GNAMES_CONSUMER_AOB}"
+    decoder: gnames_unreal_names_accessor_v1
+    max_matches: 4
+"#
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let mut bytes = vec![0x90; 0x400];
+        write_gnames_consumer(&mut bytes, 0, 0x100, [0x48, 0x8B, 0xC1]);
+        write_gnames_root_accessor(&mut bytes, 0x100, 0x300, 0x320);
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::GNames), 1);
+        assert_eq!(
+            decoded.decoded_candidate_count(PatternTargetKind::GNames),
+            0
+        );
+        assert!(decoded.gnames_root_recipes().is_empty());
+    }
+
+    #[test]
+    fn gnames_accessors_preserve_distinct_root_recipes() {
+        let catalog = PatternCatalog::parse_yaml(&format!(
+            r#"
+schema_version: 1
+patterns:
+  - id: gnames-accessor
+    target: g_names
+    aob: "{VERIFIED_GNAMES_CONSUMER_AOB}"
+    decoder: gnames_unreal_names_accessor_v1
+    max_matches: 4
+"#
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let mut bytes = vec![0x90; 0x500];
+        write_gnames_consumer(&mut bytes, 0x00, 0x100, [0x48, 0x8B, 0xF0]);
+        write_gnames_consumer(&mut bytes, 0x40, 0x200, [0x4C, 0x8B, 0xE0]);
+        write_gnames_root_accessor(&mut bytes, 0x100, 0x300, 0x320);
+        write_gnames_root_accessor(&mut bytes, 0x200, 0x308, 0x320);
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::GNames), 2);
+        assert_eq!(
+            decoded.decoded_candidate_count(PatternTargetKind::GNames),
+            2
+        );
+        assert_eq!(
+            decoded
+                .gnames_root_recipes()
+                .into_iter()
+                .map(|recipe| recipe.storage_rva)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([0x300, 0x308])
         );
     }
 }

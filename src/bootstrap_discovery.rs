@@ -97,6 +97,8 @@ const MAX_GNAMES_PROBE_COMBINATIONS: u32 = 20_000_000;
 const GNAMES_ROOT_WINDOW: u64 = 0x100;
 const GNAMES_PROBE_ENTRY_COUNT: u64 = 64;
 const MAX_GNAMES_ELEMENT_COUNT: u32 = 10_000_000;
+const MAX_GNAMES_CHUNK_COUNT: u32 = 4096;
+const MAX_GNAMES_CHUNK_SIZE: u32 = 1_048_576;
 // Runtime-validated profile recovered from the current TslGame image in
 // Ghidra. These are module RVAs and field geometry, not AOB locators.
 const VERIFIED_TSL_MODULE_TIMESTAMP: u32 = 0x6A57_791B;
@@ -1823,6 +1825,12 @@ struct SemanticPointerRecipe {
     secondary: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SemanticGNamesRootRecipe {
+    storage_rva: u32,
+    root_xe_steps: Vec<crate::engine::GNamesXeStep>,
+}
+
 /// Current-invocation storage roots referenced by decoded executable operands.
 /// This intentionally covers all decoded code rather than a signature family so
 /// GNames/UObject/reflection bootstrap does not smuggle in a static AOB.
@@ -1935,9 +1943,64 @@ fn semantic_pointer_root_candidates_from_storage(
     Ok(candidates.into_iter().collect())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+fn semantic_gnames_root_candidates_from_catalog(
+    memory: &impl crate::memory::MemoryReader,
+    module_base: u64,
+    recipes: &[crate::pattern_catalog::DecodedGNamesRootRecipe],
+    decrypt_recipe: &DiscoveredDecrypt,
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+) -> anyhow::Result<Vec<(SemanticGNamesRootRecipe, u64)>> {
+    let primary_routine =
+        memory.read_u64(module_base + u64::from(decrypt_recipe.keyed_storage_rva))?;
+    let secondary_routine =
+        memory.read_u64(module_base + u64::from(decrypt_recipe.secondary_keyed_storage_rva))?;
+    let mut candidates = BTreeSet::new();
+    for recipe in recipes {
+        let mut value = memory.read_u64(module_base + u64::from(recipe.storage_rva))?;
+        let mut resolved_steps = Vec::with_capacity(recipe.steps.len());
+        let mut viable = true;
+        for step in &recipe.steps {
+            let routine = memory.read_u64(module_base + u64::from(step.routine_storage_rva))?;
+            let secondary = if routine == primary_routine {
+                false
+            } else if routine == secondary_routine {
+                true
+            } else {
+                viable = false;
+                break;
+            };
+            let decoded = decrypt.decrypt_ptr_with_key_slot(u64::from(step.key), value, secondary);
+            value = if step.dereference_after {
+                if !canonical_user_address(decoded) {
+                    viable = false;
+                    break;
+                }
+                memory.read_u64(decoded)?
+            } else {
+                decoded
+            };
+            resolved_steps.push(crate::engine::GNamesXeStep {
+                key: step.key,
+                secondary,
+                dereference_after: step.dereference_after,
+            });
+        }
+        if viable && canonical_user_address(value) {
+            candidates.insert((
+                SemanticGNamesRootRecipe {
+                    storage_rva: recipe.storage_rva,
+                    root_xe_steps: resolved_steps,
+                },
+                value,
+            ));
+        }
+    }
+    Ok(candidates.into_iter().collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SemanticGNamesRoot {
-    root_recipe: SemanticPointerRecipe,
+    root_recipe: SemanticGNamesRootRecipe,
     chunks_offset: u64,
     chunks_key: Option<crate::engine::GNamesXeKey>,
     entry_header_key: Option<crate::engine::GNamesXeKey>,
@@ -1960,6 +2023,44 @@ fn decode_pointer_with_key(
         || decrypt.decrypt_ptr(raw),
         |key| decrypt.decrypt_ptr_with_key_slot(u64::from(key.key), raw, key.secondary),
     )
+}
+
+fn canonical_gnames_xe_keys(
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+    keyed_arguments: &BTreeSet<u32>,
+    keyed_slot_variants: &[bool],
+) -> Vec<crate::engine::GNamesXeKey> {
+    const PROBES: [u64; 4] = [0, 1, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210];
+    let mut identities = BTreeMap::new();
+    for &secondary in keyed_slot_variants {
+        for &key in keyed_arguments {
+            let outputs = PROBES
+                .map(|value| decrypt.decrypt_ptr_with_key_slot(u64::from(key), value, secondary));
+            identities
+                .entry(outputs)
+                .or_insert(crate::engine::GNamesXeKey { key, secondary });
+        }
+    }
+    identities.into_values().collect()
+}
+
+fn canonical_gnames_pointer_keys(
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+    keyed_arguments: &BTreeSet<u32>,
+    keyed_slot_variants: &[bool],
+) -> Vec<Option<crate::engine::GNamesXeKey>> {
+    const PROBES: [u64; 4] = [0, 1, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210];
+    let candidates = std::iter::once(None).chain(
+        canonical_gnames_xe_keys(decrypt, keyed_arguments, keyed_slot_variants)
+            .into_iter()
+            .map(Some),
+    );
+    let mut identities = BTreeSet::new();
+    candidates
+        .filter(|key| {
+            identities.insert(PROBES.map(|value| decode_pointer_with_key(decrypt, value, *key)))
+        })
+        .collect()
 }
 
 /// The GNames recipe emitted by this discovery path records no heap-pointer
@@ -2161,7 +2262,7 @@ fn verified_tsl_gnames_recipe(
 fn probe_gnames_roots(
     memory: &impl crate::memory::MemoryReader,
     decrypt: &impl crate::decrypt::PointerDecrypt,
-    roots: &[(SemanticPointerRecipe, u64)],
+    roots: &[(SemanticGNamesRootRecipe, u64)],
     keyed_arguments: &BTreeSet<u32>,
     keyed_slot_variants: &[bool],
 ) -> anyhow::Result<Vec<SemanticGNamesCandidate>> {
@@ -2177,16 +2278,7 @@ fn probe_gnames_roots(
             keyed_arguments.len()
         );
     }
-    let field_keys = std::iter::once(None)
-        .chain(keyed_arguments.iter().flat_map(|key| {
-            keyed_slot_variants.iter().copied().map(|secondary| {
-                Some(crate::engine::GNamesXeKey {
-                    key: *key,
-                    secondary,
-                })
-            })
-        }))
-        .collect::<Vec<_>>();
+    let field_keys = canonical_gnames_pointer_keys(decrypt, keyed_arguments, keyed_slot_variants);
     let mut combinations = 0u32;
     let mut survivors = BTreeSet::new();
     for (root_recipe, root_pointer) in roots {
@@ -2234,7 +2326,7 @@ fn probe_gnames_roots(
                     if anchors.contains("None") && anchors.len() >= 4 {
                         survivors.insert(SemanticGNamesCandidate {
                             root: SemanticGNamesRoot {
-                                root_recipe: *root_recipe,
+                                root_recipe: root_recipe.clone(),
                                 chunks_offset,
                                 chunks_key: *chunks_key,
                                 entry_header_key: *entry_header_key,
@@ -2271,6 +2363,27 @@ fn decode_count(
     }
 }
 
+fn canonical_gnames_count_transforms(
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+    keyed_arguments: &BTreeSet<u32>,
+    keyed_slot_variants: &[bool],
+) -> Vec<CountTransform> {
+    const PROBES: [u64; 4] = [0, 1, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210];
+    let candidates = std::iter::once(CountTransform::Plain)
+        .chain(std::iter::once(CountTransform::XeDefault))
+        .chain(
+            canonical_gnames_xe_keys(decrypt, keyed_arguments, keyed_slot_variants)
+                .into_iter()
+                .map(CountTransform::XeKeyed),
+        );
+    let mut identities = BTreeSet::new();
+    candidates
+        .filter(|transform| {
+            identities.insert(PROBES.map(|value| decode_count(decrypt, value, *transform)))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SemanticGNamesLayout {
     root: SemanticGNamesCandidate,
@@ -2282,6 +2395,85 @@ struct SemanticGNamesLayout {
     chunk_count_transform: CountTransform,
 }
 
+fn ranges_overlap(
+    first_offset: u64,
+    first_width: u64,
+    second_offset: u64,
+    second_width: u64,
+) -> bool {
+    let Some(first_end) = first_offset.checked_add(first_width) else {
+        return true;
+    };
+    let Some(second_end) = second_offset.checked_add(second_width) else {
+        return true;
+    };
+    first_offset < second_end && second_offset < first_end
+}
+
+fn probe_gnames_chunk_geometry(
+    memory: &impl crate::memory::MemoryReader,
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+    chunks_pointer: u64,
+    elements: u32,
+    chunks: u32,
+    entry_header_key: Option<crate::engine::GNamesXeKey>,
+) -> Option<u32> {
+    if chunks == 0 || chunks > MAX_GNAMES_CHUNK_COUNT || elements < chunks {
+        return None;
+    }
+
+    let mut last_chunk = 0;
+    for index in 0..chunks {
+        let slot = chunks_pointer.checked_add(u64::from(index).checked_mul(8)?)?;
+        let chunk = decode_plain_gnames_heap_pointer(memory.read_u64(slot).ok()?)?;
+        let first_entry = decode_plain_gnames_heap_pointer(memory.read_u64(chunk).ok()?)?;
+        memory.read_u64(first_entry).ok()?;
+        last_chunk = chunk;
+    }
+    let terminator = chunks_pointer.checked_add(u64::from(chunks).checked_mul(8)?)?;
+    if memory.read_u64(terminator).ok()? != 0 {
+        return None;
+    }
+
+    let mut populated_last_chunk = None;
+    for index in 0..=MAX_GNAMES_CHUNK_SIZE {
+        let slot = last_chunk.checked_add(u64::from(index).checked_mul(8)?)?;
+        let raw_entry = memory.read_u64(slot).ok()?;
+        if raw_entry == 0 {
+            populated_last_chunk = Some(index);
+            break;
+        }
+        decode_plain_gnames_heap_pointer(raw_entry)?;
+    }
+    let populated_last_chunk = populated_last_chunk?;
+    if populated_last_chunk == 0 || populated_last_chunk > elements {
+        return None;
+    }
+
+    let chunk_size = if chunks == 1 {
+        (populated_last_chunk == elements).then_some(elements)?
+    } else {
+        let preceding_elements = elements.checked_sub(populated_last_chunk)?;
+        let preceding_chunks = chunks - 1;
+        if preceding_elements % preceding_chunks != 0 {
+            return None;
+        }
+        preceding_elements / preceding_chunks
+    };
+    if chunk_size == 0
+        || chunk_size > MAX_GNAMES_CHUNK_SIZE
+        || populated_last_chunk > chunk_size
+        || elements.div_ceil(chunk_size) != chunks
+    {
+        return None;
+    }
+
+    let last_slot = last_chunk.checked_add(u64::from(populated_last_chunk - 1).checked_mul(8)?)?;
+    let last_entry = decode_plain_gnames_heap_pointer(memory.read_u64(last_slot).ok()?)?;
+    probe_entry_name(memory, decrypt, last_entry, entry_header_key)?;
+    Some(chunk_size)
+}
+
 fn probe_gnames_count_layouts(
     memory: &impl crate::memory::MemoryReader,
     decrypt: &impl crate::decrypt::PointerDecrypt,
@@ -2289,19 +2481,20 @@ fn probe_gnames_count_layouts(
     keyed_arguments: &BTreeSet<u32>,
     keyed_slot_variants: &[bool],
 ) -> anyhow::Result<Vec<SemanticGNamesLayout>> {
-    let transforms = std::iter::once(CountTransform::Plain)
-        .chain(std::iter::once(CountTransform::XeDefault))
-        .chain(keyed_arguments.iter().flat_map(|key| {
-            keyed_slot_variants.iter().copied().map(|secondary| {
-                CountTransform::XeKeyed(crate::engine::GNamesXeKey {
-                    key: *key,
-                    secondary,
-                })
-            })
-        }))
-        .collect::<Vec<_>>();
+    let transforms =
+        canonical_gnames_count_transforms(decrypt, keyed_arguments, keyed_slot_variants);
     let mut layouts = BTreeSet::new();
     for root in roots {
+        let Some(chunks_field) = root.root_pointer.checked_add(root.root.chunks_offset) else {
+            continue;
+        };
+        let Ok(chunks_raw) = memory.read_u64(chunks_field) else {
+            continue;
+        };
+        let chunks_pointer = decode_pointer_with_key(decrypt, chunks_raw, root.root.chunks_key);
+        if !canonical_user_address(chunks_pointer) {
+            continue;
+        }
         let mut counts = Vec::<(u64, u8, CountTransform, u32)>::new();
         for offset in (0..GNAMES_ROOT_WINDOW).step_by(4) {
             for width in [4u8, 8] {
@@ -2324,35 +2517,32 @@ fn probe_gnames_count_layouts(
                 }
             }
         }
+        let mut geometry_cache = BTreeMap::new();
         for &(element_offset, width, element_transform, elements) in &counts {
             for &(chunk_offset, other_width, chunk_transform, chunks) in &counts {
-                if width != other_width || element_offset == chunk_offset || elements < chunks {
+                let width_u64 = u64::from(width);
+                if width != other_width
+                    || elements < chunks
+                    || chunks > MAX_GNAMES_CHUNK_COUNT
+                    || ranges_overlap(element_offset, width_u64, chunk_offset, width_u64)
+                    || ranges_overlap(element_offset, width_u64, root.root.chunks_offset, 8)
+                    || ranges_overlap(chunk_offset, width_u64, root.root.chunks_offset, 8)
+                {
                     continue;
                 }
-                let chunk_size = elements.div_ceil(chunks);
-                if chunk_size == 0 || chunk_size > MAX_GNAMES_ELEMENT_COUNT {
-                    continue;
-                }
-                // A discovered count must also describe a readable terminal
-                // chunk-table member; this prevents unrelated small integers
-                // from authorizing the name-pool recipe.
-                let Some(last_slot) = u64::from(chunks - 1).checked_mul(8) else {
-                    continue;
-                };
-                let chunks_raw = memory
-                    .read_u64(root.root_pointer + root.root.chunks_offset)
-                    .ok();
-                let Some(chunks_raw) = chunks_raw else {
+                let chunk_size = *geometry_cache.entry((elements, chunks)).or_insert_with(|| {
+                    probe_gnames_chunk_geometry(
+                        memory,
+                        decrypt,
+                        chunks_pointer,
+                        elements,
+                        chunks,
+                        root.root.entry_header_key,
+                    )
+                });
+                let Some(chunk_size) = chunk_size else {
                     continue;
                 };
-                let chunks_pointer =
-                    decode_pointer_with_key(decrypt, chunks_raw, root.root.chunks_key);
-                let Ok(raw_last_chunk) = memory.read_u64(chunks_pointer + last_slot) else {
-                    continue;
-                };
-                if decode_plain_gnames_heap_pointer(raw_last_chunk).is_none() {
-                    continue;
-                }
                 layouts.insert(SemanticGNamesLayout {
                     root: root.clone(),
                     chunk_size,
@@ -2378,12 +2568,33 @@ fn keyed_transform_key(transform: CountTransform) -> Option<crate::engine::GName
 fn select_gnames_recipe(
     layouts: Vec<SemanticGNamesLayout>,
 ) -> anyhow::Result<(DiscoveredGNames, BTreeSet<String>)> {
-    let [layout]: [SemanticGNamesLayout; 1] = layouts.try_into().map_err(|layouts: Vec<_>| {
-        anyhow::anyhow!(
-            "GNames semantic enumeration yielded {} complete root/chunk/count recipes; exactly one is required",
-            layouts.len()
-        )
-    })?;
+    let [layout]: [SemanticGNamesLayout; 1] = layouts
+        .try_into()
+        .map_err(|layouts: Vec<SemanticGNamesLayout>| {
+        let details = layouts
+            .iter()
+            .map(|layout| {
+                format!(
+                    "storage=0x{:X}, chunks=+0x{:X}/{:?}, entry={:?}, elements=+0x{:X}/{:?}, chunk-count=+0x{:X}/{:?}, width={}, chunk-size=0x{:X}",
+                    layout.root.root.root_recipe.storage_rva,
+                    layout.root.root.chunks_offset,
+                    layout.root.root.chunks_key,
+                    layout.root.root.entry_header_key,
+                    layout.element_count_offset,
+                    layout.element_count_transform,
+                    layout.chunk_count_offset,
+                    layout.chunk_count_transform,
+                    layout.count_width,
+                    layout.chunk_size,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+            anyhow::anyhow!(
+                "GNames semantic enumeration yielded {} complete root/chunk/count recipes; exactly one is required: {details}",
+                layouts.len(),
+            )
+        })?;
     let element_default = layout.element_count_transform == CountTransform::XeDefault;
     let chunk_default = layout.chunk_count_transform == CountTransform::XeDefault;
     if element_default != chunk_default {
@@ -2391,18 +2602,6 @@ fn select_gnames_recipe(
             "GNames count recipe mixes default XeDecrypt and plain/keyed counts, which cannot be represented without changing count semantics"
         );
     }
-    let root_xe_steps = layout
-        .root
-        .root
-        .root_recipe
-        .key
-        .map_or_else(Vec::new, |key| {
-            vec![crate::engine::GNamesXeStep {
-                key,
-                secondary: layout.root.root.root_recipe.secondary,
-                dereference_after: false,
-            }]
-        });
     let recipe = DiscoveredGNames {
         storage_rva: layout.root.root.root_recipe.storage_rva,
         chunk_size: layout.chunk_size,
@@ -2416,7 +2615,7 @@ fn select_gnames_recipe(
         chunk_count_xe_key: keyed_transform_key(layout.chunk_count_transform),
         entry_header_xe_key: layout.root.root.entry_header_key,
         root_pointer_dereferences: 0,
-        root_xe_steps,
+        root_xe_steps: layout.root.root.root_recipe.root_xe_steps.clone(),
         root_steps: Vec::new(),
         entry_xe_keys: Vec::new(),
     };
@@ -3763,23 +3962,21 @@ pub(crate) fn discover_pre_gnames_bootstrap_from_catalog<M: crate::memory::Memor
         .context("initialize catalog-selected XeDecrypt for GNames semantic probes")?;
 
     let gnames_catalog = catalog_family_evidence(catalog, PatternTargetKind::GNames);
-    let storage_rvas = catalog_rip_targets(
-        catalog,
-        PatternTargetKind::GNames,
-        captured_module.identity.image_size,
-    );
-    if storage_rvas.is_empty() {
+    let decoded_root_recipes = catalog
+        .gnames_root_recipes()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if decoded_root_recipes.is_empty() {
         anyhow::bail!(
-            "validated GNames catalog alternatives decoded no in-image storage candidates"
+            "validated GNames catalog alternatives decoded no complete accessor root recipes"
         );
     }
-    let root_candidates = semantic_pointer_root_candidates_from_storage(
+    let root_candidates = semantic_gnames_root_candidates_from_catalog(
         memory,
         module_base,
-        storage_rvas,
+        &decoded_root_recipes,
+        &decrypt,
         &live_decrypt,
-        &keyed_arguments,
-        keyed_slot_variants,
     )?;
     let gnames_roots = probe_gnames_roots(
         memory,
@@ -3898,6 +4095,25 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
             &keyed_arguments,
             keyed_slot_variants,
         )?;
+        let root_candidates = root_candidates
+            .into_iter()
+            .map(|(recipe, root)| {
+                let root_xe_steps = recipe.key.map_or_else(Vec::new, |key| {
+                    vec![crate::engine::GNamesXeStep {
+                        key,
+                        secondary: recipe.secondary,
+                        dereference_after: false,
+                    }]
+                });
+                (
+                    SemanticGNamesRootRecipe {
+                        storage_rva: recipe.storage_rva,
+                        root_xe_steps,
+                    },
+                    root,
+                )
+            })
+            .collect::<Vec<_>>();
         tracing::debug!(
             root_candidates = root_candidates.len(),
             keyed_arguments = keyed_arguments.len(),
@@ -4134,6 +4350,57 @@ mod tests {
         fn decrypt_ptr_with_key_slot(&self, key: u64, value: u64, secondary: bool) -> u64 {
             if !secondary { value ^ key } else { 0 }
         }
+    }
+
+    struct KeyIgnoringDecrypt;
+
+    impl crate::decrypt::PointerDecrypt for KeyIgnoringDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            value ^ 0x55AA
+        }
+
+        fn decrypt_ptr_with_key_slot(&self, _key: u64, value: u64, _secondary: bool) -> u64 {
+            value ^ 0x55AA
+        }
+    }
+
+    #[test]
+    fn gnames_key_aliases_collapse_only_when_runtime_behavior_agrees() {
+        let keys =
+            canonical_gnames_xe_keys(&KeyIgnoringDecrypt, &BTreeSet::from([3, 7]), &[false, true]);
+
+        assert_eq!(
+            keys,
+            vec![crate::engine::GNamesXeKey {
+                key: 3,
+                secondary: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn gnames_count_transforms_collapse_runtime_aliases() {
+        let transforms = canonical_gnames_count_transforms(
+            &KeyIgnoringDecrypt,
+            &BTreeSet::from([3, 7]),
+            &[false, true],
+        );
+
+        assert_eq!(
+            transforms,
+            vec![CountTransform::Plain, CountTransform::XeDefault]
+        );
+    }
+
+    #[test]
+    fn gnames_pointer_transforms_collapse_default_and_keyed_runtime_aliases() {
+        let transforms = canonical_gnames_pointer_keys(
+            &KeyIgnoringDecrypt,
+            &BTreeSet::from([3, 7]),
+            &[false, true],
+        );
+
+        assert_eq!(transforms, vec![None]);
     }
 
     #[test]
@@ -4566,6 +4833,109 @@ mod tests {
     }
 
     #[test]
+    fn catalog_gnames_root_recipe_executes_ordered_keyed_dereferences() {
+        let module_base = 0x1_0000_0000;
+        let storage_rva = 0x2000;
+        let routine_alias_rva = 0x2100;
+        let keyed_storage_rva = 0x2200;
+        let secondary_keyed_storage_rva = 0x2208;
+        let first = 0x0000_0002_0000;
+        let second = 0x0000_0003_0000;
+        let root = 0x0000_0004_0000;
+        let keys = [0x1234, 0x5678, 0x9ABC];
+        let primary_routine = 0x0000_0005_0000;
+        let mut memory = FakeMemory::new();
+        memory.write_u64(module_base + storage_rva, first ^ keys[0]);
+        memory.write_u64(first, second ^ keys[1]);
+        memory.write_u64(second, root ^ keys[2]);
+        memory.write_u64(module_base + routine_alias_rva, primary_routine);
+        memory.write_u64(module_base + keyed_storage_rva, primary_routine);
+        memory.write_u64(module_base + secondary_keyed_storage_rva, 0x0000_0006_0000);
+        let decrypt = DiscoveredDecrypt {
+            routine_storage_rva: 0x2300,
+            keyed_storage_rva: keyed_storage_rva as u32,
+            secondary_keyed_storage_rva: secondary_keyed_storage_rva as u32,
+            executable_extent: 0x40,
+        };
+        let recipe = crate::pattern_catalog::DecodedGNamesRootRecipe {
+            storage_rva: storage_rva as u32,
+            steps: keys
+                .into_iter()
+                .enumerate()
+                .map(|(index, key)| crate::pattern_catalog::DecodedGNamesXeStep {
+                    key: key as u32,
+                    routine_storage_rva: routine_alias_rva as u32,
+                    dereference_after: index < 2,
+                })
+                .collect(),
+        };
+
+        let candidates = semantic_gnames_root_candidates_from_catalog(
+            &memory,
+            module_base,
+            &[recipe],
+            &decrypt,
+            &XorKeyDecrypt,
+        )
+        .unwrap();
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].1, root);
+        assert_eq!(candidates[0].0.storage_rva, storage_rva as u32);
+        assert_eq!(candidates[0].0.root_xe_steps.len(), 3);
+        assert!(candidates[0].0.root_xe_steps[0].dereference_after);
+        assert!(candidates[0].0.root_xe_steps[1].dereference_after);
+        assert!(!candidates[0].0.root_xe_steps[2].dereference_after);
+        assert!(
+            candidates[0]
+                .0
+                .root_xe_steps
+                .iter()
+                .all(|step| !step.secondary)
+        );
+    }
+
+    #[test]
+    fn gnames_count_probe_rejects_a_sparse_chunk_table() {
+        let root_pointer = 0x0000_0002_0000;
+        let chunks = 0x0000_0003_0000;
+        let chunk = 0x0000_0004_0000;
+        let mut memory = FakeMemory::new();
+        memory.write_u32(root_pointer, 256);
+        memory.write_u32(root_pointer + 8, 4);
+        memory.write_u64(root_pointer + 0x10, chunks);
+        memory.write_u64(chunks, chunk);
+        memory.write_u64(chunks + 3 * 8, chunk);
+        let root = SemanticGNamesCandidate {
+            root: SemanticGNamesRoot {
+                root_recipe: SemanticGNamesRootRecipe {
+                    storage_rva: 0x2000,
+                    root_xe_steps: Vec::new(),
+                },
+                chunks_offset: 0x10,
+                chunks_key: Some(crate::engine::GNamesXeKey {
+                    key: 0x483E_C41B,
+                    secondary: false,
+                }),
+                entry_header_key: None,
+            },
+            root_pointer,
+            anchors: BTreeSet::from(["None".into(), "Class".into(), "Object".into()]),
+        };
+
+        let layouts = probe_gnames_count_layouts(
+            &memory,
+            &PlainGNamesHeapDecrypt,
+            &[root],
+            &BTreeSet::new(),
+            &[],
+        )
+        .unwrap();
+
+        assert!(layouts.is_empty());
+    }
+
+    #[test]
     fn gnames_probe_accepts_a_coherent_none_anchored_chunk_table() {
         let root = 0x0000_0002_0000;
         let chunks = 0x0000_0003_0000;
@@ -4574,13 +4944,17 @@ mod tests {
         memory.write_u32(root, 256);
         memory.write_u32(root + 8, 4);
         memory.write_u64(root + 0x10, chunks);
-        memory.write_u64(chunks, chunk);
-        memory.write_u64(chunks + 3 * 8, chunk);
+        for index in 0..4 {
+            memory.write_u64(chunks + index * 8, chunk);
+        }
+        memory.write_u64(chunks + 4 * 8, 0);
+        let mut object_entry = 0;
         for (index, name) in ["None", "ByteProperty", "Class", "Object"]
             .into_iter()
             .enumerate()
         {
             let entry = 0x0000_0005_0000 + index as u64 * 0x100;
+            object_entry = entry;
             memory.write_u64(chunk + index as u64 * 8, entry);
             let mut payload = vec![0; 16];
             payload.extend_from_slice(name.as_bytes());
@@ -4588,15 +4962,18 @@ mod tests {
             payload.resize(112, 0);
             memory.write(entry, &payload);
         }
+        for index in 4..64 {
+            memory.write_u64(chunk + index * 8, object_entry);
+        }
+        memory.write_u64(chunk + 64 * 8, 0);
 
         let candidates = probe_gnames_roots(
             &memory,
             &PlainGNamesHeapDecrypt,
             &[(
-                SemanticPointerRecipe {
+                SemanticGNamesRootRecipe {
                     storage_rva: 0x2000,
-                    key: None,
-                    secondary: false,
+                    root_xe_steps: Vec::new(),
                 },
                 root,
             )],
@@ -4641,10 +5018,9 @@ mod tests {
     fn gnames_recipe_refuses_multiple_complete_semantic_layouts() {
         let root = SemanticGNamesCandidate {
             root: SemanticGNamesRoot {
-                root_recipe: SemanticPointerRecipe {
+                root_recipe: SemanticGNamesRootRecipe {
                     storage_rva: 0x2000,
-                    key: None,
-                    secondary: false,
+                    root_xe_steps: Vec::new(),
                 },
                 chunks_offset: 0x10,
                 chunks_key: None,

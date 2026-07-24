@@ -7,7 +7,7 @@ and ADR 0010 remain normative policy.
 | Family | Catalog target | Closed decoder | Primary research notes |
 | --- | --- | --- | --- |
 | XeDecrypt | `xe_decrypt` | `xe_decrypt_storage_v1` | `docs/research/tslgame-production-aob-research.md` |
-| GNames | `g_names` | `g_names_storage_v1` | `docs/research/tslgame-production-aob-research.md`, `docs/research/tslgame-name-index-generator-evidence.md` |
+| GNames | `g_names` | `gnames_unreal_names_accessor_v1` | `docs/research/tslgame-production-aob-research.md`, `docs/research/tslgame-name-index-generator-evidence.md` |
 | GObjects | `g_objects` | `g_objects_storage_v1` | `docs/research/tslgame-current-index-and-world-path-research.md`, `docs/research/first-milestone-live-acceptance.md` |
 | UObjectLayout | `u_object_layout` | `u_object_layout_v1` | `docs/research/tslgame-current-index-and-world-path-research.md`, `docs/research/tslgame-reflection-name-decoder-research.md` |
 | ReflectionLayout | `reflection_layout` | `reflection_layout_v1` | `docs/research/tslgame-reflection-name-decoder-research.md`, `docs/research/first-milestone-reflection-and-runtime-acceptance.md` |

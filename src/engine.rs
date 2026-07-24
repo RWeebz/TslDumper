@@ -99,7 +99,7 @@ pub struct GNamesRootStep {
     pub dereference_after: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GNamesXeStep {
     pub key: u32,
     pub secondary: bool,

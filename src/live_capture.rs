@@ -565,6 +565,50 @@ mod tests {
         bytes
     }
 
+    fn gnames_consumer(site_rva: u32, accessor_rva: u32) -> Vec<u8> {
+        let displacement = i64::from(accessor_rva) - i64::from(site_rva + 5);
+        let mut bytes = vec![0xE8];
+        bytes.extend_from_slice(&(displacement as i32).to_le_bytes());
+        bytes.extend([0x48, 0x8B, 0x08]);
+        bytes.extend(write_rip_instruction(
+            [0x48, 0x83, 0x3D],
+            site_rva + bytes.len() as u32,
+            XE_KEYED_STORAGE_RVA,
+        ));
+        bytes.extend([0x00, 0x75, 0x02, 0x48, 0x8B, 0xD1, 0xB9]);
+        bytes.extend(0x41A7_002Du32.to_le_bytes());
+        bytes.extend(write_rip_instruction(
+            [0x48, 0x8B, 0x05],
+            site_rva + bytes.len() as u32,
+            XE_KEYED_STORAGE_RVA,
+        ));
+        bytes.extend([0xFF, 0xD0, 0x48, 0x8B, 0xF0]);
+        bytes
+    }
+
+    fn append_gnames_keyed_call(bytes: &mut Vec<u8>, accessor_rva: u32, key: u32) {
+        bytes.push(0xB9);
+        bytes.extend(key.to_le_bytes());
+        bytes.extend(write_rip_instruction(
+            [0x48, 0x8B, 0x05],
+            accessor_rva + bytes.len() as u32,
+            XE_KEYED_STORAGE_RVA,
+        ));
+        bytes.extend([0xFF, 0xD0]);
+    }
+
+    fn gnames_accessor(accessor_rva: u32) -> Vec<u8> {
+        let mut bytes = write_rip_instruction([0x48, 0x8B, 0x0D], accessor_rva, GNAMES_STORAGE_RVA);
+        bytes.extend([0x48, 0x8B, 0xD1]);
+        append_gnames_keyed_call(&mut bytes, accessor_rva, 0x41A7_002D);
+        bytes.extend([0x48, 0x8B, 0x10]);
+        append_gnames_keyed_call(&mut bytes, accessor_rva, 0x41A7_002D);
+        bytes.extend([0x48, 0x8B, 0x10]);
+        append_gnames_keyed_call(&mut bytes, accessor_rva, 0x41A7_002D);
+        bytes.push(0xC3);
+        bytes
+    }
+
     fn word_mix(register: u8, rotate: u8, xor_key: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         // xor r32, key; ror; shl; and 0; shr; and 0; xor 0
@@ -1042,13 +1086,16 @@ mod tests {
                 name,
             );
         }
+        let filler_entry = 0x0000_5000_0010_0001 + u64::from(name_ids["Dummy"]) * 0x1000;
         for index in 0..64u32 {
             let address = gnames_chunk + u64::from(index) * 8;
             if memory.read_bytes(address, 8).is_err() {
-                memory.write_u64(address, 0);
+                memory.write_u64(address, filler_entry);
             }
         }
+        memory.write_u64(gnames_chunk + 64 * 8, 0);
         memory.write_u64(gnames_chunks, gnames_chunk);
+        memory.write_u64(gnames_chunks + 8, 0);
         memory.write_u64(gnames_root + 0x10, gnames_chunks ^ PRIMARY_XE_MASK);
         memory.write_u32(gnames_root + 0x20, 64);
         memory.write_u32(gnames_root + 0x24, 1);
@@ -1278,10 +1325,17 @@ mod tests {
         write_data_u64(&mut writable, XE_KEYED_STORAGE_RVA, primary_xe);
         write_data_u64(&mut writable, XE_SECONDARY_STORAGE_RVA, secondary_xe);
         write_data_u64(&mut writable, XE_ALIAS_STORAGE_RVA, default_xe);
+        let gnames_first_root_step = 0x0000_0006_1000;
+        let gnames_second_root_step = 0x0000_0006_2000;
+        memory.write_u64(
+            gnames_first_root_step,
+            gnames_second_root_step ^ PRIMARY_XE_MASK,
+        );
+        memory.write_u64(gnames_second_root_step, gnames_root ^ PRIMARY_XE_MASK);
         write_data_u64(
             &mut writable,
             GNAMES_STORAGE_RVA,
-            gnames_root ^ PRIMARY_XE_MASK,
+            gnames_first_root_step ^ PRIMARY_XE_MASK,
         );
         writable[GOBJECTS_COUNT_RVA as usize..GOBJECTS_COUNT_RVA as usize + 4]
             .copy_from_slice(&(objects.len() as u32).to_le_bytes());
@@ -1296,6 +1350,7 @@ mod tests {
         let xe_site = 0x1000;
         let xe_alias_site = 0x1080;
         let gnames_site = 0x1100;
+        let gnames_accessor_site = 0x1180;
         let gobjects_array_site = 0x1200;
         let gobjects_count_site = 0x1300;
         let uobject_site = 0x1400;
@@ -1375,15 +1430,12 @@ mod tests {
                 ExecutableSection {
                     name: ".gnames".into(),
                     rva: gnames_site,
-                    bytes: {
-                        let mut bytes = write_rip_instruction(
-                            [0x48, 0x8B, 0x0D],
-                            gnames_site,
-                            GNAMES_STORAGE_RVA,
-                        );
-                        bytes.extend([0x90, 0x90, 0xC3]);
-                        bytes
-                    },
+                    bytes: gnames_consumer(gnames_site, gnames_accessor_site),
+                },
+                ExecutableSection {
+                    name: ".gnames-accessor".into(),
+                    rva: gnames_accessor_site,
+                    bytes: gnames_accessor(gnames_accessor_site),
                 },
                 ExecutableSection {
                     name: ".gobjects-array".into(),
@@ -1466,8 +1518,8 @@ mod tests {
                 catalog_entry(
                     "gnames",
                     PatternTargetKind::GNames,
-                    "48 8B 0D ?? ?? ?? ?? 90 90",
-                    PatternDecoderKind::GNamesStorageV1,
+                    "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??",
+                    PatternDecoderKind::GNamesUnrealNamesAccessorV1,
                 ),
                 catalog_entry(
                     "gobjects-array",
