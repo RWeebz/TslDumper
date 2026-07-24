@@ -187,6 +187,7 @@ where
             &completed.objects,
             &completed.layout,
         )
+        .with_property_offset_program(completed.property_offset_program.as_ref())
         .capture(completed.provenance.clone())
         .context("capture exact reflection declarations from retained snapshots")?;
         capture.snapshot.bootstrap_discoveries = completed.bootstrap_records;

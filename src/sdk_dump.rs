@@ -31,6 +31,7 @@ where
     names: &'a crate::names::GNames,
     snapshot: &'a ObjectSnapshot,
     layout: &'a Ue4Layout,
+    property_offset_program: Option<&'a crate::reflection_layout::DecodedPropertyOffsetProgram>,
 }
 
 impl<'a, M, D> SdkGenerator<'a, M, D>
@@ -51,7 +52,16 @@ where
             names,
             snapshot,
             layout,
+            property_offset_program: None,
         }
+    }
+
+    pub(crate) fn with_property_offset_program(
+        mut self,
+        program: Option<&'a crate::reflection_layout::DecodedPropertyOffsetProgram>,
+    ) -> Self {
+        self.property_offset_program = program;
+        self
     }
 
     #[cfg(test)]
@@ -423,10 +433,13 @@ where
     }
 
     fn property_read_size(&self) -> usize {
-        (self.layout.uproperty_type_data_2 + 8)
+        let layout_size = (self.layout.uproperty_type_data_2 + 8)
             .max(self.layout.bool_field_mask + 1)
             .max(self.layout.uproperty_flags + 8)
-            .max(self.layout.uproperty_offset + 4) as usize
+            .max(self.layout.uproperty_offset + 4) as usize;
+        self.property_offset_program.map_or(layout_size, |program| {
+            layout_size.max(program.required_read_size())
+        })
     }
 
     fn read_property(
@@ -448,7 +461,13 @@ where
         let flags = read_u64(raw, self.layout.uproperty_flags as usize)
             .context("read FProperty.PropertyFlags")?;
         let class_name = self.snapshot.class_name(info).unwrap_or("UnknownProperty");
-        let offset = property_offset(info.addr, class_name, raw, self.layout)?;
+        let offset = property_offset_with_program(
+            info.addr,
+            class_name,
+            raw,
+            self.layout,
+            self.property_offset_program,
+        )?;
         let cpp_type = self.resolve_property_type(class_name, raw, depth, element_size)?;
         let bool_mask = if class_name == "BoolProperty" {
             raw.get(self.layout.bool_field_mask as usize)
@@ -1269,11 +1288,22 @@ fn read_i64(raw: &[u8], offset: usize) -> Option<i64> {
     ))
 }
 
+#[cfg(test)]
 fn property_offset(
     property_address: u64,
     class_name: &str,
     raw: &[u8],
     layout: &Ue4Layout,
+) -> anyhow::Result<u32> {
+    property_offset_with_program(property_address, class_name, raw, layout, None)
+}
+
+fn property_offset_with_program(
+    property_address: u64,
+    class_name: &str,
+    raw: &[u8],
+    layout: &Ue4Layout,
+    program: Option<&crate::reflection_layout::DecodedPropertyOffsetProgram>,
 ) -> anyhow::Result<u32> {
     let base = match layout.uproperty_offset_encoding {
         PropertyOffsetEncoding::Plain => read_u32(raw, layout.uproperty_offset as usize)
@@ -1282,6 +1312,10 @@ fn property_offset(
             decode_address_selected_property_offset(property_address, raw, layout.uproperty_offset)
                 .context("decode address-selected FProperty offset")?
         }
+        PropertyOffsetEncoding::AddressSelectedCodeV1 => program
+            .context("current-invocation SetupOffset program was not supplied")?
+            .decode(property_address, raw)
+            .context("execute bounded current-invocation SetupOffset program")?,
     };
     if class_name == "BoolProperty" {
         base.checked_add(

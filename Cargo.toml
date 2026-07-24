@@ -13,7 +13,7 @@ toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-iced-x86 = { version = "1.21", default-features = false, features = ["decoder", "std"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["decoder", "instr_info", "std"] }
 ratatui = "0.29"
 crossterm = "0.28"
 windows = { version = "0.62.2", features = [

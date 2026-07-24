@@ -104,6 +104,10 @@ pub enum PatternDecoderKind {
     /// reflection linker and constructor sites. Live retained-state semantics
     /// still assign every layout role and require one complete result.
     ReflectionLayoutV2,
+    /// Follows the reviewed UE4.13 UStruct::Link direct call into the bounded
+    /// current-invocation UProperty::SetupOffset integer program. The helper
+    /// supplies ArrayDim, ElementSize, and encoded Offset_Internal facts.
+    ReflectionLayoutV3,
     /// Decodes RIP-relative direct-store targets for GWorld enumeration.
     GWorldDirectStoreV1,
 }
@@ -122,6 +126,10 @@ impl PatternDecoderKind {
                 )
                 | (
                     Self::ReflectionLayoutV2,
+                    PatternTargetKind::ReflectionLayout
+                )
+                | (
+                    Self::ReflectionLayoutV3,
                     PatternTargetKind::ReflectionLayout
                 )
                 | (Self::GWorldDirectStoreV1, PatternTargetKind::GWorld)
@@ -459,6 +467,7 @@ fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
         "u_object_layout_v1" => Ok(PatternDecoderKind::UObjectLayoutV1),
         "reflection_layout_v1" => Ok(PatternDecoderKind::ReflectionLayoutV1),
         "reflection_layout_v2" => Ok(PatternDecoderKind::ReflectionLayoutV2),
+        "reflection_layout_v3" => Ok(PatternDecoderKind::ReflectionLayoutV3),
         "g_world_direct_store_v1" => Ok(PatternDecoderKind::GWorldDirectStoreV1),
         _ => anyhow::bail!("{value}"),
     }
@@ -791,7 +800,7 @@ impl ValidatedPatternCatalog {
                 .collect::<Vec<_>>();
             if !legacy_reflection.is_empty() {
                 anyhow::bail!(
-                    "production capture rejects legacy ordered reflection_layout_v1 entries; replace with semantic reflection_layout_v2 entries: {}",
+                    "production capture rejects legacy ordered reflection_layout_v1 entries; replace with semantic reflection_layout_v3 entries: {}",
                     legacy_reflection.join(", ")
                 );
             }

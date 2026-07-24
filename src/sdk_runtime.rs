@@ -82,6 +82,8 @@ pub(crate) struct CompletedReflectionStage {
     pub(crate) gnames_recipe: crate::bootstrap_discovery::DiscoveredGNames,
     pub(crate) gobjects_recipe: crate::bootstrap_discovery::DiscoveredGObjects,
     pub(crate) layout: crate::engine::Ue4Layout,
+    pub(crate) property_offset_program:
+        Option<crate::reflection_layout::DecodedPropertyOffsetProgram>,
     pub(crate) bootstrap_records: Vec<crate::sdk_snapshot::BootstrapDiscoveryRecord>,
     pub(crate) names: GNames,
     pub(crate) objects: crate::objects::ObjectSnapshot,
@@ -192,6 +194,7 @@ pub(crate) fn complete_reflection_layout_stage<M: MemoryReader>(
         accounting,
         anchors,
         validations,
+        property_offset_program,
     } = selected;
     let mut layout = completed.layout.clone();
     layout.ufield_next = u64::from(value.ufield_next);
@@ -264,6 +267,7 @@ pub(crate) fn complete_reflection_layout_stage<M: MemoryReader>(
         gnames_recipe: completed.gnames_recipe,
         gobjects_recipe: completed.gobjects_recipe,
         layout,
+        property_offset_program,
         bootstrap_records,
         names: completed.names,
         objects,

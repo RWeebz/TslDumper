@@ -607,3 +607,63 @@ The bounded-cohort regression is now covered offline. The requested final live
 rerun was not performed because Windows UAC consent for protected-process
 attachment was canceled; this is a validation limitation, not authority for a
 different ABI or layout.
+
+## 2026-07-25 SetupOffset / V3 promotion update
+
+The V2 displacement-counting decoder was replaced by the V3 semantic decoder
+(ADR 0010) that follows the catalog-authorized `UStruct::Link` direct call into
+the current-invocation `UProperty::SetupOffset` bounded integer program.
+
+Current-build locators (same PE identity `0x6A59CC87`):
+
+- `tslgame-reflection-ustruct-linker-v3`, whose linker site was observed at RVA
+  `0x644CF0`. The AOB is unchanged from V2; the decoder kind is now
+  `reflection_layout_v3`.
+- `tslgame-reflection-member-zeroer-v3`, whose AOB (`83 A3 20 01 00 00 00 ...`)
+  matches one site at RVA `0x6C32F2`. The containing function zeros four
+  consecutive dwords at `+0x120..+0x12C`. This site is not a genuine
+  `UFunction` consumer but contributes `0x124` to the member-displacement
+  candidate pool. The `select_function_flags` semantic validator (which reads
+  u32 values from retained `Function`/`DelegateFunction` objects and validates
+  flag-like semantics) is the production authority for `UFunction::FunctionFlags`;
+  the catalog entry merely enumerates a code site containing the offset.
+  The V2 entry `tslgame-reflection-field-constructor-v2` (same AOB) was
+  conclusively rejected as an unrelated large-struct zeroer operating on
+  non-reflection members.
+
+The `SetupOffset` helper at RVA `0xA523F4` decodes from the current
+`UStruct::Link` and reveals:
+
+- `ArrayDim` at `+0x38` (unchanged)
+- `ElementSize` at `+0x64` (previously misidentified as `+0x3C` via V2
+  displacement counting; live `+0x64` values match property semantics—
+  Float/Int `4`, Object `8`, Bool/Byte `1`, Array/String `16`)
+- Encoded `Offset_Internal` scattered across bytes `+0x88`, `+0x50`, `+0x60`,
+  `+0x3C`, with a hash-selector reading `+0x78` to choose among 50 inverse
+  transform cases
+- All transform immediates and the selector modulus are parsed from the current
+  helper and are not production constants
+
+The revised layout closed identically for most roles but differs in three
+fronts:
+
+| Role | V2 (stale) | V3 (current) |
+|---|---:|---:|
+| `UProperty::ElementSize` | `+0x3C` | `+0x64` |
+| Property offset storage | `+0x50` (plain) | `+0x88` (primary cipher byte) |
+| Property offset encoding | `Plain` | `AddressSelectedCodeV1` |
+
+`UFunction::FunctionFlags` remains at `+0x124`, now selected by the semantic
+flag validator after `0x124` enters the candidate pool through the new V3
+member-zeroer entry. The old research table claiming `ElementSize +0x3C` and a
+plain offset at `+0x50` is superseded. All instruction fixtures, catalog
+entries, replay fixtures, and tests have been updated to the V3 layout; the V2
+decoder kind, V2 code paths, and the stale `+0x3C`/`+0x50` assertions have been
+removed from production and test code.
+
+The offline full-reflection-layout replay closes all 16 roles (SuperStruct,
+PropertiesSize, MinAlignment, Children/Next, ArrayDim, ElementSize, PropertyFlags,
+encoded Offset_Internal, type references, BoolProperty masks, Enum names/index,
+and FunctionFlags) against the retained fake-memory cohort. The live `ArrayDim`/
+`ElementSize` zero-ElementSize regression test also passes under the V3
+program-based decoder.

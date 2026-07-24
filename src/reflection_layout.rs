@@ -12,7 +12,8 @@ use crate::sdk_snapshot::{
     CandidateAccounting, ReflectionAbi, ReflectionLayoutValue, SemanticAnchor, ValidationEvidence,
     ValidationPredicate,
 };
-use iced_x86::{Decoder, DecoderOptions, Register};
+use anyhow::Context;
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const MAX_REFLECTION_MEMBER_OFFSET: u32 = 0x400;
@@ -20,10 +21,13 @@ const INSTRUCTION_WINDOW: usize = 0xB00;
 const MAX_SEMANTIC_SAMPLES: usize = 1_024;
 const MAX_LINKED_FIELDS: usize = 16_384;
 const CPF_PARM: u64 = 0x80;
+const SETUP_OFFSET_WINDOW: usize = 0x1400;
+const MAX_OFFSET_PROGRAM_STEPS: usize = 256;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedReflectionLayout {
     pub value: ReflectionLayoutValue,
+    pub property_offset_program: Option<DecodedPropertyOffsetProgram>,
     pub accounting: CandidateAccounting,
     pub anchors: Vec<SemanticAnchor>,
     pub validations: Vec<ValidationEvidence>,
@@ -57,6 +61,453 @@ impl std::error::Error for ReflectionRoleFailure {}
 #[derive(Debug, Default)]
 struct SiteMemberFacts {
     offsets: BTreeSet<u32>,
+}
+
+#[derive(Debug, Default)]
+struct DecodedReflectionFacts {
+    offsets: BTreeSet<u32>,
+    property_offset_programs: Vec<DecodedPropertyOffsetProgram>,
+}
+
+/// A current-invocation integer-only slice of legacy `UProperty::SetupOffset`.
+/// The program is deliberately ephemeral: declaration offsets are materialized
+/// into the SDK before detach, while provenance retains only the accepted
+/// encoding family. Per-build immediates never become source constants.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DecodedPropertyOffsetProgram {
+    code_ip: u64,
+    exit_ip: u64,
+    code: Vec<u8>,
+    selector_offset: u32,
+    selector_modulus: u32,
+    storage_offsets: [u32; 4],
+    array_dim_offset: u32,
+    element_size_offset: u32,
+    initial_registers: Vec<(u8, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PropertyOffsetProgramShape {
+    pub selector_offset: u32,
+    pub selector_modulus: u32,
+    pub storage_offsets: [u32; 4],
+    pub array_dim_offset: u32,
+    pub element_size_offset: u32,
+}
+
+impl DecodedPropertyOffsetProgram {
+    pub(crate) fn array_dim_offset(&self) -> u32 {
+        self.array_dim_offset
+    }
+
+    pub(crate) fn element_size_offset(&self) -> u32 {
+        self.element_size_offset
+    }
+
+    pub(crate) fn primary_storage_offset(&self) -> u32 {
+        self.storage_offsets[0]
+    }
+
+    pub(crate) fn required_read_size(&self) -> usize {
+        self.storage_offsets
+            .iter()
+            .copied()
+            .max()
+            .and_then(|offset| offset.checked_add(1))
+            .and_then(|size| usize::try_from(size).ok())
+            .unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn shape(&self) -> PropertyOffsetProgramShape {
+        PropertyOffsetProgramShape {
+            selector_offset: self.selector_offset,
+            selector_modulus: self.selector_modulus,
+            storage_offsets: self.storage_offsets,
+            array_dim_offset: self.array_dim_offset,
+            element_size_offset: self.element_size_offset,
+        }
+    }
+
+    pub(crate) fn decode(&self, property_address: u64, raw: &[u8]) -> anyhow::Result<u32> {
+        let mut cipher = 0u32;
+        for (index, offset) in self.storage_offsets.iter().enumerate() {
+            let byte = *raw
+                .get(*offset as usize)
+                .with_context(|| format!("read SetupOffset storage byte at +0x{offset:X}"))?;
+            cipher |= u32::from(byte) << (index * 8);
+        }
+        let selector_address = property_address
+            .checked_add(u64::from(self.selector_offset))
+            .context("derive SetupOffset selector address")?;
+        let first = selector_address ^ (selector_address >> 16);
+        let selector = (first ^ (first >> 8)) % u64::from(self.selector_modulus);
+
+        let mut vm = OffsetProgramVm::default();
+        for (register, value) in &self.initial_registers {
+            vm.registers[usize::from(*register)] = *value;
+        }
+        vm.registers[9] = selector;
+        vm.write_stack(0x40, 32, u64::from(cipher))?;
+        vm.run(self)
+    }
+}
+
+#[derive(Debug, Default)]
+struct OffsetProgramVm {
+    registers: [u64; 16],
+    stack: [u8; 16],
+    zero: bool,
+    carry: bool,
+}
+
+impl OffsetProgramVm {
+    fn register_index(register: Register) -> Option<(usize, u32, bool)> {
+        let value = match register {
+            Register::RAX => (0, 64, false),
+            Register::EAX => (0, 32, false),
+            Register::AX => (0, 16, false),
+            Register::AL => (0, 8, false),
+            Register::AH => (0, 8, true),
+            Register::RCX => (1, 64, false),
+            Register::ECX => (1, 32, false),
+            Register::CX => (1, 16, false),
+            Register::CL => (1, 8, false),
+            Register::CH => (1, 8, true),
+            Register::RDX => (2, 64, false),
+            Register::EDX => (2, 32, false),
+            Register::DX => (2, 16, false),
+            Register::DL => (2, 8, false),
+            Register::DH => (2, 8, true),
+            Register::RBX => (3, 64, false),
+            Register::EBX => (3, 32, false),
+            Register::BX => (3, 16, false),
+            Register::BL => (3, 8, false),
+            Register::BH => (3, 8, true),
+            Register::RSP => (4, 64, false),
+            Register::ESP => (4, 32, false),
+            Register::SP => (4, 16, false),
+            Register::SPL => (4, 8, false),
+            Register::RBP => (5, 64, false),
+            Register::EBP => (5, 32, false),
+            Register::BP => (5, 16, false),
+            Register::BPL => (5, 8, false),
+            Register::RSI => (6, 64, false),
+            Register::ESI => (6, 32, false),
+            Register::SI => (6, 16, false),
+            Register::SIL => (6, 8, false),
+            Register::RDI => (7, 64, false),
+            Register::EDI => (7, 32, false),
+            Register::DI => (7, 16, false),
+            Register::DIL => (7, 8, false),
+            Register::R8 => (8, 64, false),
+            Register::R8D => (8, 32, false),
+            Register::R8W => (8, 16, false),
+            Register::R8L => (8, 8, false),
+            Register::R9 => (9, 64, false),
+            Register::R9D => (9, 32, false),
+            Register::R9W => (9, 16, false),
+            Register::R9L => (9, 8, false),
+            Register::R10 => (10, 64, false),
+            Register::R10D => (10, 32, false),
+            Register::R10W => (10, 16, false),
+            Register::R10L => (10, 8, false),
+            Register::R11 => (11, 64, false),
+            Register::R11D => (11, 32, false),
+            Register::R11W => (11, 16, false),
+            Register::R11L => (11, 8, false),
+            Register::R12 => (12, 64, false),
+            Register::R12D => (12, 32, false),
+            Register::R12W => (12, 16, false),
+            Register::R12L => (12, 8, false),
+            Register::R13 => (13, 64, false),
+            Register::R13D => (13, 32, false),
+            Register::R13W => (13, 16, false),
+            Register::R13L => (13, 8, false),
+            Register::R14 => (14, 64, false),
+            Register::R14D => (14, 32, false),
+            Register::R14W => (14, 16, false),
+            Register::R14L => (14, 8, false),
+            Register::R15 => (15, 64, false),
+            Register::R15D => (15, 32, false),
+            Register::R15W => (15, 16, false),
+            Register::R15L => (15, 8, false),
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    fn mask(width: u32) -> u64 {
+        if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        }
+    }
+
+    fn read_register(&self, register: Register) -> anyhow::Result<(u64, u32)> {
+        let (index, width, high) = Self::register_index(register)
+            .with_context(|| format!("unsupported SetupOffset register {register:?}"))?;
+        let shift = u32::from(high) * 8;
+        Ok(((self.registers[index] >> shift) & Self::mask(width), width))
+    }
+
+    fn write_register(&mut self, register: Register, value: u64) -> anyhow::Result<()> {
+        let (index, width, high) = Self::register_index(register)
+            .with_context(|| format!("unsupported SetupOffset register {register:?}"))?;
+        let value = value & Self::mask(width);
+        if width == 64 || width == 32 {
+            self.registers[index] = value;
+        } else {
+            let shift = u32::from(high) * 8;
+            let mask = Self::mask(width) << shift;
+            self.registers[index] = (self.registers[index] & !mask) | (value << shift);
+        }
+        Ok(())
+    }
+
+    fn stack_range(offset: u64, width: u32) -> anyhow::Result<std::ops::Range<usize>> {
+        let start = usize::try_from(
+            offset
+                .checked_sub(0x40)
+                .context("SetupOffset program accessed stack below its bounded local window")?,
+        )?;
+        let bytes = usize::try_from(width / 8)?;
+        let end = start
+            .checked_add(bytes)
+            .context("SetupOffset stack range overflow")?;
+        if end > 16 {
+            anyhow::bail!("SetupOffset program accessed stack outside its bounded local window");
+        }
+        Ok(start..end)
+    }
+
+    fn read_stack(&self, offset: u64, width: u32) -> anyhow::Result<u64> {
+        let range = Self::stack_range(offset, width)?;
+        Ok(range.enumerate().fold(0u64, |value, (shift, index)| {
+            value | (u64::from(self.stack[index]) << (shift * 8))
+        }))
+    }
+
+    fn write_stack(&mut self, offset: u64, width: u32, value: u64) -> anyhow::Result<()> {
+        let range = Self::stack_range(offset, width)?;
+        for (shift, index) in range.enumerate() {
+            self.stack[index] = (value >> (shift * 8)) as u8;
+        }
+        Ok(())
+    }
+
+    fn immediate(instruction: &Instruction, operand: u32) -> Option<u64> {
+        Some(match instruction.op_kind(operand) {
+            OpKind::Immediate8 => u64::from(instruction.immediate8()),
+            OpKind::Immediate8_2nd => u64::from(instruction.immediate8_2nd()),
+            OpKind::Immediate16 => u64::from(instruction.immediate16()),
+            OpKind::Immediate32 => u64::from(instruction.immediate32()),
+            OpKind::Immediate64 => instruction.immediate64(),
+            OpKind::Immediate8to16 => instruction.immediate8to16() as u16 as u64,
+            OpKind::Immediate8to32 => instruction.immediate8to32() as u32 as u64,
+            OpKind::Immediate8to64 => instruction.immediate8to64() as u64,
+            OpKind::Immediate32to64 => instruction.immediate32to64() as u64,
+            _ => return None,
+        })
+    }
+
+    fn read_operand(
+        &self,
+        instruction: &Instruction,
+        operand: u32,
+        width_hint: Option<u32>,
+    ) -> anyhow::Result<(u64, u32)> {
+        match instruction.op_kind(operand) {
+            OpKind::Register => self.read_register(instruction.op_register(operand)),
+            OpKind::Memory => {
+                if instruction.memory_base() != Register::RBP
+                    || instruction.memory_index() != Register::None
+                {
+                    anyhow::bail!("SetupOffset program escaped its bounded stack locals");
+                }
+                let width = width_hint.unwrap_or_else(|| {
+                    u32::try_from(instruction.memory_size().size())
+                        .unwrap_or_default()
+                        .saturating_mul(8)
+                });
+                if width == 0 {
+                    anyhow::bail!("SetupOffset memory operand has no width");
+                }
+                Ok((
+                    self.read_stack(instruction.memory_displacement64(), width)?,
+                    width,
+                ))
+            }
+            _ => {
+                let value = Self::immediate(instruction, operand)
+                    .context("unsupported SetupOffset operand")?;
+                Ok((value, width_hint.unwrap_or(64)))
+            }
+        }
+    }
+
+    fn write_operand(
+        &mut self,
+        instruction: &Instruction,
+        operand: u32,
+        width: u32,
+        value: u64,
+    ) -> anyhow::Result<()> {
+        match instruction.op_kind(operand) {
+            OpKind::Register => self.write_register(instruction.op_register(operand), value),
+            OpKind::Memory => {
+                if instruction.memory_base() != Register::RBP
+                    || instruction.memory_index() != Register::None
+                {
+                    anyhow::bail!("SetupOffset program escaped its bounded stack locals");
+                }
+                self.write_stack(instruction.memory_displacement64(), width, value)
+            }
+            _ => anyhow::bail!("unsupported SetupOffset destination operand"),
+        }
+    }
+
+    fn binary(&mut self, instruction: &Instruction, operation: Mnemonic) -> anyhow::Result<()> {
+        let width = [0, 1]
+            .into_iter()
+            .find_map(|operand| {
+                (instruction.op_kind(operand) == OpKind::Register)
+                    .then(|| Self::register_index(instruction.op_register(operand)))
+                    .flatten()
+                    .map(|(_, width, _)| width)
+            })
+            .unwrap_or_else(|| {
+                u32::try_from(instruction.memory_size().size())
+                    .unwrap_or_default()
+                    .saturating_mul(8)
+            });
+        if width == 0 {
+            anyhow::bail!("SetupOffset binary operation has no operand width");
+        }
+        let (left, _) = self.read_operand(instruction, 0, Some(width))?;
+        let (right, _) = self.read_operand(instruction, 1, Some(width))?;
+        let mask = Self::mask(width);
+        let value = match operation {
+            Mnemonic::Xor => left ^ right,
+            Mnemonic::And => left & right,
+            Mnemonic::Or => left | right,
+            Mnemonic::Add => left.wrapping_add(right),
+            Mnemonic::Sub => left.wrapping_sub(right),
+            _ => anyhow::bail!("unsupported SetupOffset binary operation {operation:?}"),
+        } & mask;
+        self.write_operand(instruction, 0, width, value)
+    }
+
+    fn run(&mut self, program: &DecodedPropertyOffsetProgram) -> anyhow::Result<u32> {
+        let mut decoder =
+            Decoder::with_ip(64, &program.code, program.code_ip, DecoderOptions::NONE);
+        let mut instructions = BTreeMap::new();
+        while decoder.can_decode() {
+            let instruction = decoder.decode();
+            if instruction.is_invalid() {
+                anyhow::bail!("SetupOffset program contains an invalid instruction");
+            }
+            instructions.insert(instruction.ip(), instruction);
+        }
+
+        let mut ip = program.code_ip;
+        for _ in 0..MAX_OFFSET_PROGRAM_STEPS {
+            if ip == program.exit_ip {
+                return Ok(self.registers[8] as u32);
+            }
+            let instruction = instructions
+                .get(&ip)
+                .with_context(|| format!("SetupOffset branch escaped decoded code at 0x{ip:X}"))?;
+            let mut next = instruction.next_ip();
+            match instruction.mnemonic() {
+                Mnemonic::Mov => {
+                    let destination = instruction.op_register(0);
+                    let width = if instruction.op_kind(0) == OpKind::Register {
+                        Self::register_index(destination)
+                            .map(|(_, width, _)| width)
+                            .context("unsupported SetupOffset MOV destination")?
+                    } else {
+                        let source = instruction.op_register(1);
+                        Self::register_index(source)
+                            .map(|(_, width, _)| width)
+                            .context("unsupported SetupOffset MOV source")?
+                    };
+                    let (value, _) = self.read_operand(instruction, 1, Some(width))?;
+                    self.write_operand(instruction, 0, width, value)?;
+                }
+                Mnemonic::Movzx => {
+                    let (_, width) = self.read_register(instruction.op_register(0))?;
+                    let (value, _) = self.read_operand(instruction, 1, Some(8))?;
+                    self.write_operand(instruction, 0, width, value)?;
+                }
+                Mnemonic::Ror | Mnemonic::Shr | Mnemonic::Shl => {
+                    let (value, width) = self.read_operand(instruction, 0, None)?;
+                    let shift = Self::immediate(instruction, 1)
+                        .context("SetupOffset shift lacks an immediate")?
+                        as u32
+                        % width;
+                    let value = match instruction.mnemonic() {
+                        Mnemonic::Ror => {
+                            if width == 32 {
+                                u64::from((value as u32).rotate_right(shift))
+                            } else {
+                                value.rotate_right(shift)
+                            }
+                        }
+                        Mnemonic::Shr => value >> shift,
+                        Mnemonic::Shl => value.wrapping_shl(shift) & Self::mask(width),
+                        _ => unreachable!(),
+                    };
+                    self.write_operand(instruction, 0, width, value)?;
+                }
+                Mnemonic::Not => {
+                    let (value, width) = self.read_operand(instruction, 0, None)?;
+                    self.write_operand(instruction, 0, width, !value & Self::mask(width))?;
+                }
+                Mnemonic::Xor | Mnemonic::And | Mnemonic::Or | Mnemonic::Add | Mnemonic::Sub => {
+                    self.binary(instruction, instruction.mnemonic())?;
+                }
+                Mnemonic::Imul => {
+                    let (_, width) = self.read_register(instruction.op_register(0))?;
+                    let (left, _) = self.read_operand(instruction, 1, Some(width))?;
+                    let right = if instruction.op_count() == 2 {
+                        self.read_operand(instruction, 0, Some(width))?.0
+                    } else {
+                        self.read_operand(instruction, 2, Some(width))?.0
+                    };
+                    self.write_operand(
+                        instruction,
+                        0,
+                        width,
+                        left.wrapping_mul(right) & Self::mask(width),
+                    )?;
+                }
+                Mnemonic::Cmp => {
+                    let (left, width) = self.read_operand(instruction, 0, None)?;
+                    let (right, _) = self.read_operand(instruction, 1, Some(width))?;
+                    let mask = Self::mask(width);
+                    self.zero = (left & mask) == (right & mask);
+                    self.carry = (left & mask) < (right & mask);
+                }
+                Mnemonic::Jne => {
+                    if !self.zero {
+                        next = instruction.near_branch_target();
+                    }
+                }
+                Mnemonic::Jae => {
+                    if !self.carry {
+                        next = instruction.near_branch_target();
+                    }
+                }
+                Mnemonic::Jmp => next = instruction.near_branch_target(),
+                mnemonic => anyhow::bail!(
+                    "unsupported instruction {mnemonic:?} in bounded SetupOffset program"
+                ),
+            }
+            ip = next;
+        }
+        anyhow::bail!("SetupOffset program exceeded {MAX_OFFSET_PROGRAM_STEPS} instructions")
+    }
 }
 
 fn section_window(module: &CapturedModule, site_rva: u32) -> Option<(u32, &[u8])> {
@@ -95,29 +546,405 @@ fn site_member_facts(module: &CapturedModule, site_rva: u32) -> SiteMemberFacts 
     SiteMemberFacts { offsets }
 }
 
-fn decoded_member_candidates(
+fn executable_window(
+    module: &CapturedModule,
+    start_rva: u32,
+    limit: usize,
+) -> Option<(u64, &[u8])> {
+    let section = module.sections.iter().find(|section| {
+        let end = section
+            .rva
+            .saturating_add(u32::try_from(section.bytes.len()).unwrap_or(u32::MAX));
+        start_rva >= section.rva && start_rva < end
+    })?;
+    let start = usize::try_from(start_rva.checked_sub(section.rva)?).ok()?;
+    let end = start.saturating_add(limit).min(section.bytes.len());
+    (start < end).then_some((u64::from(start_rva), &section.bytes[start..end]))
+}
+
+fn register_identity(register: Register) -> Option<(usize, u32)> {
+    OffsetProgramVm::register_index(register).map(|(index, width, _)| (index, width))
+}
+
+fn is_register(instruction: &Instruction, operand: u32, register: Register) -> bool {
+    instruction.op_kind(operand) == OpKind::Register && instruction.op_register(operand) == register
+}
+
+fn decode_setup_offset_program(
+    module: &CapturedModule,
+    function_rva: u32,
+) -> anyhow::Result<Option<DecodedPropertyOffsetProgram>> {
+    macro_rules! reject {
+        () => {{
+            return Ok(None);
+        }};
+    }
+    let Some((function_ip, bytes)) = executable_window(module, function_rva, SETUP_OFFSET_WINDOW)
+    else {
+        reject!();
+    };
+    let mut decoder = Decoder::with_ip(64, bytes, function_ip, DecoderOptions::NONE);
+    let mut instructions = Vec::new();
+    while decoder.can_decode() && decoder.position() < SETUP_OFFSET_WINDOW {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            reject!();
+        }
+        let is_return = matches!(instruction.mnemonic(), Mnemonic::Ret | Mnemonic::Retf);
+        instructions.push(instruction);
+        if is_return {
+            break;
+        }
+    }
+    if instructions.is_empty() {
+        reject!();
+    }
+
+    // UE4.13 UProperty::SetupOffset returns Offset_Internal + GetSize().  Find
+    // that source-level tail rather than assigning nearby displacements roles.
+    let mut tails = Vec::new();
+    for index in 0..instructions.len().saturating_sub(2) {
+        let element = &instructions[index];
+        let array = &instructions[index + 1];
+        if element.mnemonic() != Mnemonic::Mov
+            || !is_register(element, 0, Register::EAX)
+            || element.op_kind(1) != OpKind::Memory
+            || array.mnemonic() != Mnemonic::Imul
+            || !is_register(array, 0, Register::EAX)
+            || array.op_kind(1) != OpKind::Memory
+            || element.memory_base() == Register::None
+            || element.memory_base() != array.memory_base()
+        {
+            continue;
+        }
+        let Ok(element_size_offset) = u32::try_from(element.memory_displacement64()) else {
+            continue;
+        };
+        let Ok(array_dim_offset) = u32::try_from(array.memory_displacement64()) else {
+            continue;
+        };
+        if element_size_offset > MAX_REFLECTION_MEMBER_OFFSET
+            || array_dim_offset > MAX_REFLECTION_MEMBER_OFFSET
+            || element_size_offset == array_dim_offset
+            || element_size_offset % 4 != 0
+            || array_dim_offset % 4 != 0
+        {
+            continue;
+        }
+        let adds_decoded_offset = instructions[index + 2..].iter().take(6).any(|candidate| {
+            candidate.mnemonic() == Mnemonic::Add
+                && is_register(candidate, 0, Register::EAX)
+                && is_register(candidate, 1, Register::R8D)
+        });
+        if adds_decoded_offset {
+            tails.push((
+                index,
+                element.memory_base(),
+                array_dim_offset,
+                element_size_offset,
+            ));
+        }
+    }
+    if tails.len() != 1 {
+        reject!();
+    }
+    let (tail_index, object_base, array_dim_offset, element_size_offset) = tails[0];
+
+    // The current invocation gathers the four encoded Offset_Internal bytes
+    // into a bounded RBP local immediately before dispatching the inverse
+    // transform. Recover the object-member scatter from that data flow.
+    let mut stack_stores = BTreeMap::<u32, (usize, usize)>::new();
+    for (index, instruction) in instructions[..tail_index].iter().enumerate() {
+        if instruction.mnemonic() != Mnemonic::Mov
+            || instruction.op_kind(0) != OpKind::Memory
+            || instruction.memory_base() != Register::RBP
+            || instruction.memory_index() != Register::None
+            || !(0x40..=0x43).contains(&instruction.memory_displacement64())
+            || instruction.op_kind(1) != OpKind::Register
+        {
+            continue;
+        }
+        let Some((source_index, source_width)) = register_identity(instruction.op_register(1))
+        else {
+            continue;
+        };
+        if source_width == 8 {
+            stack_stores.insert(
+                instruction.memory_displacement64() as u32,
+                (index, source_index),
+            );
+        }
+    }
+    if stack_stores.len() != 4 {
+        reject!();
+    }
+    let last_stack_store = stack_stores
+        .values()
+        .map(|(index, _)| *index)
+        .max()
+        .unwrap();
+    let mut storage_offsets = [0u32; 4];
+    for stack_byte in 0..4u32 {
+        let (store_index, source_index) = stack_stores[&(0x40 + stack_byte)];
+        let source = instructions[..store_index].iter().rev().find(|candidate| {
+            candidate.mnemonic() == Mnemonic::Mov
+                && candidate.op_kind(0) == OpKind::Memory
+                && candidate.memory_base() == object_base
+                && candidate.memory_index() == Register::None
+                && candidate.memory_displacement64() <= u64::from(MAX_REFLECTION_MEMBER_OFFSET)
+                && candidate.op_kind(1) == OpKind::Register
+                && register_identity(candidate.op_register(1))
+                    .is_some_and(|(index, _)| index == source_index)
+        });
+        let Some(source) = source else {
+            reject!();
+        };
+        storage_offsets[stack_byte as usize] = source.memory_displacement64() as u32;
+    }
+    if storage_offsets.into_iter().collect::<BTreeSet<_>>().len() != 4 {
+        reject!();
+    }
+
+    let selector_comparisons = instructions[last_stack_store + 1..tail_index]
+        .iter()
+        .enumerate()
+        .filter_map(|(relative_index, instruction)| {
+            (instruction.mnemonic() == Mnemonic::Cmp
+                && instruction.op_kind(0) == OpKind::Register
+                && register_identity(instruction.op_register(0))
+                    .is_some_and(|(index, _)| index == 9))
+            .then(|| {
+                OffsetProgramVm::immediate(instruction, 1)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .map(|value| (last_stack_store + 1 + relative_index, value))
+            })
+            .flatten()
+        })
+        .collect::<Vec<_>>();
+    let Some((entry_index, _)) = selector_comparisons.first().copied() else {
+        reject!();
+    };
+    // Recover the address used by the selector hash. Its instruction grammar
+    // is address, fold by 16, fold by 8, then the parsed case-count modulus.
+    let selector_facts = instructions[..entry_index]
+        .iter()
+        .enumerate()
+        .filter_map(|(index, instruction)| {
+            if instruction.mnemonic() != Mnemonic::Lea
+                || instruction.op_kind(0) != OpKind::Register
+                || instruction.op_kind(1) != OpKind::Memory
+                || instruction.memory_base() != object_base
+                || instruction.memory_index() != Register::None
+                || instruction.memory_displacement64() > u64::from(MAX_REFLECTION_MEMBER_OFFSET)
+            {
+                return None;
+            }
+            let following = &instructions[index + 1..entry_index.min(index + 40)];
+            let shifts = following
+                .iter()
+                .filter(|candidate| candidate.mnemonic() == Mnemonic::Shr)
+                .filter_map(|candidate| OffsetProgramVm::immediate(candidate, 1))
+                .collect::<BTreeSet<_>>();
+            let xors = following
+                .iter()
+                .filter(|candidate| candidate.mnemonic() == Mnemonic::Xor)
+                .count();
+            let modulus = following
+                .iter()
+                .filter(|candidate| candidate.mnemonic() == Mnemonic::Imul)
+                .flat_map(|candidate| {
+                    (0..candidate.op_count())
+                        .filter_map(|operand| OffsetProgramVm::immediate(candidate, operand))
+                })
+                .filter_map(|value| u32::try_from(value).ok())
+                .find(|value| (16..=64).contains(value));
+            (shifts.contains(&16) && shifts.contains(&8) && xors >= 2)
+                .then(|| {
+                    modulus.map(|modulus| (instruction.memory_displacement64() as u32, modulus))
+                })
+                .flatten()
+        })
+        .collect::<BTreeSet<_>>();
+    if selector_facts.len() != 1 {
+        reject!();
+    }
+    let (selector_offset, selector_modulus) = *selector_facts.iter().next().unwrap();
+    let maximum_comparison = selector_comparisons
+        .iter()
+        .map(|(_, value)| *value)
+        .max()
+        .unwrap_or_default();
+    if maximum_comparison >= selector_modulus
+        || selector_comparisons.len() + 2 < selector_modulus as usize
+    {
+        reject!();
+    }
+
+    let code_ip = instructions[entry_index].ip();
+    let exit_ip = instructions[tail_index].ip();
+    let allowed = |mnemonic| {
+        matches!(
+            mnemonic,
+            Mnemonic::Cmp
+                | Mnemonic::Jne
+                | Mnemonic::Mov
+                | Mnemonic::Movzx
+                | Mnemonic::Ror
+                | Mnemonic::Not
+                | Mnemonic::Jmp
+                | Mnemonic::Jae
+                | Mnemonic::Shr
+                | Mnemonic::Xor
+                | Mnemonic::And
+                | Mnemonic::Shl
+                | Mnemonic::Or
+                | Mnemonic::Sub
+                | Mnemonic::Add
+                | Mnemonic::Imul
+        )
+    };
+    for instruction in &instructions[entry_index..tail_index] {
+        if !allowed(instruction.mnemonic()) {
+            reject!();
+        }
+        if (0..instruction.op_count()).any(|operand| {
+            instruction.op_kind(operand) == OpKind::Memory
+                && (instruction.memory_base() != Register::RBP
+                    || instruction.memory_index() != Register::None
+                    || !(0x40..=0x4F).contains(&instruction.memory_displacement64()))
+        }) {
+            reject!();
+        }
+        if matches!(
+            instruction.mnemonic(),
+            Mnemonic::Jne | Mnemonic::Jae | Mnemonic::Jmp
+        ) {
+            let target = instruction.near_branch_target();
+            if target < code_ip || target > exit_ip {
+                reject!();
+            }
+        }
+    }
+
+    let mut constants = BTreeMap::<u8, u64>::new();
+    for instruction in &instructions[..entry_index] {
+        if instruction.mnemonic() != Mnemonic::Mov || instruction.op_kind(0) != OpKind::Register {
+            continue;
+        }
+        let Some((index, width)) = register_identity(instruction.op_register(0)) else {
+            continue;
+        };
+        if !matches!(index, 6 | 7 | 10..=15) || width < 32 {
+            continue;
+        }
+        if let Some(value) = OffsetProgramVm::immediate(instruction, 1) {
+            constants.insert(index as u8, value & OffsetProgramVm::mask(width));
+        }
+    }
+    if constants.len() < 3 {
+        reject!();
+    }
+
+    let code_start = usize::try_from(
+        code_ip
+            .checked_sub(function_ip)
+            .context("SetupOffset decoder entry precedes the catalog-derived helper")?,
+    )?;
+    let code_end = usize::try_from(
+        exit_ip
+            .checked_sub(function_ip)
+            .context("SetupOffset decoder exit precedes the catalog-derived helper")?,
+    )?;
+    let code = bytes
+        .get(code_start..code_end)
+        .context("SetupOffset decoder slice escaped its bounded helper window")?
+        .to_vec();
+    Ok(Some(DecodedPropertyOffsetProgram {
+        code_ip,
+        exit_ip,
+        code,
+        selector_offset,
+        selector_modulus,
+        storage_offsets,
+        array_dim_offset,
+        element_size_offset,
+        initial_registers: constants.into_iter().collect(),
+    }))
+}
+
+pub(crate) fn setup_offset_programs_from_site(
+    module: &CapturedModule,
+    site_rva: u32,
+) -> Vec<DecodedPropertyOffsetProgram> {
+    let Some((ip, bytes)) = executable_window(module, site_rva, INSTRUCTION_WINDOW) else {
+        return Vec::new();
+    };
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    let mut programs = Vec::new();
+    while decoder.can_decode() && decoder.position() < INSTRUCTION_WINDOW {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            break;
+        }
+        if instruction.mnemonic() != Mnemonic::Call
+            || !matches!(
+                instruction.op_kind(0),
+                OpKind::NearBranch64 | OpKind::NearBranch32
+            )
+        {
+            continue;
+        }
+        let Ok(target_rva) = u32::try_from(instruction.near_branch_target()) else {
+            continue;
+        };
+        if let Ok(Some(program)) = decode_setup_offset_program(module, target_rva)
+            && !programs.contains(&program)
+        {
+            programs.push(program);
+        }
+    }
+    programs
+}
+
+fn decoded_reflection_facts(
     module: &CapturedModule,
     entries: &[&crate::pattern_catalog::DecodedCatalogEntry],
-) -> anyhow::Result<BTreeSet<u32>> {
+) -> anyhow::Result<DecodedReflectionFacts> {
     if entries.iter().any(|entry| {
         !matches!(
             entry.decoder,
-            PatternDecoderKind::ReflectionLayoutV1 | PatternDecoderKind::ReflectionLayoutV2
+            PatternDecoderKind::ReflectionLayoutV1
+                | PatternDecoderKind::ReflectionLayoutV2
+                | PatternDecoderKind::ReflectionLayoutV3
         )
     }) {
         anyhow::bail!("reflection selection requires reviewed reflection-layout catalog entries");
     }
-    let candidates = entries
+    let offsets = entries
         .iter()
         .flat_map(|entry| entry.decoded.raw_site_rvas.iter())
         .flat_map(|site| site_member_facts(module, *site).offsets)
         .collect::<BTreeSet<_>>();
-    if candidates.is_empty() {
+    if offsets.is_empty() {
         anyhow::bail!(
-            "catalog-authorized reflection_layout_v2 sites produced no bounded member-displacement candidates"
+            "catalog-authorized reflection-layout sites produced no bounded member-displacement candidates"
         );
     }
-    Ok(candidates)
+    let mut property_offset_programs = Vec::new();
+    for site in entries
+        .iter()
+        .flat_map(|entry| entry.decoded.raw_site_rvas.iter())
+    {
+        for program in setup_offset_programs_from_site(module, *site) {
+            if !property_offset_programs.contains(&program) {
+                property_offset_programs.push(program);
+            }
+        }
+    }
+    Ok(DecodedReflectionFacts {
+        offsets,
+        property_offset_programs,
+    })
 }
 
 fn class_is(objects: &ObjectSnapshot, object: &ObjectInfo, names: &[&str]) -> bool {
@@ -541,51 +1368,101 @@ fn select_field_links(
     Ok((children, next))
 }
 
+// [DEBUG-arraydim-replay] Temporary live-capture instrumentation. Remove after the
+// bounded replay has been converted into a sanitized regression fixture.
 fn select_property_base_roles(
     memory: &impl crate::memory::MemoryReader,
     objects: &ObjectSnapshot,
     candidates: &BTreeSet<u32>,
+    offset_programs: &[DecodedPropertyOffsetProgram],
     properties_size: u32,
     min_alignment: u32,
-) -> anyhow::Result<(u32, u32, u32, u32)> {
+) -> anyhow::Result<(u32, u32, u32, u32, DecodedPropertyOffsetProgram)> {
     let properties = cohort(objects, |object| is_property(objects, object));
     if properties.len() < 3 {
         anyhow::bail!("reflection selection requires at least three retained properties");
     }
 
-    let array_candidates = candidates
+    let program_candidates = offset_programs
         .iter()
-        .copied()
-        .filter(|offset| offset % 4 == 0)
-        .filter(|offset| {
-            let mut ones = 0usize;
-            let mut invalid = 0usize;
+        .filter(|program| {
+            let mut nonzero = 0usize;
+            let mut owners = BTreeSet::new();
+            let mut property_classes = BTreeSet::new();
+            let mut decoded_values = BTreeSet::new();
+            let mut bounded_offsets = 0usize;
             for property in &properties {
-                let Ok(array_dim) = memory.read_u32(property.addr + u64::from(*offset)) else {
-                    invalid += 1;
-                    continue;
-                };
-                let Ok(element_size) = memory.read_u32(property.addr + u64::from(*offset) + 4)
+                let Ok(array_dim) =
+                    memory.read_u32(property.addr + u64::from(program.array_dim_offset()))
                 else {
-                    invalid += 1;
                     continue;
                 };
-                if (1..=65_536).contains(&array_dim) && (1..=0x10_0000).contains(&element_size) {
-                    ones += usize::from(array_dim == 1);
-                } else {
-                    invalid += 1;
+                let Ok(element_size) =
+                    memory.read_u32(property.addr + u64::from(program.element_size_offset()))
+                else {
+                    continue;
+                };
+                if !(1..=65_536).contains(&array_dim) {
+                    return false;
                 }
+                if element_size == 0 {
+                    continue;
+                }
+                if element_size > 0x10_0000 {
+                    return false;
+                }
+                nonzero += 1;
+                owners.insert(property.outer_ptr);
+                if let Some(class) = objects.class_name(property) {
+                    property_classes.insert(class);
+                }
+
+                let Some(owner) = objects.get(property.outer_ptr) else {
+                    continue;
+                };
+                if !is_aggregate(objects, owner) {
+                    continue;
+                }
+                let (Ok(owner_size), Ok(owner_alignment), Ok(raw)) = (
+                    memory.read_u32(owner.addr + u64::from(properties_size)),
+                    memory.read_u32(owner.addr + u64::from(min_alignment)),
+                    memory.read_bytes(property.addr, program.required_read_size()),
+                ) else {
+                    continue;
+                };
+                let Ok(value) = program.decode(property.addr, &raw) else {
+                    return false;
+                };
+                let Some(end) = element_size
+                    .checked_mul(array_dim)
+                    .and_then(|span| value.checked_add(span))
+                else {
+                    return false;
+                };
+                let divisor = element_size.min(owner_alignment).max(1);
+                if end > owner_size || value % divisor != 0 {
+                    // A readable, initialized contradiction is not an
+                    // outlier: it falsifies this code-derived program.
+                    return false;
+                }
+                bounded_offsets += 1;
+                decoded_values.insert(value);
             }
-            let plausible = properties.len().saturating_sub(invalid);
-            invalid <= (properties.len() / 20).max(1) && ones * 4 >= plausible.saturating_mul(3)
+            nonzero >= 3
+                && owners.len() >= 2
+                && property_classes.len() >= 3
+                && bounded_offsets >= 3
+                && decoded_values.len() >= 2
         })
-        .collect();
-    let array_dim = require_one(
-        "UProperty.ArrayDim/ElementSize",
-        array_candidates,
-        candidates.len(),
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let program = require_one(
+        "UProperty.SetupOffset/ArrayDim/ElementSize",
+        program_candidates,
+        offset_programs.len(),
     )?;
-    let element_size = array_dim + 4;
+    let array_dim = program.array_dim_offset();
+    let element_size = program.element_size_offset();
 
     let flag_candidates = candidates
         .iter()
@@ -600,9 +1477,12 @@ fn select_property_base_roles(
                     invalid += 1;
                     continue;
                 };
-                let function_owned = objects
-                    .get(property.outer_ptr)
-                    .is_some_and(|owner| objects.class_name(owner) == Some("Function"));
+                let function_owned = objects.get(property.outer_ptr).is_some_and(|owner| {
+                    matches!(
+                        objects.class_name(owner),
+                        Some("Function" | "DelegateFunction")
+                    )
+                });
                 if function_owned {
                     if flags & CPF_PARM != 0 {
                         parameters += 1;
@@ -620,62 +1500,8 @@ fn select_property_base_roles(
         .collect();
     let flags = require_one("UProperty.PropertyFlags", flag_candidates, candidates.len())?;
 
-    let offset_candidates = candidates
-        .iter()
-        .copied()
-        .filter(|offset| {
-            offset % 4 == 0 && *offset != array_dim && *offset != element_size && *offset != flags
-        })
-        .filter(|offset| {
-            let mut sampled = 0usize;
-            let mut nonzero = 0usize;
-            let mut invalid = 0usize;
-            let mut values = BTreeSet::new();
-            for property in &properties {
-                let Some(owner) = objects.get(property.outer_ptr) else {
-                    continue;
-                };
-                if !is_aggregate(objects, owner) {
-                    continue;
-                }
-                sampled += 1;
-                let (Ok(owner_size), Ok(owner_alignment), Ok(array), Ok(element), Ok(value)) = (
-                    memory.read_u32(owner.addr + u64::from(properties_size)),
-                    memory.read_u32(owner.addr + u64::from(min_alignment)),
-                    memory.read_u32(property.addr + u64::from(array_dim)),
-                    memory.read_u32(property.addr + u64::from(element_size)),
-                    memory.read_u32(property.addr + u64::from(*offset)),
-                ) else {
-                    invalid += 1;
-                    continue;
-                };
-                let Some(end) = element
-                    .checked_mul(array)
-                    .and_then(|span| value.checked_add(span))
-                else {
-                    invalid += 1;
-                    continue;
-                };
-                let divisor = element.min(owner_alignment).max(1);
-                if end <= owner_size && value % divisor == 0 {
-                    nonzero += usize::from(value != 0);
-                    values.insert(value);
-                } else {
-                    invalid += 1;
-                }
-            }
-            sampled >= 3
-                && invalid <= semantic_outlier_budget(sampled)
-                && nonzero > 0
-                && values.len() >= 2
-        })
-        .collect();
-    let offset = require_one(
-        "UProperty.Offset_Internal",
-        offset_candidates,
-        candidates.len(),
-    )?;
-    Ok((array_dim, element_size, flags, offset))
+    let offset = program.primary_storage_offset();
+    Ok((array_dim, element_size, flags, offset, program))
 }
 
 fn primary_type_target_matches(
@@ -1074,6 +1900,7 @@ fn select_legacy_v1(
     ]);
     Ok(SelectedReflectionLayout {
         value: legacy_v1_layout(&offsets),
+        property_offset_program: None,
         accounting: CandidateAccounting {
             examined: examined.max(raw_sites),
             viable: 1,
@@ -1128,28 +1955,38 @@ pub(crate) fn select_from_catalog(
         }
         #[cfg(not(test))]
         anyhow::bail!(
-            "legacy ordered reflection_layout_v1 is test-only; production requires semantic reflection_layout_v2"
+            "legacy ordered reflection_layout_v1 is test-only; production requires semantic reflection_layout_v3"
         );
     }
     if entries
         .iter()
-        .any(|entry| entry.decoder != PatternDecoderKind::ReflectionLayoutV2)
+        .any(|entry| entry.decoder != PatternDecoderKind::ReflectionLayoutV3)
     {
-        anyhow::bail!("reflection catalog cannot mix ordered V1 and semantic V2 decoder grammars");
+        anyhow::bail!(
+            "reflection catalog cannot mix legacy/V2 displacement scans with the semantic V3 SetupOffset grammar"
+        );
     }
 
-    let candidates = decoded_member_candidates(module, &entries)?;
+    let facts = decoded_reflection_facts(module, &entries)?;
+    let candidates = &facts.offsets;
     let (super_offset, properties_size, min_alignment) =
-        select_aggregate_roles(memory, objects, &candidates)?;
-    let (children, field_next) = select_field_links(memory, objects, &candidates)?;
-    let (array_dim, element_size, property_flags, property_offset) =
-        select_property_base_roles(memory, objects, &candidates, properties_size, min_alignment)?;
-    let (type_data, type_data_2) = select_property_type_roles(memory, objects, &candidates)?;
+        select_aggregate_roles(memory, objects, candidates)?;
+    let (children, field_next) = select_field_links(memory, objects, candidates)?;
+    let (array_dim, element_size, property_flags, property_offset, property_offset_program) =
+        select_property_base_roles(
+            memory,
+            objects,
+            candidates,
+            &facts.property_offset_programs,
+            properties_size,
+            min_alignment,
+        )?;
+    let (type_data, type_data_2) = select_property_type_roles(memory, objects, candidates)?;
     let (bool_byte_offset, bool_byte_mask, bool_field_mask) =
-        select_bool_roles(memory, objects, &candidates)?;
-    let (enum_names, enum_name_index) = select_enum_roles(memory, objects, names, &candidates)?;
+        select_bool_roles(memory, objects, candidates)?;
+    let (enum_names, enum_name_index) = select_enum_roles(memory, objects, names, candidates)?;
     let function_flags =
-        select_function_flags(memory, objects, &candidates, properties_size, min_alignment)?;
+        select_function_flags(memory, objects, candidates, properties_size, min_alignment)?;
 
     let value = ReflectionLayoutValue {
         abi: ReflectionAbi::UObjectBacked,
@@ -1167,7 +2004,7 @@ pub(crate) fn select_from_catalog(
         uproperty_element_size: element_size,
         uproperty_flags: property_flags,
         property_offset_storage: property_offset,
-        property_offset_encoding: crate::engine::PropertyOffsetEncoding::Plain,
+        property_offset_encoding: crate::engine::PropertyOffsetEncoding::AddressSelectedCodeV1,
         uproperty_type_data: type_data,
         uproperty_type_data_2: type_data_2,
         bool_byte_offset,
@@ -1200,6 +2037,7 @@ pub(crate) fn select_from_catalog(
     ]);
     Ok(SelectedReflectionLayout {
         value,
+        property_offset_program: Some(property_offset_program),
         accounting: CandidateAccounting {
             examined: u32::try_from(candidates.len())
                 .unwrap_or(u32::MAX)
@@ -1250,6 +2088,92 @@ mod tests {
             .collect()
     }
 
+    #[derive(serde::Deserialize)]
+    struct PropertyBaseReplay {
+        candidates: Vec<u32>,
+        properties_size: u32,
+        min_alignment: u32,
+        objects: Vec<PropertyBaseReplayObject>,
+        writes: Vec<PropertyBaseReplayWrite>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PropertyBaseReplayObject {
+        addr: u64,
+        index: i32,
+        class_ptr: u64,
+        name: String,
+        outer_ptr: u64,
+        field_next: u64,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PropertyBaseReplayWrite {
+        addr: u64,
+        offset: u32,
+        hex: String,
+    }
+
+    fn property_base_replay() -> (FakeMemory, ObjectSnapshot, BTreeSet<u32>, u32, u32) {
+        const ADDRESS_SCALE: u64 = 0x10;
+        let address = |logical: u64| logical.saturating_mul(ADDRESS_SCALE);
+        let replay: PropertyBaseReplay = serde_json::from_str(include_str!(
+            "../tests/fixtures/reflection_layout/arraydim_live_zero_element_size.json"
+        ))
+        .expect("valid sanitized property-base replay");
+        let mut memory = FakeMemory::new();
+        for object in &replay.objects {
+            memory.write(address(object.addr), &[0; 0x400]);
+        }
+        for write in replay.writes {
+            assert_eq!(
+                write.hex.len() % 2,
+                0,
+                "fixture hex must contain whole bytes"
+            );
+            let bytes = (0..write.hex.len())
+                .step_by(2)
+                .map(|index| {
+                    u8::from_str_radix(&write.hex[index..index + 2], 16)
+                        .expect("valid compact fixture byte")
+                })
+                .collect::<Vec<_>>();
+            let bytes = if write.offset == 0x30 || write.offset == 0x70 {
+                let pointer = u64::from_le_bytes(
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .expect("pointer fixture writes contain eight bytes"),
+                );
+                address(pointer).to_le_bytes().to_vec()
+            } else {
+                bytes
+            };
+            memory.write(address(write.addr) + u64::from(write.offset), &bytes);
+        }
+        let objects = ObjectSnapshot::from_objects(
+            replay
+                .objects
+                .into_iter()
+                .map(|object| ObjectInfo {
+                    addr: address(object.addr),
+                    index: object.index,
+                    class_ptr: address(object.class_ptr),
+                    name: object.name,
+                    outer_ptr: address(object.outer_ptr),
+                    field_next: address(object.field_next),
+                })
+                .collect(),
+        );
+        (
+            memory,
+            objects,
+            replay.candidates.into_iter().collect(),
+            replay.properties_size,
+            replay.min_alignment,
+        )
+    }
+
     fn current_build_module() -> CapturedModule {
         let mut linker = parse_hex(include_str!(
             "../tests/fixtures/reflection_layout/current_build_20260724_site.hex"
@@ -1269,8 +2193,17 @@ mod tests {
                     bytes: linker,
                 },
                 ExecutableSection {
-                    name: ".text.ctor".into(),
-                    rva: 0x2000,
+                    name: ".text.setup-offset".into(),
+                    // The retained linker fixture is normalized to RVA zero;
+                    // its direct rel32 therefore reaches this normalized RVA.
+                    rva: 0x40_D704,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/reflection_layout/current_build_20260724_setup_offset.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.initializer".into(),
+                    rva: 0x6C_32F2,
                     bytes: parse_hex(include_str!(
                         "../tests/fixtures/reflection_layout/current_build_20260724_initializer.hex"
                     )),
@@ -1427,17 +2360,19 @@ mod tests {
         memory.write_u64(map_property.addr + 0x30, function.addr);
         memory.write_u64(function.addr + 0x70, parameter.addr);
 
-        for (property, element_size, offset, flags) in [
-            (&property, 4u32, 0x20u32, 0u64),
-            (&bool_property, 1, 0x24, 0),
-            (&struct_property, 8, 0x28, 0),
-            (&map_property, 16, 0x30, 0),
-            (&parameter, 4, 0, CPF_PARM),
+        for (property, element_size, cipher, flags) in [
+            (&property, 4u32, [0xEB, 0xFF, 0xEF, 0x75], 0u64),
+            (&bool_property, 1, [0xFF, 0xFF, 0xFF, 0xFF], 0),
+            (&struct_property, 8, [0x15, 0x7E, 0x3E, 0xB5], 0),
+            (&map_property, 16, [0x35, 0xA3, 0x16, 0x44], 0),
+            (&parameter, 4, [0x17, 0x2C, 0xE4, 0x1F], CPF_PARM),
         ] {
             memory.write_u32(property.addr + 0x38, 1);
-            memory.write_u32(property.addr + 0x3C, element_size);
+            memory.write_u32(property.addr + 0x64, element_size);
             memory.write_u64(property.addr + 0x48, flags);
-            memory.write_u32(property.addr + 0x50, offset);
+            for (offset, byte) in [0x88u64, 0x50, 0x60, 0x3C].into_iter().zip(cipher) {
+                memory.write(property.addr + offset, &[byte]);
+            }
         }
         memory.write(bool_property.addr + 0x90, &[1, 0, 1, 1]);
         memory.write_u64(struct_property.addr + 0x90, struct_type.addr);
@@ -1461,6 +2396,11 @@ mod tests {
     #[test]
     fn current_build_replay_selects_one_complete_reflection_layout() {
         let module = current_build_module();
+        let programs = setup_offset_programs_from_site(&module, 0);
+        assert_eq!(programs.len(), 1, "decode the direct SetupOffset call");
+        assert_eq!(programs[0].array_dim_offset(), 0x38);
+        assert_eq!(programs[0].element_size_offset(), 0x64);
+        assert_eq!(programs[0].primary_storage_offset(), 0x88);
         let catalog = reflection_catalog(&module);
         let mut memory = FakeMemory::new();
         let names = retained_names(&mut memory);
@@ -1477,12 +2417,12 @@ mod tests {
         assert_eq!(selected.value.ustruct_min_alignment, 0xD0);
         assert_eq!(selected.value.ustruct_super, 0x38);
         assert_eq!(selected.value.uproperty_array_dim, 0x38);
-        assert_eq!(selected.value.uproperty_element_size, 0x3C);
+        assert_eq!(selected.value.uproperty_element_size, 0x64);
         assert_eq!(selected.value.uproperty_flags, 0x48);
-        assert_eq!(selected.value.property_offset_storage, 0x50);
+        assert_eq!(selected.value.property_offset_storage, 0x88);
         assert_eq!(
             selected.value.property_offset_encoding,
-            crate::engine::PropertyOffsetEncoding::Plain
+            crate::engine::PropertyOffsetEncoding::AddressSelectedCodeV1
         );
         assert_eq!(selected.value.uproperty_type_data, 0x90);
         assert_eq!(selected.value.uproperty_type_data_2, 0x98);
@@ -1492,6 +2432,27 @@ mod tests {
         assert_eq!(selected.value.uenum_names, 0x48);
         assert_eq!(selected.value.uenum_name_index, 0);
         assert_eq!(selected.value.ufunction_flags, 0x124);
+    }
+
+    #[test]
+    fn live_zero_element_sizes_do_not_erase_ue4_13_property_base_roles() {
+        let (memory, objects, candidates, properties_size, min_alignment) = property_base_replay();
+        let programs = setup_offset_programs_from_site(&current_build_module(), 0);
+
+        let selected = select_property_base_roles(
+            &memory,
+            &objects,
+            &candidates,
+            &programs,
+            properties_size,
+            min_alignment,
+        )
+        .expect("linked but not yet size-initialized properties are accounted omissions");
+
+        assert_eq!(selected.0, 0x38);
+        assert_eq!(selected.1, 0x64);
+        assert_eq!(selected.2, 0x48);
+        assert_eq!(selected.3, 0x88);
     }
 
     #[test]
@@ -1564,23 +2525,23 @@ mod tests {
     }
 
     #[test]
-    fn one_property_metadata_outlier_does_not_erase_array_dim_and_element_size() {
+    fn one_zero_element_size_does_not_erase_array_dim_and_element_size() {
         let module = current_build_module();
         let catalog = reflection_catalog(&module);
         let mut memory = FakeMemory::new();
         let names = retained_names(&mut memory);
         let objects = retained_objects(&mut memory);
-        let parameter = objects
+        let property = objects
             .objects
             .iter()
-            .find(|object| object.name == "Input")
-            .expect("parameter fixture");
-        memory.write_u32(parameter.addr + 0x38, 0);
+            .find(|object| object.name == "Count")
+            .expect("property fixture");
+        memory.write_u32(property.addr + 0x64, 0);
 
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
-            .expect("one metadata outlier must not erase dominant UProperty array metadata");
+            .expect("one size-uninitialized property must not erase UProperty array metadata");
         assert_eq!(selected.value.uproperty_array_dim, 0x38);
-        assert_eq!(selected.value.uproperty_element_size, 0x3C);
+        assert_eq!(selected.value.uproperty_element_size, 0x64);
     }
 
     #[test]
@@ -1605,7 +2566,7 @@ mod tests {
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
             .expect("isolated metadata outliers must not erase dominant semantic roles");
         assert_eq!(selected.value.uproperty_flags, 0x48);
-        assert_eq!(selected.value.property_offset_storage, 0x50);
+        assert_eq!(selected.value.property_offset_storage, 0x88);
         assert_eq!(selected.value.ufunction_flags, 0x124);
     }
 
@@ -1834,6 +2795,101 @@ mod tests {
             site_member_facts(&module, 0).offsets,
             BTreeSet::from([0x38])
         );
+    }
+
+    // [DEBUG-reflection-disassembly] Temporary instruction research for the
+    // current-build constructor/linker fixtures. Remove after the decoder seam closes.
+    #[test]
+    #[ignore = "operator research output"]
+    fn print_current_build_property_member_instructions() {
+        let module = current_build_module();
+        let interesting = BTreeSet::from([
+            0x30u64, 0x38, 0x3C, 0x40, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90,
+            0x98, 0xA0, 0xB0, 0xC0, 0xC8, 0xD0,
+        ]);
+        for section in &module.sections {
+            println!("[DEBUG-reflection-disassembly] section {}", section.name);
+            let mut decoder = Decoder::with_ip(
+                64,
+                &section.bytes,
+                u64::from(section.rva),
+                DecoderOptions::NONE,
+            );
+            while decoder.can_decode() {
+                let instruction = decoder.decode();
+                if instruction.is_invalid() {
+                    break;
+                }
+                if interesting.contains(&instruction.memory_displacement64()) {
+                    println!(
+                        "[DEBUG-reflection-disassembly] 0x{:X}: {instruction:?}",
+                        instruction.ip(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "operator research output"]
+    fn print_live_setup_offset_samples() {
+        let programs = setup_offset_programs_from_site(&current_build_module(), 0);
+        assert_eq!(programs.len(), 1);
+        let program = &programs[0];
+        let replay: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                "target/diagnostics/property-flags-fix-admin-20260724-204404/arraydim-live-replay.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rows = replay["objects"].as_array().unwrap();
+        let by_addr = rows
+            .iter()
+            .map(|row| (row["addr"].as_u64().unwrap(), row))
+            .collect::<BTreeMap<_, _>>();
+        let mut printed = BTreeSet::new();
+        for row in rows {
+            if row["selected_property"].as_bool() != Some(true) {
+                continue;
+            }
+            let Some(hex) = row["bytes_hex"].as_str() else {
+                continue;
+            };
+            let raw = (0..hex.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+                .collect::<Vec<_>>();
+            let address = row["addr"].as_u64().unwrap();
+            let array = u32::from_le_bytes(raw[0x38..0x3C].try_into().unwrap());
+            let element = u32::from_le_bytes(raw[0x64..0x68].try_into().unwrap());
+            if element == 0 {
+                continue;
+            }
+            let offset = program.decode(address, &raw).unwrap();
+            let selector_address = address + u64::from(program.selector_offset);
+            let first = selector_address ^ (selector_address >> 16);
+            let selector = (first ^ (first >> 8)) % u64::from(program.selector_modulus);
+            if offset > 0x100 || !printed.insert(selector) {
+                continue;
+            }
+            let class = by_addr
+                .get(&row["class_ptr"].as_u64().unwrap())
+                .and_then(|class| class["name"].as_str())
+                .unwrap_or("?");
+            let cipher = program
+                .storage_offsets
+                .iter()
+                .map(|offset| raw[*offset as usize])
+                .collect::<Vec<_>>();
+            eprintln!(
+                "addr=0x{address:X} selector={} class={class} array={array} element={element} offset=0x{offset:X} cipher={cipher:02X?}",
+                selector,
+            );
+            if printed.len() == program.selector_modulus as usize {
+                break;
+            }
+        }
     }
 
     #[test]
