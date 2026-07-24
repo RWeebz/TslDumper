@@ -117,6 +117,7 @@ const VERIFIED_GOBJECTS_COUNT_DELTA: i32 = -0x10;
 const VERIFIED_GOBJECTS_ARRAY_KEY: u32 = 0x483E_C499;
 const MAX_WORD_DECODER_PROGRAMS: usize = 4096;
 const MAX_POINTER_DECODER_PROGRAMS: usize = 4096;
+const MAX_GOBJECTS_ROOT_CANDIDATES: usize = 4096;
 const MAX_UOBJECT_TUPLE_CANDIDATES: usize = 2048;
 const MAX_UOBJECT_PROBE_COMBINATIONS: usize = 200_000;
 
@@ -491,64 +492,62 @@ fn split_register_word_programs(
             // x is split into masked right-shift, left-shift, and rotate
             // branches, then recombined. This is the current InternalIndex
             // consumer shape.
-            if let Some(window) = instructions.get(index..index.saturating_add(10)) {
-                if window.len() == 10 {
-                    let copy_right = binary_registers(&window[1], Mnemonic::Mov);
-                    let copy_rotate = binary_registers(&window[2], Mnemonic::Mov);
-                    let shift_right = register_immediate(&window[3], Mnemonic::Shr);
-                    let right_mask = register_immediate(&window[4], Mnemonic::And);
-                    let shift_left = register_immediate(&window[5], Mnemonic::Shl);
-                    let merge_shift = binary_registers(&window[6], Mnemonic::Or);
-                    let rotate = register_immediate(&window[7], Mnemonic::Ror);
-                    let final_xor = register_immediate(&window[8], Mnemonic::Xor);
-                    let merge_final = binary_registers(&window[9], Mnemonic::Xor);
-                    if let (
-                        Some((right, right_source)),
-                        Some((rotate_register, rotate_source)),
-                        Some((right_shift_register, right_shift)),
-                        Some((mask_register, mask)),
-                        Some((left_register, left_shift)),
-                        Some((merge_register, merge_source)),
-                        Some((rotate_target, rotate_right)),
-                        Some((final_register, final_value)),
-                        Some((output, final_source)),
-                    ) = (
-                        copy_right,
-                        copy_rotate,
-                        shift_right,
-                        right_mask,
-                        shift_left,
-                        merge_shift,
-                        rotate,
-                        final_xor,
-                        merge_final,
-                    ) {
-                        if right_source == seed
-                            && rotate_source == seed
-                            && right_shift_register == right
-                            && mask_register == right
-                            && left_register == seed
-                            && merge_register == right
-                            && merge_source == seed
-                            && rotate_target == rotate_register
-                            && final_register == right
-                            && output == rotate_register
-                            && final_source == right
-                            && rotate_right < 32
-                            && left_shift < 32
-                            && right_shift < 32
-                        {
-                            programs.insert(crate::engine::BitMix32 {
-                                xor_key,
-                                rotate_right,
-                                shift_left: left_shift,
-                                left_mask: u32::MAX,
-                                shift_right: right_shift,
-                                right_mask: mask,
-                                final_xor: final_value,
-                            });
-                        }
-                    }
+            if let Some(window) = instructions.get(index..index.saturating_add(10))
+                && window.len() == 10
+            {
+                let copy_right = binary_registers(&window[1], Mnemonic::Mov);
+                let copy_rotate = binary_registers(&window[2], Mnemonic::Mov);
+                let shift_right = register_immediate(&window[3], Mnemonic::Shr);
+                let right_mask = register_immediate(&window[4], Mnemonic::And);
+                let shift_left = register_immediate(&window[5], Mnemonic::Shl);
+                let merge_shift = binary_registers(&window[6], Mnemonic::Or);
+                let rotate = register_immediate(&window[7], Mnemonic::Ror);
+                let final_xor = register_immediate(&window[8], Mnemonic::Xor);
+                let merge_final = binary_registers(&window[9], Mnemonic::Xor);
+                if let (
+                    Some((right, right_source)),
+                    Some((rotate_register, rotate_source)),
+                    Some((right_shift_register, right_shift)),
+                    Some((mask_register, mask)),
+                    Some((left_register, left_shift)),
+                    Some((merge_register, merge_source)),
+                    Some((rotate_target, rotate_right)),
+                    Some((final_register, final_value)),
+                    Some((output, final_source)),
+                ) = (
+                    copy_right,
+                    copy_rotate,
+                    shift_right,
+                    right_mask,
+                    shift_left,
+                    merge_shift,
+                    rotate,
+                    final_xor,
+                    merge_final,
+                ) && right_source == seed
+                    && rotate_source == seed
+                    && right_shift_register == right
+                    && mask_register == right
+                    && left_register == seed
+                    && merge_register == right
+                    && merge_source == seed
+                    && rotate_target == rotate_register
+                    && final_register == right
+                    && output == rotate_register
+                    && final_source == right
+                    && rotate_right < 32
+                    && left_shift < 32
+                    && right_shift < 32
+                {
+                    programs.insert(crate::engine::BitMix32 {
+                        xor_key,
+                        rotate_right,
+                        shift_left: left_shift,
+                        left_mask: u32::MAX,
+                        shift_right: right_shift,
+                        right_mask: mask,
+                        final_xor: final_value,
+                    });
                 }
             }
 
@@ -696,12 +695,10 @@ fn split_register_word_programs(
                 && xor_target == output
                 && xor_source == rotate_register
                 && final_target == output
-            {
-                if let Some(program) =
+                && let Some(program) =
                     rotate_fold_word_program(xor_key, rotate_right, fold_left, final_xor)
-                {
-                    programs.insert(program);
-                }
+            {
+                programs.insert(program);
             }
         }
     }
@@ -1218,18 +1215,17 @@ fn split_register_pointer_programs(
                 && rotate_right < 64
                 && shift_left < 64
                 && shift_right < 64
+                && let Some(xor_key) = preceding_xor_key(&instructions, index, seed)
             {
-                if let Some(xor_key) = preceding_xor_key(&instructions, index, seed) {
-                    programs.insert(crate::engine::BitMix64 {
-                        xor_key,
-                        rotate_right: rotate_right as u32,
-                        shift_left: shift_left as u32,
-                        left_mask: u64::MAX,
-                        shift_right: shift_right as u32,
-                        right_mask,
-                        final_xor,
-                    });
-                }
+                programs.insert(crate::engine::BitMix64 {
+                    xor_key,
+                    rotate_right: rotate_right as u32,
+                    shift_left: shift_left as u32,
+                    left_mask: u64::MAX,
+                    shift_right: shift_right as u32,
+                    right_mask,
+                    final_xor,
+                });
             }
         }
 
@@ -2663,6 +2659,7 @@ fn probe_gobjects_targets(
     keyed_arguments: &BTreeSet<u32>,
 ) -> anyhow::Result<Vec<SemanticGObjectsRoot>> {
     let mut survivors = BTreeSet::new();
+    let keyed_recipes = canonical_gnames_xe_keys(decrypt, keyed_arguments, &[false, true]);
     for array_storage_rva in targets {
         let Ok(raw_array) = memory.read_u64(module_base + u64::from(*array_storage_rva)) else {
             continue;
@@ -2684,21 +2681,24 @@ fn probe_gobjects_targets(
             if count == 0 || count > 1_000_000 {
                 continue;
             }
-            for key in keyed_arguments {
-                for secondary in [false, true] {
-                    let array =
-                        decrypt.decrypt_ptr_with_key_slot(u64::from(*key), raw_array, secondary);
-                    if !canonical_user_address(array) || memory.read_bytes(array, 8).is_err() {
-                        continue;
-                    }
-                    survivors.insert(SemanticGObjectsRoot {
-                        array_storage_rva: *array_storage_rva,
-                        count_delta,
-                        array_xe_key: *key,
-                        array_xe_secondary: secondary,
-                        array_pointer: array,
-                        count,
-                    });
+            for key in &keyed_recipes {
+                let array =
+                    decrypt.decrypt_ptr_with_key_slot(u64::from(key.key), raw_array, key.secondary);
+                if !canonical_user_address(array) || memory.read_bytes(array, 8).is_err() {
+                    continue;
+                }
+                survivors.insert(SemanticGObjectsRoot {
+                    array_storage_rva: *array_storage_rva,
+                    count_delta,
+                    array_xe_key: key.key,
+                    array_xe_secondary: key.secondary,
+                    array_pointer: array,
+                    count,
+                });
+                if survivors.len() > MAX_GOBJECTS_ROOT_CANDIDATES {
+                    anyhow::bail!(
+                        "bounded semantic GObjects root probe exceeded {MAX_GOBJECTS_ROOT_CANDIDATES} viable array/count recipes"
+                    );
                 }
             }
         }
@@ -2880,15 +2880,13 @@ impl SemanticUObjectTuple {
         } else {
             self.layout.uobject_decrypt.name_low
         };
-        let name_number_decoder = (!self.layout.uobject_decrypt.name_secondary_index)
-            .then(|| {
-                if self.layout.uobject_decrypt.name_index_high {
-                    self.layout.uobject_decrypt.name_low
-                } else {
-                    self.layout.uobject_decrypt.name_high
-                }
-            })
-            .flatten();
+        let name_number_decoder = if self.layout.uobject_decrypt.name_secondary_index {
+            None
+        } else if self.layout.uobject_decrypt.name_index_high {
+            self.layout.uobject_decrypt.name_low
+        } else {
+            self.layout.uobject_decrypt.name_high
+        };
         crate::sdk_snapshot::UObjectLayoutValue {
             object_size: self.layout.uobject_size as u32,
             internal_index_offset: self.layout.uobject_internal_index as u32,
@@ -3028,12 +3026,14 @@ const UOBJECT_PROBE_MIN_AGREEMENT: usize = 4;
 fn probe_uobject_layout(
     item_stride: u64,
     item_object_offset: u64,
-    object_size: usize,
-    internal_index: usize,
-    class: usize,
-    name_index: usize,
-    name_number: usize,
-    outer: usize,
+    [
+        object_size,
+        internal_index,
+        class,
+        name_index,
+        name_number,
+        outer,
+    ]: [usize; 6],
 ) -> crate::engine::Ue4Layout {
     crate::engine::Ue4Layout {
         gnames_chunks: 0,
@@ -3071,6 +3071,7 @@ fn probe_uobject_layout(
 fn has_acyclic_outer_chain(
     memory: &impl crate::memory::MemoryReader,
     decrypt: &impl crate::decrypt::PointerDecrypt,
+    objects: &crate::objects::GObjects,
     object: &crate::objects::ObjectInfo,
     layout: &crate::engine::Ue4Layout,
 ) -> bool {
@@ -3081,6 +3082,9 @@ fn has_acyclic_outer_chain(
             return true;
         }
         if !seen.insert(outer) {
+            return false;
+        }
+        if !closes_to_gobjects_slot(memory, objects, outer, layout) {
             return false;
         }
         let Ok(raw_next) = memory.read_u64(outer.saturating_add(layout.uobject_outer)) else {
@@ -3098,9 +3102,13 @@ fn has_acyclic_outer_chain(
 fn has_metaclass_closure(
     memory: &impl crate::memory::MemoryReader,
     decrypt: &impl crate::decrypt::PointerDecrypt,
+    objects: &crate::objects::GObjects,
     object: &crate::objects::ObjectInfo,
     layout: &crate::engine::Ue4Layout,
 ) -> bool {
+    if !closes_to_gobjects_slot(memory, objects, object.class_ptr, layout) {
+        return false;
+    }
     let Some(raw_metaclass) = object
         .class_ptr
         .checked_add(layout.uobject_class)
@@ -3113,11 +3121,39 @@ fn has_metaclass_closure(
         .class
         .map(|program| program.decrypt(raw_metaclass))
         .unwrap_or_else(|| decrypt.decrypt_ptr(raw_metaclass));
-    object.class_ptr != 0 && metaclass != 0 && memory.read_bytes(metaclass, 1).is_ok()
+    closes_to_gobjects_slot(memory, objects, metaclass, layout)
 }
 
-/// Enumerate plain semantic tuple candidates from the accepted GObjects root
-/// and retained GNames cache. This is deliberately bounded and has no pattern
+fn closes_to_gobjects_slot(
+    memory: &impl crate::memory::MemoryReader,
+    objects: &crate::objects::GObjects,
+    pointer: u64,
+    layout: &crate::engine::Ue4Layout,
+) -> bool {
+    if pointer == 0 {
+        return false;
+    }
+    let Some(index_address) = pointer.checked_add(layout.uobject_internal_index) else {
+        return false;
+    };
+    let Ok(raw_index) = memory.read_u32(index_address) else {
+        return false;
+    };
+    let index = layout
+        .uobject_decrypt
+        .internal_index
+        .map_or(raw_index, |program| program.decrypt(raw_index)) as i32;
+    objects.slot_contains_pointer(
+        memory,
+        layout.fuobject_item_size,
+        layout.fuobject_item_object,
+        index,
+        pointer,
+    )
+}
+
+/// Enumerate plain semantic tuple candidates from one viable GObjects root and
+/// the retained GNames cache. This is deliberately bounded and has no pattern
 /// input: member roles survive only when several independent sampled objects
 /// agree on slot indices, cached names, readable class pointers, and valid
 /// outer pointers. Encrypted decoder-program candidates are composed by the
@@ -3234,8 +3270,9 @@ pub(crate) fn probe_plain_uobject_tuples(
                             .iter()
                             .filter(|value| **value != 0 && **value <= 1_000_000)
                             .count();
-                        (bounded >= UOBJECT_PROBE_MIN_AGREEMENT && non_zero > 0)
-                            .then_some((offset, decoder))
+                        (bounded >= UOBJECT_PROBE_MIN_AGREEMENT
+                            && (non_zero > 0 || decoder.is_some()))
+                        .then_some((offset, decoder, non_zero > 0))
                     })
                 })
                 .collect::<Vec<_>>();
@@ -3287,13 +3324,24 @@ pub(crate) fn probe_plain_uobject_tuples(
             });
             for (internal, internal_decoder) in &internal_offsets {
                 for (name_index, name_decoder) in &name_offsets {
-                    for (name_number, number_decoder) in &number_offsets {
+                    for (name_number, number_decoder, number_has_non_zero) in &number_offsets {
                         if internal == name_index
                             || internal == name_number
                             || name_index == name_number
-                            || internal_decoder == name_decoder
-                            || internal_decoder == number_decoder
-                            || name_decoder == number_decoder
+                            || (internal_decoder.is_some() && internal_decoder == name_decoder)
+                            || (internal_decoder.is_some() && internal_decoder == number_decoder)
+                            || (name_decoder.is_some() && name_decoder == number_decoder)
+                            // Two independent instruction-derived word programs
+                            // prove that this catalog window carries a protected
+                            // FName pair. A raw or half-decoded pair is weaker
+                            // padding evidence, not a complete typed role.
+                            || (word_programs.len() >= 2
+                                && (name_decoder.is_none() || number_decoder.is_none()))
+                            // Zero is a valid FName number. When the bounded
+                            // cohort contains only zeroes, retain it only as the
+                            // decoded adjacent companion of the accepted index.
+                            || (!number_has_non_zero
+                                && *name_number != name_index.saturating_add(4))
                         {
                             continue;
                         }
@@ -3338,12 +3386,14 @@ pub(crate) fn probe_plain_uobject_tuples(
                                 let mut layout = probe_uobject_layout(
                                     item_stride,
                                     item_object_offset,
-                                    required_size,
-                                    *internal,
-                                    class,
-                                    *name_index,
-                                    *name_number,
-                                    outer,
+                                    [
+                                        required_size,
+                                        *internal,
+                                        class,
+                                        *name_index,
+                                        *name_number,
+                                        outer,
+                                    ],
                                 );
                                 layout.uobject_decrypt.internal_index = *internal_decoder;
                                 layout.uobject_decrypt.name_low = *name_decoder;
@@ -3363,10 +3413,10 @@ pub(crate) fn probe_plain_uobject_tuples(
                                             .filter(|object| {
                                                 object.index == *slot
                                                     && has_metaclass_closure(
-                                                        memory, decrypt, object, &layout,
+                                                        memory, decrypt, &objects, object, &layout,
                                                     )
                                                     && has_acyclic_outer_chain(
-                                                        memory, decrypt, object, &layout,
+                                                        memory, decrypt, &objects, object, &layout,
                                                     )
                                             })
                                     })
@@ -3474,8 +3524,8 @@ fn verified_tsl_uobject_tuple(
                 .filter(|object| {
                     object.index == slot
                         && !object.name.is_empty()
-                        && has_metaclass_closure(memory, decrypt, object, &layout)
-                        && has_acyclic_outer_chain(memory, decrypt, object, &layout)
+                        && has_metaclass_closure(memory, decrypt, &objects, object, &layout)
+                        && has_acyclic_outer_chain(memory, decrypt, &objects, object, &layout)
                 })
         })
         .collect::<Vec<_>>();
@@ -3576,17 +3626,19 @@ pub fn discover_gobjects_after_gnames<M: crate::memory::MemoryReader>(
     }
 }
 
-/// Recover GObjects only from every catalog-decoded storage candidate.  The
-/// semantic root probe canonicalizes equivalent targets; it never delegates
-/// selection to a particular AOB site or a persisted current-build RVA.
-pub(crate) fn discover_gobjects_after_gnames_from_catalog<M: crate::memory::MemoryReader>(
+/// Enumerate every live-readable recipe from the catalog-decoded GObjects
+/// storage candidates. Uniqueness is deliberately deferred until each recipe
+/// has participated in the joint GObjects/UObject semantic tuple probe.
+pub(crate) fn discover_gobjects_candidates_after_gnames_from_catalog<
+    M: crate::memory::MemoryReader,
+>(
     memory: &M,
     module_base: u64,
     captured_module: &crate::bootstrap::CapturedModule,
     decrypt: &impl crate::decrypt::PointerDecrypt,
     keyed_arguments: &BTreeSet<u32>,
     catalog: &crate::pattern_catalog::DecodedPatternCatalog,
-) -> anyhow::Result<(DiscoveredGObjects, CatalogFamilyEvidence)> {
+) -> anyhow::Result<(Vec<DiscoveredGObjects>, CatalogFamilyEvidence)> {
     use crate::pattern_catalog::PatternTargetKind;
 
     let evidence = catalog_family_evidence(catalog, PatternTargetKind::GObjects);
@@ -3602,26 +3654,25 @@ pub(crate) fn discover_gobjects_after_gnames_from_catalog<M: crate::memory::Memo
     }
     let candidates =
         probe_gobjects_targets(memory, module_base, &targets, decrypt, keyed_arguments)?;
-    match candidates.as_slice() {
-        [candidate] => Ok((
-            DiscoveredGObjects {
+    if candidates.is_empty() {
+        anyhow::bail!(
+            "catalog-authorized GObjects storage candidates produced no readable keyed array/count recipe"
+        );
+    }
+    Ok((
+        candidates
+            .into_iter()
+            .map(|candidate| DiscoveredGObjects {
                 array_storage_rva: candidate.array_storage_rva,
                 count_delta: candidate.count_delta,
                 array_xe_key: candidate.array_xe_key,
                 array_xe_secondary: candidate.array_xe_secondary,
                 pattern_raw_site_count: evidence.raw_sites,
                 pattern_decoded_candidate_count: evidence.decoded_candidates,
-            },
-            evidence,
-        )),
-        [] => anyhow::bail!(
-            "catalog-authorized GObjects storage candidates produced no readable keyed array/count recipe"
-        ),
-        candidates => anyhow::bail!(
-            "catalog-authorized GObjects storage candidates produced {} distinct viable array/count recipes; no catalog order tie-break is allowed",
-            candidates.len()
-        ),
-    }
+            })
+            .collect(),
+        evidence,
+    ))
 }
 
 /// Complete the post-GNames bootstrap stages. Kept as a distinct handoff so
@@ -3765,14 +3816,15 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
 ) -> anyhow::Result<SemanticUObjectTuple> {
     use crate::pattern_catalog::PatternTargetKind;
 
-    let (gobjects, gobjects_evidence) = discover_gobjects_after_gnames_from_catalog(
-        memory,
-        module_base,
-        captured_module,
-        decrypt,
-        keyed_arguments,
-        catalog,
-    )?;
+    let (gobjects_candidates, gobjects_evidence) =
+        discover_gobjects_candidates_after_gnames_from_catalog(
+            memory,
+            module_base,
+            captured_module,
+            decrypt,
+            keyed_arguments,
+            catalog,
+        )?;
     let uobject_evidence = catalog_family_evidence(catalog, PatternTargetKind::UObjectLayout);
     if uobject_evidence.raw_sites == 0 || uobject_evidence.decoded_candidates == 0 {
         anyhow::bail!(
@@ -3788,20 +3840,48 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
     }
     let decoder_programs = decoded_word_programs(&windows);
     let pointer_programs = decoded_pointer_programs(&windows);
-    let mut tuples = probe_plain_uobject_tuples(
-        memory,
-        decrypt,
-        module_base,
-        &gobjects,
-        names,
-        &decoder_programs,
-        &pointer_programs,
-    )?;
+    let gobjects_examined = u32::try_from(gobjects_candidates.len()).unwrap_or(u32::MAX);
+    tracing::debug!(
+        gobjects_storage_recipes = gobjects_candidates.len(),
+        word_decoder_programs = decoder_programs.len(),
+        pointer_decoder_programs = pointer_programs.len(),
+        "Probing every viable GObjects storage recipe through joint UObject semantics"
+    );
+    let mut tuples = Vec::<SemanticUObjectTuple>::new();
+    for gobjects in &gobjects_candidates {
+        let candidates = probe_plain_uobject_tuples(
+            memory,
+            decrypt,
+            module_base,
+            gobjects,
+            names,
+            &decoder_programs,
+            &pointer_programs,
+        )
+        .with_context(|| {
+            format!(
+                "probe GObjects storage recipe at module RVA 0x{:08X} with count delta {:+#X}",
+                gobjects.array_storage_rva, gobjects.count_delta
+            )
+        })?;
+        for candidate in candidates {
+            if !tuples.iter().any(|existing| {
+                existing.gobjects == candidate.gobjects && existing.layout == candidate.layout
+            }) {
+                tuples.push(candidate);
+                if tuples.len() > MAX_UOBJECT_TUPLE_CANDIDATES {
+                    anyhow::bail!(
+                        "bounded joint GObjects/UObject probe exceeded {MAX_UOBJECT_TUPLE_CANDIDATES} distinct complete semantic tuples"
+                    );
+                }
+            }
+        }
+    }
     for tuple in &mut tuples {
         tuple.gobjects_pattern_anchors = gobjects_evidence.anchors.clone();
         tuple.uobject_pattern_anchors = uobject_evidence.anchors.clone();
-        tuple.gobjects_examined = gobjects_evidence
-            .decoded_candidates
+        tuple.gobjects_examined = gobjects_examined
+            .max(gobjects_evidence.decoded_candidates)
             .max(gobjects_evidence.raw_sites);
         tuple.uobject_examined = uobject_evidence
             .decoded_candidates
@@ -3809,7 +3889,8 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
     }
     match tuples.as_slice() {
         [] => anyhow::bail!(
-            "catalog-authorized GObjects/UObject locator produced no complete semantic tuple after the retained GNames Walk; {} 32-bit and {} 64-bit instruction programs were considered",
+            "catalog-authorized GObjects/UObject locator produced no complete semantic tuple from {} viable storage recipes after the retained GNames Walk; {} 32-bit and {} 64-bit instruction programs were considered",
+            gobjects_candidates.len(),
             decoder_programs.len(),
             pointer_programs.len(),
         ),

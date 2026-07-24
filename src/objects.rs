@@ -168,6 +168,34 @@ impl GObjects {
             .collect()
     }
 
+    /// Require an object pointer to close through its claimed registry slot.
+    /// This is a bounded bootstrap check and does not start a GObjects walk.
+    pub(crate) fn slot_contains_pointer(
+        &self,
+        memory: &impl MemoryReader,
+        item_stride: u64,
+        object_offset: u64,
+        slot: i32,
+        pointer: u64,
+    ) -> bool {
+        if slot < 0
+            || slot >= self.count
+            || item_stride < 8
+            || object_offset
+                .checked_add(8)
+                .is_none_or(|end| end > item_stride)
+        {
+            return false;
+        }
+        u64::try_from(slot)
+            .ok()
+            .and_then(|slot| slot.checked_mul(item_stride))
+            .and_then(|offset| self.array.checked_add(offset))
+            .and_then(|address| address.checked_add(object_offset))
+            .and_then(|address| memory.read_u64(address).ok())
+            == Some(pointer)
+    }
+
     fn internal_index_offset(&self, layout: &crate::engine::Ue4Layout) -> usize {
         layout.uobject_internal_index as usize
     }

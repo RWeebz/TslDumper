@@ -436,7 +436,10 @@ mod tests {
     const GNAMES_STORAGE_RVA: u32 = 0x300;
     const GOBJECTS_COUNT_RVA: u32 = 0x400;
     const GOBJECTS_STORAGE_RVA: u32 = 0x408;
+    const GOBJECTS_DECOY_STORAGE_RVA: u32 = 0x410;
     const GWORLD_STORAGE_RVA: u32 = 0x500;
+    const GOBJECTS_ARRAY: u64 = 0x0000_6000_0000_0001;
+    const GOBJECTS_DECOY_ARRAY: u64 = 0x0000_6000_1000_0001;
     const UOBJECT_INTERNAL_INDEX: usize = 0;
     const UOBJECT_CLASS: usize = 8;
     const UOBJECT_NAME_INDEX: usize = 0x18;
@@ -1069,7 +1072,6 @@ mod tests {
         let gnames_root = 0x0000_5000_0000_0001;
         let gnames_chunks = 0x0000_5000_0001_0001;
         let gnames_chunk = 0x0000_5000_0002_0001;
-        let gobjects_array = 0x0000_6000_0000_0001;
         let actor_container = 0x0000_6100_0000_0001;
         let actor_elements = 0x0000_6100_0001_0001;
         let local_player_elements = 0x0000_6200_0000_0001;
@@ -1242,7 +1244,7 @@ mod tests {
             (addresses["component_one"], [10.0, 20.0, 30.0]),
             (addresses["component_two"], [40.0, 50.0, 60.0]),
         ] {
-            memory.write(component, &vec![0; COMPONENT_SIZE]);
+            memory.write(component, &[0; COMPONENT_SIZE]);
             memory.write(
                 component + UOBJECT_INTERNAL_INDEX as u64,
                 &(if component == addresses["component_one"] {
@@ -1308,9 +1310,10 @@ mod tests {
             );
         }
 
-        memory.write(gobjects_array, &vec![0; objects.len() * 0x18]);
+        memory.write(GOBJECTS_ARRAY, &vec![0; objects.len() * 0x18]);
+        memory.write(GOBJECTS_DECOY_ARRAY, &vec![0; objects.len() * 0x18]);
         for (slot, object) in objects.iter().enumerate() {
-            memory.write_u64(gobjects_array + slot as u64 * 0x18, addresses[object.id]);
+            memory.write_u64(GOBJECTS_ARRAY + slot as u64 * 0x18, addresses[object.id]);
         }
 
         memory.write(default_xe, &xe_shellcode(false, DEFAULT_XE_MASK));
@@ -1342,7 +1345,12 @@ mod tests {
         write_data_u64(
             &mut writable,
             GOBJECTS_STORAGE_RVA,
-            gobjects_array ^ PRIMARY_XE_MASK,
+            GOBJECTS_ARRAY ^ PRIMARY_XE_MASK,
+        );
+        write_data_u64(
+            &mut writable,
+            GOBJECTS_DECOY_STORAGE_RVA,
+            GOBJECTS_DECOY_ARRAY ^ PRIMARY_XE_MASK,
         );
         write_data_u64(&mut writable, GWORLD_STORAGE_RVA, addresses["world"]);
         memory.write(REPLAY_MODULE_BASE, &writable);
@@ -1352,6 +1360,7 @@ mod tests {
         let gnames_site = 0x1100;
         let gnames_accessor_site = 0x1180;
         let gobjects_array_site = 0x1200;
+        let gobjects_decoy_site = 0x1280;
         let gobjects_count_site = 0x1300;
         let uobject_site = 0x1400;
         let reflection_site = 0x1700;
@@ -1464,6 +1473,19 @@ mod tests {
                     },
                 },
                 ExecutableSection {
+                    name: ".gobjects-decoy".into(),
+                    rva: gobjects_decoy_site,
+                    bytes: {
+                        let mut bytes = write_rip_instruction(
+                            [0x48, 0x8B, 0x0D],
+                            gobjects_decoy_site,
+                            GOBJECTS_DECOY_STORAGE_RVA,
+                        );
+                        bytes.extend([0xAB, 0xC3]);
+                        bytes
+                    },
+                },
+                ExecutableSection {
                     name: ".uobject".into(),
                     rva: uobject_site,
                     bytes: uobject,
@@ -1531,6 +1553,12 @@ mod tests {
                     "gobjects-count",
                     PatternTargetKind::GObjects,
                     "4C 8B 05 ?? ?? ?? ?? F8",
+                    PatternDecoderKind::GObjectsStorageV1,
+                ),
+                catalog_entry(
+                    "gobjects-decoy",
+                    PatternTargetKind::GObjects,
+                    "48 8B 0D ?? ?? ?? ?? AB",
                     PatternDecoderKind::GObjectsStorageV1,
                 ),
                 catalog_entry(
@@ -1642,6 +1670,190 @@ mod tests {
         assert!(generated.functions.iter().any(|function| {
             function.input_role == crate::offset_generator::FNameDecoderRole::Number
         }));
+    }
+
+    #[test]
+    fn current_schema_replay_ignores_untyped_reflection_member_prefixes() {
+        let mut replay = current_schema_replay();
+        let reflection = replay
+            .module
+            .sections
+            .iter_mut()
+            .find(|section| section.name == ".reflection")
+            .expect("reflection replay section");
+        let mut unrelated_member_loads = vec![0x48, 0x8B, 0x81];
+        unrelated_member_loads.extend(0x8u32.to_le_bytes());
+        reflection.bytes.splice(8..8, unrelated_member_loads);
+
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "untyped-reflection-prefix-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .expect("unrelated member loads must not replace the coherent reflection grammar");
+
+        assert!(
+            !result.capture.snapshot.packages.is_empty(),
+            "coherent reflection roles must still produce SDK packages"
+        );
+    }
+
+    #[test]
+    fn current_schema_replay_collapses_runtime_equivalent_gobjects_key_recipes() {
+        let mut replay = current_schema_replay();
+        let keyed_alias_site = 0x1D00;
+        let mut keyed_alias = vec![0xB9];
+        keyed_alias.extend(0xC0DE_CAFEu32.to_le_bytes());
+        keyed_alias.extend(write_rip_instruction(
+            [0x48, 0x8B, 0x05],
+            keyed_alias_site + 5,
+            XE_KEYED_STORAGE_RVA,
+        ));
+        keyed_alias.extend([0xFF, 0xD0, 0xC3]);
+        replay.module.sections.push(ExecutableSection {
+            name: ".keyed-alias".into(),
+            rva: keyed_alias_site,
+            bytes: keyed_alias,
+        });
+        replay.module.sections.sort_by_key(|section| section.rva);
+
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "equivalent-gobjects-key-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .expect("runtime-equivalent GObjects key recipes must collapse before tuple uniqueness");
+
+        assert_eq!(result.summary.objects_reported, 37);
+    }
+
+    #[test]
+    fn current_schema_replay_rejects_readable_non_registry_uobject_roles() {
+        let mut replay = current_schema_replay();
+        let native_decoy = 0x0000_7200_0000_0001;
+        let native_metaclass_decoy = 0x0000_7200_0001_0001;
+        replay.memory.base.write(native_decoy, &[0; 0x40]);
+        replay.memory.base.write(native_metaclass_decoy, &[0; 0x40]);
+        replay
+            .memory
+            .base
+            .write_u64(native_decoy + 0x10, pointer_encode(native_metaclass_decoy));
+
+        let count = replay
+            .memory
+            .base
+            .read_u32(REPLAY_MODULE_BASE + u64::from(GOBJECTS_COUNT_RVA))
+            .unwrap();
+        for slot in 0..count {
+            let object = replay
+                .memory
+                .base
+                .read_u64(GOBJECTS_ARRAY + u64::from(slot) * 0x18)
+                .unwrap();
+            replay
+                .memory
+                .base
+                .write_u64(object + 0x10, pointer_encode(native_decoy));
+        }
+
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "non-registry-uobject-role-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .expect("readable native pointers must not impersonate Class or Outer roles");
+
+        assert_eq!(result.summary.objects_reported, 37);
+    }
+
+    #[test]
+    fn current_schema_replay_accepts_zero_only_fname_number_cohort() {
+        let mut replay = current_schema_replay();
+        let count = replay
+            .memory
+            .base
+            .read_u32(REPLAY_MODULE_BASE + u64::from(GOBJECTS_COUNT_RVA))
+            .unwrap();
+        for slot in 0..count {
+            let object = replay
+                .memory
+                .base
+                .read_u64(GOBJECTS_ARRAY + u64::from(slot) * 0x18)
+                .unwrap();
+            replay
+                .memory
+                .base
+                .write_u32(object + UOBJECT_NAME_NUMBER as u64, name_number_encode(0));
+        }
+
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "zero-only-fname-number-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .expect("an instruction-derived zero-only FName number must remain viable");
+
+        assert_eq!(result.summary.objects_reported, 37);
+    }
+
+    #[test]
+    fn current_schema_replay_rejects_two_complete_gobjects_semantic_tuples() {
+        let mut replay = current_schema_replay();
+        let count = replay
+            .memory
+            .base
+            .read_u32(REPLAY_MODULE_BASE + u64::from(GOBJECTS_COUNT_RVA))
+            .unwrap();
+        for slot in 0..count {
+            let item_offset = u64::from(slot) * 0x18;
+            let object = replay
+                .memory
+                .base
+                .read_u64(GOBJECTS_ARRAY + item_offset)
+                .unwrap();
+            replay
+                .memory
+                .base
+                .write_u64(GOBJECTS_DECOY_ARRAY + item_offset, object);
+        }
+
+        let error = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "ambiguous-gobjects-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .expect_err("two complete GObjects identities must remain ambiguous");
+
+        assert!(
+            format!("{error:#}")
+                .contains("catalog-authorized GObjects/UObject locator produced 2 distinct complete semantic tuples"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]

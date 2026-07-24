@@ -243,28 +243,26 @@ pub(crate) fn select_from_catalog(
     let mut examined = 0u32;
     for entry in &entries {
         for site_rva in &entry.decoded.raw_site_rvas {
-            examined = examined.saturating_add(1);
             let facts = site_member_facts(module, *site_rva);
             if facts.offsets.len() < REQUIRED_LAYOUT_MEMBERS {
                 continue;
             }
-            let identity = CandidateIdentity {
-                abi: classify_abi(&facts.offsets, &link_offsets, objects),
-                offsets: facts
-                    .offsets
-                    .into_iter()
-                    .take(REQUIRED_LAYOUT_MEMBERS)
-                    .collect(),
-                address_selected_offset: facts.address_selected_offset,
-            };
-            let layout = into_layout(&identity);
-            if !candidate_closes(memory, objects, &layout, &link_offsets) {
-                continue;
+            for offsets in facts.offsets.windows(REQUIRED_LAYOUT_MEMBERS) {
+                examined = examined.saturating_add(1);
+                let identity = CandidateIdentity {
+                    abi: classify_abi(offsets, &link_offsets, objects),
+                    offsets: offsets.to_vec(),
+                    address_selected_offset: facts.address_selected_offset,
+                };
+                let layout = into_layout(&identity);
+                if !candidate_closes(memory, objects, &layout, &link_offsets) {
+                    continue;
+                }
+                candidates
+                    .entry(identity)
+                    .or_default()
+                    .push(entry.id.clone());
             }
-            candidates
-                .entry(identity)
-                .or_default()
-                .push(entry.id.clone());
         }
     }
     match candidates.len() {
@@ -335,29 +333,35 @@ fn candidate_closes(
     {
         return false;
     }
-    let sample = objects.objects.iter().take(4).collect::<Vec<_>>();
-    if sample.is_empty() {
+    let aggregate_sample = objects
+        .objects
+        .iter()
+        .filter(|object| matches!(objects.class_name(object), Some("Class" | "ScriptStruct")))
+        .take(32)
+        .collect::<Vec<_>>();
+    if aggregate_sample.len() < 2 {
         return false;
     }
-    // Native field candidates deliberately use only current readable memory
-    // and do not require a field node to appear in GObjects.
-    sample.iter().all(|object| {
-        memory
-            .read_bytes(
-                object
-                    .addr
-                    .saturating_add(u64::from(layout.ustruct_children)),
-                1,
-            )
-            .is_ok()
-            && memory
-                .read_bytes(
-                    object
-                        .addr
-                        .saturating_add(u64::from(layout.uproperty_array_dim)),
-                    1,
-                )
-                .is_ok()
+    aggregate_sample.iter().all(|object| {
+        let Some(size_address) = object
+            .addr
+            .checked_add(u64::from(layout.ustruct_properties_size))
+        else {
+            return false;
+        };
+        let Some(alignment_address) = object
+            .addr
+            .checked_add(u64::from(layout.ustruct_min_alignment))
+        else {
+            return false;
+        };
+        let Ok(size) = memory.read_u32(size_address) else {
+            return false;
+        };
+        let Ok(alignment) = memory.read_u32(alignment_address) else {
+            return false;
+        };
+        size > 0 && size <= 0x10_0000 && alignment.is_power_of_two() && alignment <= 0x1000
     })
 }
 
