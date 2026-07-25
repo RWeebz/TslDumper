@@ -1424,9 +1424,8 @@ fn select_property_base_roles(
                 if !is_aggregate(objects, owner) {
                     continue;
                 }
-                let (Ok(owner_size), Ok(owner_alignment), Ok(raw)) = (
+                let (Ok(owner_size), Ok(raw)) = (
                     memory.read_u32(owner.addr + u64::from(properties_size)),
-                    memory.read_u32(owner.addr + u64::from(min_alignment)),
                     memory.read_bytes(property.addr, program.required_read_size()),
                 ) else {
                     continue;
@@ -1441,27 +1440,28 @@ fn select_property_base_roles(
                     return false;
                 };
                 let alignment = if objects.class_name(property) == Some("StructProperty") {
-                    let Ok(target_address) = memory.read_u64(property.addr + u64::from(type_data))
-                    else {
-                        return false;
-                    };
-                    let Some(target) = objects.get(target_address) else {
-                        return false;
-                    };
-                    if objects.class_name(target) != Some("ScriptStruct") {
-                        return false;
+                    match memory.read_u64(property.addr + u64::from(type_data)) {
+                        Ok(target_address) => match objects.get(target_address) {
+                            Some(target) => {
+                                if objects.class_name(target) != Some("ScriptStruct") {
+                                    return false;
+                                }
+                                match memory.read_u32(target.addr + u64::from(min_alignment)) {
+                                    Ok(alignment) => {
+                                        if !alignment.is_power_of_two()
+                                            || element_size % alignment != 0
+                                        {
+                                            return false;
+                                        }
+                                        Some(alignment)
+                                    }
+                                    Err(_) => None,
+                                }
+                            }
+                            None => None,
+                        },
+                        Err(_) => None,
                     }
-                    let Ok(alignment) = memory.read_u32(target.addr + u64::from(min_alignment))
-                    else {
-                        return false;
-                    };
-                    if !alignment.is_power_of_two()
-                        || alignment > owner_alignment
-                        || element_size % alignment != 0
-                    {
-                        return false;
-                    }
-                    Some(alignment)
                 } else {
                     // ElementSize is the array stride, not ABI alignment.
                     // Without type-specific retained alignment evidence, only
@@ -2488,6 +2488,78 @@ mod tests {
         assert_eq!(selected.accounting.accepted, 1);
         assert_eq!(selected.value.ustruct_min_alignment, 0xD0);
         assert_eq!(selected.value.uproperty_element_size, 0x64);
+    }
+
+    #[test]
+    fn unretained_struct_target_is_missing_alignment_evidence_not_a_contradiction() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let entries = catalog
+            .entries_for(PatternTargetKind::ReflectionLayout)
+            .collect::<Vec<_>>();
+        let facts =
+            decoded_reflection_facts(&module, &entries).expect("decode reflection replay facts");
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        let payload = objects
+            .objects
+            .iter()
+            .find(|object| object.name == "Payload")
+            .expect("struct-property fixture");
+        memory.write_u64(payload.addr + 0x90, 0x7000_1000);
+
+        let selected = select_property_base_roles(
+            &memory,
+            &objects,
+            &facts.offsets,
+            &facts.property_offset_programs,
+            0x50,
+            0xD0,
+            0x90,
+        )
+        .expect("an unretained struct target must omit only exact alignment validation");
+
+        assert_eq!(selected.0, 0x38);
+        assert_eq!(selected.1, 0x64);
+        assert_eq!(selected.3, 0x88);
+    }
+
+    #[test]
+    fn struct_field_alignment_can_exceed_uclass_min_alignment() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let entries = catalog
+            .entries_for(PatternTargetKind::ReflectionLayout)
+            .collect::<Vec<_>>();
+        let facts =
+            decoded_reflection_facts(&module, &entries).expect("decode reflection replay facts");
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        let address = |name: &str| {
+            objects
+                .objects
+                .iter()
+                .find(|object| object.name == name)
+                .expect("reflection fixture object")
+                .addr
+        };
+        memory.write_u32(address("Owner") + 0xD0, 1);
+        memory.write_u32(address("Value") + 0xD0, 8);
+
+        let selected = select_property_base_roles(
+            &memory,
+            &objects,
+            &facts.offsets,
+            &facts.property_offset_programs,
+            0x50,
+            0xD0,
+            0x90,
+        )
+        .expect("UClass MinAlignment must not cap a nested struct field alignment");
+
+        assert_eq!(selected.0, 0x38);
+        assert_eq!(selected.1, 0x64);
+        assert_eq!(selected.3, 0x88);
     }
 
     #[test]
