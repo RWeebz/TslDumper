@@ -1377,6 +1377,7 @@ fn select_property_base_roles(
     offset_programs: &[DecodedPropertyOffsetProgram],
     properties_size: u32,
     min_alignment: u32,
+    type_data: u32,
 ) -> anyhow::Result<(u32, u32, u32, u32, DecodedPropertyOffsetProgram)> {
     let properties = cohort(objects, |object| is_property(objects, object));
     if properties.len() < 3 {
@@ -1439,8 +1440,35 @@ fn select_property_base_roles(
                 else {
                     return false;
                 };
-                let divisor = element_size.min(owner_alignment).max(1);
-                if end > owner_size || value % divisor != 0 {
+                let alignment = if objects.class_name(property) == Some("StructProperty") {
+                    let Ok(target_address) = memory.read_u64(property.addr + u64::from(type_data))
+                    else {
+                        return false;
+                    };
+                    let Some(target) = objects.get(target_address) else {
+                        return false;
+                    };
+                    if objects.class_name(target) != Some("ScriptStruct") {
+                        return false;
+                    }
+                    let Ok(alignment) = memory.read_u32(target.addr + u64::from(min_alignment))
+                    else {
+                        return false;
+                    };
+                    if !alignment.is_power_of_two()
+                        || alignment > owner_alignment
+                        || element_size % alignment != 0
+                    {
+                        return false;
+                    }
+                    Some(alignment)
+                } else {
+                    // ElementSize is the array stride, not ABI alignment.
+                    // Without type-specific retained alignment evidence, only
+                    // the aggregate boundary can falsify the decoded offset.
+                    None
+                };
+                if end > owner_size || alignment.is_some_and(|alignment| value % alignment != 0) {
                     // A readable, initialized contradiction is not an
                     // outlier: it falsifies this code-derived program.
                     return false;
@@ -1972,6 +2000,7 @@ pub(crate) fn select_from_catalog(
     let (super_offset, properties_size, min_alignment) =
         select_aggregate_roles(memory, objects, candidates)?;
     let (children, field_next) = select_field_links(memory, objects, candidates)?;
+    let (type_data, type_data_2) = select_property_type_roles(memory, objects, candidates)?;
     let (array_dim, element_size, property_flags, property_offset, property_offset_program) =
         select_property_base_roles(
             memory,
@@ -1980,8 +2009,8 @@ pub(crate) fn select_from_catalog(
             &facts.property_offset_programs,
             properties_size,
             min_alignment,
+            type_data,
         )?;
-    let (type_data, type_data_2) = select_property_type_roles(memory, objects, candidates)?;
     let (bool_byte_offset, bool_byte_mask, bool_field_mask) =
         select_bool_roles(memory, objects, candidates)?;
     let (enum_names, enum_name_index) = select_enum_roles(memory, objects, names, candidates)?;
@@ -2435,6 +2464,114 @@ mod tests {
     }
 
     #[test]
+    fn twelve_byte_struct_property_uses_referenced_struct_alignment() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        let address = |name: &str| {
+            objects
+                .objects
+                .iter()
+                .find(|object| object.name == name)
+                .expect("reflection fixture object")
+                .addr
+        };
+        memory.write_u32(address("Owner") + 0xD0, 16);
+        memory.write_u32(address("Value") + 0xD0, 4);
+        memory.write_u32(address("Payload") + 0x64, 12);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("a 12-byte struct property at its decoded offset must close");
+
+        assert_eq!(selected.accounting.accepted, 1);
+        assert_eq!(selected.value.ustruct_min_alignment, 0xD0);
+        assert_eq!(selected.value.uproperty_element_size, 0x64);
+    }
+
+    #[test]
+    fn property_stride_is_not_used_as_unknown_type_alignment() {
+        let (mut memory, objects, candidates, properties_size, min_alignment) =
+            property_base_replay();
+        let programs = setup_offset_programs_from_site(&current_build_module(), 0);
+        let class = objects
+            .objects
+            .iter()
+            .find(|object| object.name == "Class")
+            .expect("class fixture");
+        let script_struct_class = objects
+            .objects
+            .iter()
+            .find(|object| object.name == "ScriptStruct")
+            .expect("script-struct class fixture");
+        let weak_property_class = ObjectInfo {
+            addr: 0x102_000,
+            index: 10_000,
+            class_ptr: class.addr,
+            name: "WeakObjectProperty".into(),
+            outer_ptr: 0,
+            field_next: 0,
+        };
+        let owner = ObjectInfo {
+            addr: 0x101_000,
+            index: 10_001,
+            class_ptr: script_struct_class.addr,
+            name: "HitResult".into(),
+            outer_ptr: 0,
+            field_next: 0,
+        };
+        let property = ObjectInfo {
+            // Preserves selector case zero from the sanitized live replay.
+            addr: 0x100_460,
+            index: 10_002,
+            class_ptr: weak_property_class.addr,
+            name: "Component".into(),
+            outer_ptr: owner.addr,
+            field_next: 0,
+        };
+        memory.write(owner.addr, &[0; 0x200]);
+        memory.write_u32(owner.addr + u64::from(properties_size), 144);
+        memory.write_u32(owner.addr + u64::from(min_alignment), 8);
+        memory.write(property.addr, &[0; 0x89]);
+        memory.write_u32(property.addr + 0x38, 1);
+        memory.write_u32(property.addr + 0x64, 8);
+        for (offset, byte) in [(0x88, 0x15), (0x50, 0x5E), (0x60, 0x3B), (0x3C, 0xB5)] {
+            memory.write(property.addr + offset, &[byte]);
+        }
+        let raw = crate::memory::MemoryReader::read_bytes(
+            &memory,
+            property.addr,
+            programs[0].required_read_size(),
+        )
+        .expect("complete weak-pointer replay bytes");
+        assert_eq!(
+            programs[0]
+                .decode(property.addr, &raw)
+                .expect("decode retained weak-pointer offset"),
+            108
+        );
+        let mut retained = objects.objects.clone();
+        retained.extend([weak_property_class, owner, property]);
+        let objects = ObjectSnapshot::from_objects(retained);
+
+        let selected = select_property_base_roles(
+            &memory,
+            &objects,
+            &candidates,
+            &programs,
+            properties_size,
+            min_alignment,
+            0x90,
+        )
+        .expect("an eight-byte weak pointer at a four-byte-aligned offset must close");
+
+        assert_eq!(selected.0, 0x38);
+        assert_eq!(selected.1, 0x64);
+        assert_eq!(selected.3, 0x88);
+    }
+
+    #[test]
     fn live_zero_element_sizes_do_not_erase_ue4_13_property_base_roles() {
         let (memory, objects, candidates, properties_size, min_alignment) = property_base_replay();
         let programs = setup_offset_programs_from_site(&current_build_module(), 0);
@@ -2446,6 +2583,7 @@ mod tests {
             &programs,
             properties_size,
             min_alignment,
+            0x90,
         )
         .expect("linked but not yet size-initialized properties are accounted omissions");
 
