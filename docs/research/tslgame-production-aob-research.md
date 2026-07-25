@@ -387,6 +387,49 @@ For each complete candidate, the live validator should require:
 Two raw matches that decode to the same complete recipe are aliases. Two distinct
 complete recipes that both validate are an ambiguity and must fail closed.
 
+## 2026-07-25 build-pinned GNames locator correction
+
+The identity-gated default SDK route originally reused the accepted consumer
+AOB but extracted the RIP-relative operand at consumer offset `+0x1A`. That
+operand is the wrapper's keyed XeDecrypt routine slot, not the encrypted GNames
+root. In the current live module both accepted consumer sites resolve it to RVA
+`0x1047DE28`; initializing the three-step root recipe from that value therefore
+read a copied XeDecrypt function address as though it were an encrypted root
+pointer and failed on the first dereference.
+
+Cheat Engine v12, attached read-only to PID `36544`, reproduced exactly two
+consumer matches at RVAs `0x3AD995` and `0x3AE33D`. Both relative calls close to
+accessor RVA `0x2AB85D0`; both keyed wrapper loads close to `0x1047DE28`.
+Independent Ghidra disassembly of the hash-locked dump returned the same sites,
+call target, wrapper key `0x483ECE62`, and routine-slot target.
+
+The bounded accessor decoder already recovered one canonical root recipe from
+those two aliases:
+
+```text
+storage RVA 0x12082ED0
+  key 0x483ECE07; dereference
+  key 0x483ECE5E; dereference
+  key 0x483ECE79; final root
+```
+
+The nearby RVA `0x12082EB0` is not a competing initial global. A Cheat Engine
+read of `module+0x12082EB0..+0x12082EEF` agreed with the earlier semantic trace:
+the first two steps that start at `0x12082ED0` reach the encrypted cell at
+`0x12082EB0`, and the third step turns that cell into the heap root. An external
+constant naming `0x12082EB0` as `GNAMES` therefore describes an intermediate
+chain cell for this recipe, while the reviewed accessor describes its required
+starting storage.
+
+The build-pinned route now invokes `gnames_unreal_names_accessor_v1`, requires
+exactly one canonical recipe, and separately checks the reviewed key and
+dereference sequence before live reads. Exact Cheat Engine byte fixtures retain
+both consumers and the bounded accessor through its first `ret`. The rejected
+alternative—treating consumer `+0x1A` as the root—remains covered by a regression
+that previously returned `0x1047DE28` and now closes to `0x12082ED0`. The catalog
+AOB and decoder version do not change; this correction removes a pinned-route
+bypass of the already-reviewed decoder.
+
 ## Promotion status and open work
 
 The unique XeDecrypt code locator is promoted into the current Pattern Catalog

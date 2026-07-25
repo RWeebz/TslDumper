@@ -206,6 +206,48 @@ impl GObjects {
             == Some(pointer)
     }
 
+    /// Close an arbitrary UObject pointer through its decoded InternalIndex
+    /// and the corresponding live GObjects slot. This is a bounded one-object
+    /// membership proof; it does not retain the object or start a registry walk.
+    pub(crate) fn object_pointer_slot(
+        &self,
+        memory: &impl MemoryReader,
+        pointer: u64,
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<i32> {
+        if !is_valid_heap_address(pointer) {
+            anyhow::bail!("invalid UObject pointer 0x{pointer:016X}");
+        }
+        let index_address = pointer
+            .checked_add(layout.uobject_internal_index)
+            .context("UObject InternalIndex address overflow")?;
+        let raw_index = memory
+            .read_u32(index_address)
+            .with_context(|| format!("read UObject InternalIndex at 0x{pointer:016X}"))?;
+        let slot = self.decrypt_internal_index(raw_index, layout);
+        if slot < 0 || slot >= self.count {
+            anyhow::bail!(
+                "UObject 0x{pointer:016X} decoded out-of-range GObjects slot {slot} (count {})",
+                self.count
+            );
+        }
+        let item_pointer_address = u64::try_from(slot)
+            .ok()
+            .and_then(|slot| slot.checked_mul(layout.fuobject_item_size))
+            .and_then(|offset| self.array.checked_add(offset))
+            .and_then(|address| address.checked_add(layout.fuobject_item_object))
+            .context("GObjects item pointer address overflow")?;
+        let observed = memory
+            .read_u64(item_pointer_address)
+            .with_context(|| format!("read GObjects slot {slot} for UObject 0x{pointer:016X}"))?;
+        if observed != pointer {
+            anyhow::bail!(
+                "UObject 0x{pointer:016X} decoded slot {slot}, but that slot contains 0x{observed:016X}"
+            );
+        }
+        Ok(slot)
+    }
+
     fn internal_index_offset(&self, layout: &crate::engine::Ue4Layout) -> usize {
         layout.uobject_internal_index as usize
     }
@@ -848,6 +890,36 @@ mod tests {
                 .sample_item_pointers(&memory, 0x18, 0x18, 8)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn arbitrary_link_membership_closes_beyond_the_fixed_sample_window() {
+        let mut memory = FakeMemory::new();
+        let array = 0x8000_0000;
+        let pointer = 0x9000_0000;
+        let slot = 6_017i32;
+        let layout = crate::engine::Ue4Layout {
+            fuobject_item_size: 0x18,
+            fuobject_item_object: 0,
+            uobject_internal_index: 0x20,
+            ..Default::default()
+        };
+        memory.write_u64(array + slot as u64 * 0x18, pointer);
+        memory.write_u32(pointer + 0x20, slot as u32);
+        let objects = GObjects::new(array, 7_000);
+
+        assert_eq!(
+            objects
+                .object_pointer_slot(&memory, pointer, &layout)
+                .unwrap(),
+            slot
+        );
+
+        memory.write_u64(array + slot as u64 * 0x18, pointer + 0x1000);
+        let error = objects
+            .object_pointer_slot(&memory, pointer, &layout)
+            .expect_err("slot mismatch must fail closed");
+        assert!(format!("{error:#}").contains("that slot contains"));
     }
 
     struct NoBatchObjectArrayReads {

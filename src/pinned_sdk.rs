@@ -54,6 +54,38 @@ struct RootLocator {
     companion: Option<CompanionConstraint>,
 }
 
+#[derive(Debug, Clone)]
+struct GNamesAccessorLocator {
+    name: &'static str,
+    pattern: &'static str,
+    max_matches: usize,
+    expected_steps: [(u32, bool); 3],
+}
+
+impl GNamesAccessorLocator {
+    fn resolve(&self, module: &CapturedModule) -> anyhow::Result<u32> {
+        let recipe = crate::pattern_catalog::decode_unique_gnames_accessor_root_recipe(
+            module,
+            self.name,
+            self.pattern,
+            self.max_matches,
+        )?;
+        let observed_steps = recipe
+            .steps
+            .iter()
+            .map(|step| (step.key, step.dereference_after))
+            .collect::<Vec<_>>();
+        if observed_steps.as_slice() != self.expected_steps {
+            anyhow::bail!(
+                "pinned {} accessor root recipe steps differ from the reviewed current-build recipe: observed {observed_steps:?}, expected {:?}",
+                self.name,
+                self.expected_steps,
+            );
+        }
+        Ok(recipe.storage_rva)
+    }
+}
+
 impl RootLocator {
     fn resolve(&self, module: &CapturedModule) -> anyhow::Result<u32> {
         let sites = pattern_match_rvas(module, self.pattern)
@@ -136,7 +168,7 @@ struct CurrentBuild6A59Cc87Definition {
     module: ModuleIdentity,
     sha256: [u8; 32],
     xe_decrypt: RootLocator,
-    gnames: RootLocator,
+    gnames: GNamesAccessorLocator,
     gobjects: RootLocator,
     reflection_setup_site_rva: u32,
     property_offset_shape: PropertyOffsetProgramShape,
@@ -171,14 +203,15 @@ impl CurrentBuild6A59Cc87Definition {
                 instruction_end_offset: 7,
                 companion: None,
             },
-            gnames: RootLocator {
+            gnames: GNamesAccessorLocator {
                 name: "GNames",
                 pattern: GNAMES_AOB,
                 max_matches: 8,
-                instruction_offset: 0x1A,
-                displacement_offset: 3,
-                instruction_end_offset: 7,
-                companion: None,
+                expected_steps: [
+                    (0x483E_CE07, true),
+                    (0x483E_CE5E, true),
+                    (0x483E_CE79, false),
+                ],
             },
             gobjects: RootLocator {
                 name: "GObjects",
@@ -187,11 +220,12 @@ impl CurrentBuild6A59Cc87Definition {
                 instruction_offset: 0x35,
                 displacement_offset: 3,
                 instruction_end_offset: 7,
-                // The preceding `cmp [rip+disp32],0` names the count at array+8.
+                // The preceding `cmp ebx,[rip+disp32]` bounds the decoded
+                // internal index with the count stored at array storage + 8.
                 companion: Some(CompanionConstraint {
-                    instruction_offset: 0x2D,
-                    displacement_offset: 3,
-                    instruction_end_offset: 8,
+                    instruction_offset: 0x25,
+                    displacement_offset: 2,
+                    instruction_end_offset: 6,
                     expected_target_delta: 8,
                 }),
             },
@@ -474,6 +508,7 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
         capture_fixed_object_sample(memory, decrypt, &names, &objects, &bound.layout)?;
     let sanity = run_fixed_sanity_suite(
         memory,
+        &objects,
         &sanity_snapshot,
         &bound.layout,
         bound.uobject_flags_offset,
@@ -560,11 +595,17 @@ fn capture_fixed_object_sample(
     layout: &Ue4Layout,
 ) -> anyhow::Result<ObjectSnapshot> {
     const FIXED_SLOT_LIMIT: usize = 4_096;
+    const REFLECTION_OWNER_LIMIT: usize = 64;
+    const REFLECTION_LINK_LIMIT: usize = 4_096;
+    // Reviewed current-build reflection-only link roles. See
+    // docs/research/tslgame-reflection-name-decoder-research.md.
+    const USTRUCT_PROPERTY_LINK_OFFSET: u64 = 0x58;
+    const UPROPERTY_LINK_NEXT_OFFSET: u64 = 0x80;
 
     let object_read_size = layout
         .uobject_size
         .max(layout.ufield_next.saturating_add(8) as usize);
-    let entries = objects
+    let mut entries = objects
         .sample_item_pointers(
             memory,
             layout.fuobject_item_size,
@@ -605,7 +646,102 @@ fn capture_fixed_object_sample(
                 },
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+
+    let initial = ObjectSnapshot::from_entries(entries.clone());
+    let mut pending = Vec::new();
+    for aggregate in initial
+        .objects
+        .iter()
+        .filter(|object| matches!(initial.class_name(object), Some("Class" | "ScriptStruct")))
+        .take(REFLECTION_OWNER_LIMIT)
+    {
+        for (head_offset, next_offset, label) in [
+            (layout.ustruct_children, layout.ufield_next, "children-link"),
+            (
+                USTRUCT_PROPERTY_LINK_OFFSET,
+                UPROPERTY_LINK_NEXT_OFFSET,
+                "property-link",
+            ),
+        ] {
+            let head = memory
+                .read_u64(
+                    aggregate
+                        .addr
+                        .checked_add(head_offset)
+                        .context("pinned reflection head address overflow")?,
+                )
+                .with_context(|| {
+                    format!(
+                        "read pinned {label} head at aggregate 0x{:016X}",
+                        aggregate.addr
+                    )
+                })?;
+            if head != 0 {
+                pending.push((head, next_offset, label));
+            }
+        }
+    }
+
+    let mut known = initial
+        .objects
+        .iter()
+        .map(|object| object.addr)
+        .collect::<BTreeSet<_>>();
+    let mut visited = BTreeSet::new();
+    while let Some((address, next_offset, label)) = pending.pop() {
+        if !visited.insert((address, next_offset)) {
+            continue;
+        }
+        if visited.len() > REFLECTION_LINK_LIMIT {
+            anyhow::bail!(
+                "pinned reflection link expansion exceeded {REFLECTION_LINK_LIMIT} bounded nodes"
+            );
+        }
+        let slot = objects
+            .object_pointer_slot(memory, address, layout)
+            .with_context(|| {
+                format!(
+                    "pinned fixed-slot sanity {label} node 0x{address:016X} did not close through GObjects"
+                )
+            })?;
+        if known.insert(address) {
+            let raw = memory
+                .read_bytes(address, object_read_size)
+                .with_context(|| format!("read pinned {label} UObject at slot {slot}"))?;
+            let object = objects
+                .parse_object_raw(memory, decrypt, names, address, &raw, layout)
+                .with_context(|| format!("decode pinned {label} UObject at slot {slot}"))?;
+            if object.index != slot {
+                anyhow::bail!(
+                    "decoded pinned {label} UObject internal index {} does not match slot {slot}",
+                    object.index
+                );
+            }
+            entries.push(crate::objects::ObjectWalkEntry {
+                slot,
+                status: ObjectWalkStatus::Accepted,
+                object: Some(object),
+                detail: None,
+            });
+        }
+        let next = memory
+            .read_u64(
+                address
+                    .checked_add(next_offset)
+                    .context("pinned reflection successor address overflow")?,
+            )
+            .with_context(|| format!("read pinned {label} successor at 0x{address:016X}"))?;
+        if next != 0 {
+            let successor_label = if next_offset == layout.ufield_next {
+                "next-link"
+            } else {
+                "property-link successor"
+            };
+            pending.push((next, next_offset, successor_label));
+        }
+    }
+
     Ok(ObjectSnapshot::from_entries(entries))
 }
 
@@ -618,7 +754,8 @@ struct SanitySummary {
 
 fn run_fixed_sanity_suite(
     memory: &impl MemoryReader,
-    objects: &ObjectSnapshot,
+    registry: &GObjects,
+    retained: &ObjectSnapshot,
     layout: &Ue4Layout,
     uobject_flags_offset: u64,
     offset_program: &DecodedPropertyOffsetProgram,
@@ -627,7 +764,7 @@ fn run_fixed_sanity_suite(
     const AGGREGATE_SAMPLES: usize = 8;
     const PROPERTY_SAMPLES: usize = 16;
 
-    for entry in objects.entries.iter().take(OBJECT_SAMPLES) {
+    for entry in retained.entries.iter().take(OBJECT_SAMPLES) {
         if !matches!(
             entry.status,
             ObjectWalkStatus::Accepted | ObjectWalkStatus::VisitedEmpty
@@ -640,7 +777,7 @@ fn run_fixed_sanity_suite(
             );
         }
     }
-    let object_samples = objects
+    let object_samples = retained
         .entries
         .iter()
         .take(OBJECT_SAMPLES)
@@ -650,29 +787,33 @@ fn run_fixed_sanity_suite(
         anyhow::bail!("pinned UObject sanity requires four retained objects");
     }
     for object in &object_samples {
-        if objects.get(object.class_ptr).is_none() {
-            anyhow::bail!(
-                "pinned UObject class-link sanity failed for slot {} at 0x{:016X}",
-                object.index,
-                object.addr
-            );
-        }
-        if object.outer_ptr != 0 && objects.get(object.outer_ptr).is_none() {
-            anyhow::bail!(
-                "pinned UObject outer-link sanity failed for slot {} at 0x{:016X}",
-                object.index,
-                object.addr
-            );
+        registry
+            .object_pointer_slot(memory, object.class_ptr, layout)
+            .with_context(|| {
+                format!(
+                    "pinned UObject class-link sanity failed for slot {} at 0x{:016X}",
+                    object.index, object.addr
+                )
+            })?;
+        if object.outer_ptr != 0 {
+            registry
+                .object_pointer_slot(memory, object.outer_ptr, layout)
+                .with_context(|| {
+                    format!(
+                        "pinned UObject outer-link sanity failed for slot {} at 0x{:016X}",
+                        object.index, object.addr
+                    )
+                })?;
         }
         let _flags = memory
             .read_u32(object.addr + uobject_flags_offset)
             .context("read pinned UObject flags sample")?;
     }
 
-    let aggregates = objects
+    let aggregates = retained
         .objects
         .iter()
-        .filter(|object| matches!(objects.class_name(object), Some("Class" | "ScriptStruct")))
+        .filter(|object| matches!(retained.class_name(object), Some("Class" | "ScriptStruct")))
         .take(AGGREGATE_SAMPLES)
         .collect::<Vec<_>>();
     if aggregates.is_empty() {
@@ -701,20 +842,24 @@ fn run_fixed_sanity_suite(
                 memory.read_u64(aggregate.addr + layout.ustruct_children)?,
             ),
         ] {
-            if link != 0 && objects.get(link).is_none() {
-                anyhow::bail!(
-                    "pinned UStruct {label}-link sanity failed at 0x{:016X}: 0x{link:016X} was not retained",
-                    aggregate.addr
-                );
+            if link != 0 {
+                registry
+                    .object_pointer_slot(memory, link, layout)
+                    .with_context(|| {
+                        format!(
+                            "pinned UStruct {label}-link sanity failed at 0x{:016X}: 0x{link:016X} did not close through GObjects",
+                            aggregate.addr
+                        )
+                    })?;
             }
         }
     }
 
-    let properties = objects
+    let properties = retained
         .objects
         .iter()
         .filter(|object| {
-            objects
+            retained
                 .class_name(object)
                 .is_some_and(|name| name.ends_with("Property"))
         })
@@ -724,17 +869,23 @@ fn run_fixed_sanity_suite(
         anyhow::bail!("pinned reflection sanity found no UObject-backed property sample");
     }
     for property in &properties {
-        let owner = objects.get(property.outer_ptr).with_context(|| {
-            format!(
-                "pinned property outer-link sanity failed at 0x{:016X}",
-                property.addr
-            )
-        })?;
-        if property.field_next != 0 && objects.get(property.field_next).is_none() {
-            anyhow::bail!(
-                "pinned property next-link sanity failed at 0x{:016X}",
-                property.addr
-            );
+        registry
+            .object_pointer_slot(memory, property.outer_ptr, layout)
+            .with_context(|| {
+                format!(
+                    "pinned property outer-link sanity failed at 0x{:016X}",
+                    property.addr
+                )
+            })?;
+        if property.field_next != 0 {
+            registry
+                .object_pointer_slot(memory, property.field_next, layout)
+                .with_context(|| {
+                    format!(
+                        "pinned property next-link sanity failed at 0x{:016X}",
+                        property.addr
+                    )
+                })?;
         }
         let array_dim = memory.read_u32(property.addr + layout.uproperty_array_dim)?;
         let element_size = memory.read_u32(property.addr + layout.uproperty_element_size)?;
@@ -751,7 +902,12 @@ fn run_fixed_sanity_suite(
         let offset = offset_program
             .decode(property.addr, &encoded)
             .context("decode pinned address-selected property offset sample")?;
-        let owner_size = memory.read_u32(owner.addr + layout.ustruct_properties_size)?;
+        let owner_size = memory.read_u32(
+            property
+                .outer_ptr
+                .checked_add(layout.ustruct_properties_size)
+                .context("pinned property owner size address overflow")?,
+        )?;
         let span = array_dim.checked_mul(element_size).with_context(|| {
             format!(
                 "pinned property span overflow at 0x{:016X}: array_dim={array_dim}, element_size=0x{element_size:X}",
@@ -965,20 +1121,22 @@ mod tests {
     }
 
     fn patch_rip(bytes: &mut [u8], section_rva: u32, instruction_offset: usize, target: u32) {
-        patch_rip_with_end(bytes, section_rva, instruction_offset, 7, target);
+        patch_rip_with_end(bytes, section_rva, instruction_offset, 3, 7, target);
     }
 
     fn patch_rip_with_end(
         bytes: &mut [u8],
         section_rva: u32,
         instruction_offset: usize,
+        displacement_offset: usize,
         instruction_end_offset: usize,
         target: u32,
     ) {
         let end =
             i64::from(section_rva) + instruction_offset as i64 + instruction_end_offset as i64;
         let displacement = i32::try_from(i64::from(target) - end).expect("fixture rel32");
-        bytes[instruction_offset + 3..instruction_offset + 7]
+        bytes[instruction_offset + displacement_offset
+            ..instruction_offset + displacement_offset + 4]
             .copy_from_slice(&displacement.to_le_bytes());
     }
 
@@ -994,13 +1152,9 @@ mod tests {
         let mut xe = materialize_pattern(XE_DECRYPT_AOB);
         patch_rip(&mut xe, xe_rva, 0x52, 0x1047_DA28);
 
-        let gnames_rva = 0x0101_0000;
-        let mut gnames = materialize_pattern(GNAMES_AOB);
-        patch_rip(&mut gnames, gnames_rva, 0x1A, 0x1208_2ED0);
-
         let gobjects_rva = 0x0102_0000;
         let mut gobjects = materialize_pattern(GOBJECTS_AOB);
-        patch_rip_with_end(&mut gobjects, gobjects_rva, 0x2D, 8, 0x11DB_ACE8);
+        patch_rip_with_end(&mut gobjects, gobjects_rva, 0x25, 2, 6, 0x11DB_ACE8);
         patch_rip(&mut gobjects, gobjects_rva, 0x35, 0x11DB_ACE0);
 
         CapturedModule {
@@ -1034,9 +1188,25 @@ mod tests {
                     bytes: xe,
                 },
                 ExecutableSection {
-                    name: ".text.gnames".into(),
-                    rva: gnames_rva,
-                    bytes: gnames,
+                    name: ".text.gnames-consumer-rsi".into(),
+                    rva: 0x003A_D995,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_consumer_rsi.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.gnames-consumer-r12".into(),
+                    rva: 0x003A_E33D,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_consumer_r12.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.gnames-accessor".into(),
+                    rva: 0x02AB_85D0,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_accessor.hex"
+                    )),
                 },
                 ExecutableSection {
                     name: ".text.gobjects".into(),
@@ -1406,6 +1576,69 @@ mod tests {
             .resolve(&outside)
             .expect_err("out-of-range extraction must fail");
         assert!(format!("{error:#}").contains("out-of-range"));
+    }
+
+    #[test]
+    fn current_gobjects_consumer_closes_the_array_count_companion() {
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: CURRENT_TIMESTAMP,
+                image_size: CURRENT_IMAGE_SIZE,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text.gobjects-current".into(),
+                rva: 0x0039_811E,
+                bytes: parse_hex(include_str!(
+                    "../tests/fixtures/pinned_sdk/current_gobjects_consumer.hex"
+                )),
+            }],
+            writable_sections: Vec::new(),
+        };
+        let target = CurrentBuild6A59Cc87Definition::reviewed()
+            .gobjects
+            .resolve(&module)
+            .expect("current GObjects consumer must close array storage and adjacent count");
+        assert_eq!(target, 0x11DB_ACE0);
+    }
+
+    #[test]
+    fn current_pinned_gnames_binding_follows_the_accessor_root_recipe() {
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: CURRENT_TIMESTAMP,
+                image_size: CURRENT_IMAGE_SIZE,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".text.gnames-consumer-rsi".into(),
+                    rva: 0x003A_D995,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_consumer_rsi.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.gnames-consumer-r12".into(),
+                    rva: 0x003A_E33D,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_consumer_r12.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.gnames-accessor".into(),
+                    rva: 0x02AB_85D0,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_accessor.hex"
+                    )),
+                },
+            ],
+            writable_sections: Vec::new(),
+        };
+
+        let target = CurrentBuild6A59Cc87Definition::reviewed()
+            .gnames
+            .resolve(&module)
+            .expect("current GNames consumer must close through its bounded accessor");
+        assert_eq!(target, 0x1208_2ED0);
     }
 
     #[test]

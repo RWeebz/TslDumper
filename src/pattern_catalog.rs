@@ -764,6 +764,35 @@ fn decode_gnames_root_recipes(
         .collect()
 }
 
+/// Decode one canonical GNames root recipe from a bounded accessor-consumer
+/// pattern. Identity-gated capture routes use the same closed instruction
+/// grammar as the Pattern Catalog instead of treating the wrapper's keyed
+/// routine slot as the name-pool global.
+pub(crate) fn decode_unique_gnames_accessor_root_recipe(
+    module: &CapturedModule,
+    pattern_family_id: &str,
+    pattern: &str,
+    max_matches: usize,
+) -> anyhow::Result<DecodedGNamesRootRecipe> {
+    let decoded =
+        crate::bootstrap::decode_pattern_candidates(module, pattern_family_id, pattern)
+            .with_context(|| format!("decode {pattern_family_id} GNames accessor consumers"))?;
+    let raw_site_count = usize::try_from(decoded.raw_site_count).unwrap_or(usize::MAX);
+    if raw_site_count == 0 || raw_site_count > max_matches {
+        anyhow::bail!(
+            "{pattern_family_id} GNames accessor locator failed: raw match count {raw_site_count} is outside 1..={max_matches}"
+        );
+    }
+    let recipes = decode_gnames_root_recipes(module, &decoded);
+    if recipes.len() != 1 {
+        anyhow::bail!(
+            "{pattern_family_id} GNames accessor locator decoded {} canonical root recipes from {raw_site_count} raw sites; expected exactly one",
+            recipes.len()
+        );
+    }
+    Ok(recipes.into_iter().next().expect("one checked recipe"))
+}
+
 impl ValidatedPatternCatalog {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         PatternCatalog::load(path)?.validate()
@@ -1033,6 +1062,13 @@ mod tests {
             .collect()
     }
 
+    fn parse_hex_fixture(source: &str) -> Vec<u8> {
+        source
+            .split_ascii_whitespace()
+            .map(|token| u8::from_str_radix(token, 16).expect("fixture byte"))
+            .collect()
+    }
+
     fn write_rel32(bytes: &mut [u8], displacement_offset: usize, target: u32) {
         let instruction_end = displacement_offset + 4;
         let displacement = i64::from(target) - instruction_end as i64;
@@ -1049,6 +1085,80 @@ mod tests {
         write_rel32(bytes, site + 1, accessor_rva);
         write_rel32(bytes, site + 11, 0x340);
         write_rel32(bytes, site + 29, 0x320);
+    }
+
+    #[test]
+    fn current_gnames_consumers_close_the_reviewed_accessor_root_recipe() {
+        let catalog = PatternCatalog::parse_yaml(&format!(
+            r#"
+schema_version: 1
+patterns:
+  - id: current-gnames
+    target: g_names
+    aob: "{VERIFIED_GNAMES_CONSUMER_AOB}"
+    decoder: gnames_unreal_names_accessor_v1
+    max_matches: 8
+"#,
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A59_CC87,
+                image_size: 0x19CE_9000,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".text.gnames-consumer-rsi".into(),
+                    rva: 0x003A_D995,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_consumer_rsi.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.gnames-consumer-r12".into(),
+                    rva: 0x003A_E33D,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_consumer_r12.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.gnames-accessor".into(),
+                    rva: 0x02AB_85D0,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_gnames_accessor.hex"
+                    )),
+                },
+            ],
+            writable_sections: Vec::new(),
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::GNames), 2);
+        assert_eq!(
+            decoded.gnames_root_recipes(),
+            BTreeSet::from([DecodedGNamesRootRecipe {
+                storage_rva: 0x1208_2ED0,
+                steps: vec![
+                    DecodedGNamesXeStep {
+                        key: 0x483E_CE07,
+                        routine_storage_rva: 0x1048_9128,
+                        dereference_after: true,
+                    },
+                    DecodedGNamesXeStep {
+                        key: 0x483E_CE5E,
+                        routine_storage_rva: 0x1048_9128,
+                        dereference_after: true,
+                    },
+                    DecodedGNamesXeStep {
+                        key: 0x483E_CE79,
+                        routine_storage_rva: 0x1048_9128,
+                        dereference_after: false,
+                    },
+                ],
+            }])
+        );
     }
 
     fn write_gnames_root_accessor(

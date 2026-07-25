@@ -440,6 +440,84 @@ The evidence is sufficient to reject the whole-mask decoder and the retained-UOb
 
 The transient process addresses, offsets, keys, and array contents in this note remain current-build fixtures. They must not become policy constants merely because they closed successfully in this session.
 
+## 2026-07-25 build-pinned GObjects companion correction
+
+The first elevated default build-pinned run attached to the same exact module
+identity but failed before registry reads because its `RootLocator` compared the
+array-storage target with the wrong nearby RIP-relative operand. The failure was
+replayed deterministically against the exact reconstructed PE (SHA-256
+`17F13F0B9E100CEC5A02150604FFCC97477C7CBFCDCE606F62BCBD86045D9F20`) and then
+minimized to the current consumer bytes in
+`tests/fixtures/pinned_sdk/current_gobjects_consumer.hex`.
+
+The catalog/pinned AOB remains:
+
+```text
+41 8B 51 20 81 F2 ?? ?? ?? ?? 8B C2 8B DA C1 E8 ??
+25 ?? ?? ?? ?? C1 E2 ?? 0B C2 C1 CB ?? 35 ?? ?? ?? ??
+33 D8 3B 1D ?? ?? ?? ?? 7D ?? 48 83 3D ?? ?? ?? ?? 00
+48 8B 05 ?? ?? ?? ??
+```
+
+Stable opcodes and register flow are fixed. XOR/shift/rotate constants, RIP
+displacements, and the short rejecting branch are wildcarded because they are
+build-varying operands rather than identity. Read-only Cheat Engine scanning
+found exactly one executable-module match at live address `0x7FF7D873811E`
+(RVA `0x39811E`). Ghidra independently decoded the same bytes at the same
+image-relative site.
+
+Both tools agreed on the relevant instructions:
+
+```text
+site + 0x25  3B 1D ........       CMP EBX,[0x7FF7EA15ACE8]
+site + 0x2D  48 83 3D ........ 00 CMP QWORD PTR [0x7FF7E881DA00],0
+site + 0x35  48 8B 05 ........    MOV RAX,[0x7FF7EA15ACE0]
+```
+
+The `+0x25` comparison target is exactly eight bytes after the encrypted array
+storage and directly bounds the decoded UObject internal index. Cheat Engine
+read the adjacent count as `0x37660` (226,912), within the accepted live bound.
+The `+0x2D` target is instead a separate decrypt-storage guard at module RVA
+`0x1047DA00`; treating it as the count produced the observed false delta
+`-0x193D2E0` and was rejected.
+
+The accepted pinned extraction therefore uses the `+0x35` load for array
+storage and the `+0x25` compare with displacement offset two/instruction length
+six for the `array + 8` companion constraint. The Pattern Catalog AOB and its
+closed `g_objects_storage_v1` decoder do not change: semantic mode already
+enumerates all decoded RIP-relative targets and selects the coherent nearby
+array/count pair through live bounds and keyed-array readability. The correction
+is confined to the exact-identity-gated pinned locator plus its replay fixture.
+
+### Bounded reflection-link membership correction
+
+After the locator correction, an elevated pinned run reached GNames metadata
+closure (`1,146,000` elements, `69` chunks) and then rejected the first sampled
+UStruct because its `Children` link, `0x18198D21770`, was absent from the fixed
+first-4,096-slot snapshot. This was a sampling-boundary failure, not a rejected
+layout.
+
+Read-only Cheat Engine evidence closed the child independently. Its raw
+`UObject+0x20` word was `0xE0806404`; the accepted InternalIndex program decoded
+that word to slot `6017`. With the retained array base `0x1819AB60000` and stride
+`0x18`, the corresponding item address is:
+
+```text
+0x1819AB60000 + 6017 * 0x18 = 0x1819AB83418
+```
+
+Cheat Engine read `0x18198D21770` from that exact item, matching the linked
+pointer byte-for-byte. The rejected rule—requiring every link target to be
+present in the first 4,096 retained samples—therefore produced a false negative
+for any valid later slot.
+
+Pinned sanity now validates Class, Outer, Super, Children, and Next links with a
+bounded one-object closure: read the link target's InternalIndex, decode it with
+the reviewed program, require the slot to be in range, and require that exact
+GObjects item to contain the original pointer. This neither expands the sample
+nor starts a second complete walk. A regression covers a valid link at slot
+`6017` plus a same-index/different-pointer rejection.
+
 ## 2026-07-24 implementation update: SDK-first runtime reattachment
 
 The earlier “one deep `LiveCapture` attachment” recommendation is superseded by
@@ -480,3 +558,37 @@ requested but Windows UAC consent was canceled, so live completion of the new
 second phase remains unverified in this session. The earlier live evidence and
 the numbers in this research note remain diagnostics/fixtures, not production
 selection authority.
+
+## 2026-07-25 build-pinned live acceptance
+
+The next elevated build-pinned run showed that the first 4,096 retained object
+slots contained aggregate owners but no UObject-backed property node. Pinned
+sanity therefore now expands only the reviewed reflection links needed to close
+its fixed samples: up to 64 retained aggregate owners, at most 4,096 unique
+links, `UStruct::Children` through `UField::Next` at `+0x30`, and
+`UStruct::PropertyLink` through the property-only successor at `+0x80`. Every
+expanded node must first close through its decoded InternalIndex and exact
+GObjects item. This is bounded sample closure, not a second registry walk.
+
+An elevated PowerShell run against the exact reviewed module identity then
+completed successfully with exit code zero. The final capture summary was:
+
+```text
+names reported/accepted:     1,146,000 / 1,145,547
+objects reported/accepted:     226,912 /   226,912
+object sanity samples:               16
+aggregate sanity samples:             8
+property sanity samples:             16
+reflection omissions:               379
+complete GNames walks:                 1
+complete GObjects walks:               1
+```
+
+The full GObjects walk accounted for all 226,912 slots in about 2.6 seconds.
+The process remained attached through capture, rendering, and transactional
+publication. The ordinary `output` directory was held open by the Ghidra JVM,
+so the successful acceptance run used the fresh sibling `output-pinned` rather
+than weakening the replace-on-success contract or terminating an unrelated
+tool. Publication produced 145 C++ headers containing 5,698 UObject-derived
+class declarations, 3,654 value-struct declarations, and 1,411 enums, plus
+`NamesDump.txt` and `ObjectsDump.txt`.
