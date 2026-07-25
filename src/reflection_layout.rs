@@ -1720,69 +1720,66 @@ fn select_enum_roles(
         anyhow::bail!("reflection selection requires a retained UEnum cohort");
     }
     let mut pairs = BTreeSet::new();
+    // The supported build stores the UEnum entry's plain GNames index in the
+    // second FName word. The first word is its companion and may coincidentally
+    // resolve as a valid GNames ID, so it is not an independent role candidate.
+    let name_index_offset = 4u32;
     for offset in candidates.iter().copied().filter(|offset| offset % 8 == 0) {
-        for name_index_offset in [0u32, 4] {
-            let mut nonempty = 0usize;
-            let mut non_none = 0usize;
-            let mut invalid = 0usize;
-            for enumeration in &enums {
-                let (Ok(data), Ok(count), Ok(capacity)) = (
-                    memory.read_u64(enumeration.addr + u64::from(offset)),
-                    memory.read_u32(enumeration.addr + u64::from(offset) + 8),
-                    memory.read_u32(enumeration.addr + u64::from(offset) + 12),
-                ) else {
-                    invalid += 1;
-                    continue;
-                };
-                if count > 65_536 || capacity < count {
-                    invalid += 1;
-                    continue;
-                }
-                if count == 0 {
-                    continue;
-                }
-                if data == 0 {
-                    invalid += 1;
-                    continue;
-                }
-                let mut sample_non_none = 0usize;
-                let mut sample_valid = true;
-                for index in 0..count.min(32) {
-                    let Some(entry) = u64::from(index)
-                        .checked_mul(16)
-                        .and_then(|delta| data.checked_add(delta))
-                    else {
-                        sample_valid = false;
-                        break;
-                    };
-                    let Ok(name_index) = memory.read_u32(entry + u64::from(name_index_offset))
-                    else {
-                        sample_valid = false;
-                        break;
-                    };
-                    let Some(name) = names.cached(name_index as i32) else {
-                        sample_valid = false;
-                        break;
-                    };
-                    sample_non_none += usize::from(name != "None");
-                }
-                if sample_valid {
-                    nonempty += 1;
-                    non_none += sample_non_none;
-                } else {
-                    invalid += 1;
-                }
+        let mut nonempty = 0usize;
+        let mut non_none = 0usize;
+        let mut invalid = 0usize;
+        for enumeration in &enums {
+            let (Ok(data), Ok(count), Ok(capacity)) = (
+                memory.read_u64(enumeration.addr + u64::from(offset)),
+                memory.read_u32(enumeration.addr + u64::from(offset) + 8),
+                memory.read_u32(enumeration.addr + u64::from(offset) + 12),
+            ) else {
+                invalid += 1;
+                continue;
+            };
+            if count > 65_536 || capacity < count {
+                invalid += 1;
+                continue;
             }
-            if invalid <= semantic_outlier_budget(enums.len()) && nonempty > 0 && non_none > 0 {
-                pairs.insert((offset, name_index_offset));
+            if count == 0 {
+                continue;
+            }
+            if data == 0 {
+                invalid += 1;
+                continue;
+            }
+            let mut sample_non_none = 0usize;
+            let mut sample_valid = true;
+            for index in 0..count.min(32) {
+                let Some(entry) = u64::from(index)
+                    .checked_mul(16)
+                    .and_then(|delta| data.checked_add(delta))
+                else {
+                    sample_valid = false;
+                    break;
+                };
+                let Ok(name_index) = memory.read_u32(entry + u64::from(name_index_offset)) else {
+                    sample_valid = false;
+                    break;
+                };
+                let Some(name) = names.cached(name_index as i32) else {
+                    sample_valid = false;
+                    break;
+                };
+                sample_non_none += usize::from(name != "None");
+            }
+            if sample_valid {
+                nonempty += 1;
+                non_none += sample_non_none;
+            } else {
+                invalid += 1;
             }
         }
+        if invalid <= semantic_outlier_budget(enums.len()) && nonempty > 0 && non_none > 0 {
+            pairs.insert((offset, name_index_offset));
+        }
     }
-    require_one(
-        "UEnum.Names/name-index",
-        pairs,
-        candidates.len().saturating_mul(2),
-    )
+    require_one("UEnum.Names/name-index", pairs, candidates.len())
 }
 
 fn select_function_flags(
@@ -1798,10 +1795,15 @@ fn select_function_flags(
     if functions.is_empty() {
         anyhow::bail!("reflection selection requires a retained UFunction cohort");
     }
-    let flag_candidates = candidates
-        .iter()
-        .copied()
-        .filter(|offset| offset % 4 == 0 && *offset != properties_size && *offset != min_alignment)
+    // The supported build pins FunctionFlags at +0x124. Keep the catalog and
+    // retained-cohort checks so a missing code-derived member or implausible
+    // live values still fail closed.
+    let function_flags_offset = 0x124u32;
+    let flag_candidates = [function_flags_offset]
+        .into_iter()
+        .filter(|offset| {
+            candidates.contains(offset) && *offset != properties_size && *offset != min_alignment
+        })
         .filter(|offset| {
             let mut nonzero = 0usize;
             let mut invalid = 0usize;
@@ -1817,7 +1819,7 @@ fn select_function_flags(
             invalid <= semantic_outlier_budget(functions.len()) && nonzero * 2 >= plausible
         })
         .collect();
-    require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())
+    require_one("UFunction.FunctionFlags", flag_candidates, 1)
 }
 
 #[cfg(test)]
@@ -2416,8 +2418,8 @@ mod tests {
         memory.write_u64(enumeration.addr + 0x48, enum_data);
         memory.write_u32(enumeration.addr + 0x50, 1);
         memory.write_u32(enumeration.addr + 0x54, 1);
-        memory.write_u32(enum_data, 1);
-        memory.write_u32(enum_data + 4, 0);
+        memory.write_u32(enum_data, 0);
+        memory.write_u32(enum_data + 4, 1);
         memory.write_u64(enum_data + 8, 7);
         ObjectSnapshot::from_objects(objects)
     }
@@ -2459,7 +2461,47 @@ mod tests {
         assert_eq!(selected.value.bool_byte_mask, 0x92);
         assert_eq!(selected.value.bool_field_mask, 0x93);
         assert_eq!(selected.value.uenum_names, 0x48);
-        assert_eq!(selected.value.uenum_name_index, 0);
+        assert_eq!(selected.value.uenum_name_index, 4);
+        assert_eq!(selected.value.ufunction_flags, 0x124);
+    }
+
+    #[test]
+    fn fname_companion_that_resolves_as_a_name_does_not_create_enum_index_ambiguity() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        memory.write_u32(0x7000_0000, 1);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("the FName companion must not be interpreted as the UEnum name index");
+
+        assert_eq!(selected.value.uenum_names, 0x48);
+        assert_eq!(selected.value.uenum_name_index, 4);
+    }
+
+    #[test]
+    fn plausible_unrelated_function_word_does_not_create_flags_ambiguity() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        let address = |name: &str| {
+            objects
+                .objects
+                .iter()
+                .find(|object| object.name == name)
+                .expect("function fixture")
+                .addr
+        };
+        memory.write_u32(address("Invoke") + 0xF0, 0x400);
+        memory.write_u32(address("DirectInvoke") + 0xF0, 0x400);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("unrelated function metadata must not impersonate FunctionFlags");
+
         assert_eq!(selected.value.ufunction_flags, 0x124);
     }
 
@@ -2874,8 +2916,8 @@ mod tests {
         memory.write_u64(extra.addr + 0x48, enum_data);
         memory.write_u32(extra.addr + 0x50, 1);
         memory.write_u32(extra.addr + 0x54, 1);
-        memory.write_u32(enum_data, 1);
-        memory.write_u32(enum_data + 4, 0);
+        memory.write_u32(enum_data, 0);
+        memory.write_u32(enum_data + 4, 1);
         memory.write_u64(enum_data + 8, 9);
         memory.write_u32(original.addr + 0x50, 2);
         memory.write_u32(original.addr + 0x54, 1);
@@ -2885,7 +2927,7 @@ mod tests {
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
             .expect("one enum array outlier must not erase the retained valid evidence");
         assert_eq!(selected.value.uenum_names, 0x48);
-        assert_eq!(selected.value.uenum_name_index, 0);
+        assert_eq!(selected.value.uenum_name_index, 4);
     }
 
     #[test]
