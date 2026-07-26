@@ -1,0 +1,460 @@
+<title>PUBG DMA — Full Offset Tree</title>
+<style>
+:root {
+  --bg:       #07090C;
+  --panel:    #0D1117;
+  --border:   #1A2332;
+  --border2:  #243044;
+  --text:     #C9D6E3;
+  --muted:    #4A6278;
+  --dim:      #2A3D52;
+
+  --xe:       #F5A623;
+  --ci:       #FF6B35;
+  --ptr:      #00D4B8;
+  --arr:      #7B8FFF;
+  --out:      #4DDB6B;
+  --root:     #00D4B8;
+
+  --line:     #1E3048;
+  --line-xe:  rgba(245,166,35,0.25);
+  --line-out: rgba(77,219,107,0.25);
+}
+@media(prefers-color-scheme:light){:root{
+  --bg:#EEF2F7;--panel:#FFFFFF;--border:#D0DCE8;--border2:#B0C4D8;
+  --text:#1A2535;--muted:#7A92A8;--dim:#C0CEDB;--line:#D8E4EE;
+  --line-xe:rgba(200,120,0,0.15);--line-out:rgba(30,160,80,0.15);
+}}
+:root[data-theme="dark"]{--bg:#07090C;--panel:#0D1117;--border:#1A2332;--border2:#243044;--text:#C9D6E3;--muted:#4A6278;--dim:#2A3D52;--line:#1E3048;}
+:root[data-theme="light"]{--bg:#EEF2F7;--panel:#FFFFFF;--border:#D0DCE8;--border2:#B0C4D8;--text:#1A2535;--muted:#7A92A8;--dim:#C0CEDB;--line:#D8E4EE;}
+
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+html,body{height:100%;}
+body{
+  background:var(--bg);
+  color:var(--text);
+  font-family:'Courier New',Courier,monospace;
+  font-size:12.5px;
+  line-height:1.45;
+  padding:24px 20px 60px;
+}
+
+header{
+  margin-bottom:28px;
+  padding-bottom:16px;
+  border-bottom:1px solid var(--border);
+  display:flex;
+  align-items:baseline;
+  gap:20px;
+  flex-wrap:wrap;
+}
+header h1{
+  font-family:system-ui,sans-serif;
+  font-size:18px;
+  font-weight:700;
+  letter-spacing:-0.01em;
+  color:var(--text);
+}
+header h1 em{color:var(--ptr);font-style:normal;}
+.legend{
+  display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-left:auto;
+}
+.li{display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--muted);font-family:system-ui,sans-serif;}
+.li-dot{width:9px;height:9px;border-radius:2px;flex-shrink:0;}
+
+.controls{margin-bottom:16px;display:flex;gap:10px;}
+button{
+  background:var(--panel);border:1px solid var(--border2);
+  color:var(--muted);font-family:'Courier New',monospace;font-size:11px;
+  padding:4px 12px;border-radius:3px;cursor:pointer;transition:color .15s,border-color .15s;
+}
+button:hover{color:var(--text);border-color:var(--ptr);}
+
+/* TREE */
+.tree{padding-left:0;}
+ul{list-style:none;padding-left:0;margin:0;}
+li{position:relative;padding-left:0;}
+
+/* the connector lines */
+.tree-children{
+  margin-left:18px;
+  padding-left:12px;
+  border-left:1px solid var(--line);
+}
+.tree-children.xe-line{border-left-color:rgba(245,166,35,0.3);}
+.tree-children.out-line{border-left-color:rgba(77,219,107,0.25);}
+
+.node{
+  display:flex;align-items:flex-start;gap:0;
+  margin:1px 0;
+  cursor:pointer;
+  user-select:none;
+}
+.node:hover .node-inner{border-color:var(--border2);}
+
+.toggle{
+  flex-shrink:0;width:16px;height:20px;
+  display:flex;align-items:center;justify-content:center;
+  color:var(--dim);font-size:9px;
+  transition:transform .15s;
+  margin-top:2px;
+}
+.toggle.open{transform:rotate(90deg);}
+.toggle.leaf{color:transparent;cursor:default;}
+
+.node-inner{
+  flex:1;
+  display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;
+  padding:3px 8px 3px 6px;
+  border:1px solid transparent;
+  border-radius:3px;
+  transition:background .1s,border-color .15s;
+}
+.node:hover .node-inner{background:color-mix(in srgb,var(--ptr) 4%,var(--panel));}
+
+/* badges */
+.badge{
+  font-size:9.5px;font-weight:700;
+  padding:1px 5px;border-radius:2px;
+  letter-spacing:0.05em;flex-shrink:0;
+  margin-top:1px;
+}
+.b-xe{background:rgba(245,166,35,0.12);color:var(--xe);border:1px solid rgba(245,166,35,0.25);}
+.b-ci{background:rgba(255,107,53,0.12);color:var(--ci);border:1px solid rgba(255,107,53,0.25);}
+.b-arr{background:rgba(123,143,255,0.1);color:var(--arr);border:1px solid rgba(123,143,255,0.2);}
+.b-out{background:rgba(77,219,107,0.08);color:var(--out);border:1px solid rgba(77,219,107,0.2);}
+.b-root{background:rgba(0,212,184,0.1);color:var(--root);border:1px solid rgba(0,212,184,0.25);}
+
+/* text parts */
+.n-offset{color:var(--ptr);font-weight:700;}
+.n-name{color:var(--text);}
+.n-type{color:var(--muted);font-size:11px;}
+.n-name.xe{color:var(--xe);}
+.n-name.ci{color:var(--ci);}
+.n-name.out{color:var(--out);}
+.n-name.root{color:var(--root);}
+
+/* collapsed children */
+.tree-children.hidden{display:none;}
+</style>
+
+<header>
+  <h1>PUBG DMA · <em>Full Offset Tree</em></h1>
+  <div class="legend">
+    <div class="li"><div class="li-dot" style="background:var(--root)"></div>Root / Entry</div>
+    <div class="li"><div class="li-dot" style="background:var(--xe)"></div>Decrypt::Xe</div>
+    <div class="li"><div class="li-dot" style="background:var(--ci)"></div>Decrypt::CIndex</div>
+    <div class="li"><div class="li-dot" style="background:var(--arr)"></div>TArray / ptr[]</div>
+    <div class="li"><div class="li-dot" style="background:var(--out)"></div>Final Value</div>
+  </div>
+</header>
+
+<div class="controls">
+  <button onclick="expandAll()">▶ Expand All</button>
+  <button onclick="collapseAll()">◀ Collapse All</button>
+</div>
+
+<div class="tree" id="tree"></div>
+
+<script>
+// Tree data structure
+// { name, offset, type, badge, children, lineClass }
+// badge: 'xe' | 'ci' | 'arr' | 'out' | 'root'
+const TREE = {
+  name:'GameBase', badge:'root', type:'process base address',
+  children:[
+    {
+      name:'UWorld', offset:'["UWorld"]', badge:'xe', type:'UWorld*',
+      children:[
+        {
+          name:'GameInstance', offset:'["GameInstance"]', badge:'xe', type:'UGameInstance*',
+          children:[{
+            name:'LocalPlayer', offset:'["LocalPlayer"] → ptr → Xe', badge:'xe', type:'ULocalPlayer*',
+            children:[{
+              name:'PlayerController', offset:'["PlayerController"]', badge:'xe', type:'APlayerController*',
+              children:[
+                {
+                  name:'AcknowledgedPawn', offset:'["AcknowledgedPawn"]', badge:'xe', type:'APawn* (LocalPawn)',
+                  children:[
+                    {name:'Mesh', offset:'["Mesh"]', type:'USkeletalMeshComponent*', children:[
+                      {name:'ComponentToWorld', offset:'["ComponentToWorld"]', badge:'out', type:'FTransform (position)'},
+                      {name:'ComponentLocation', offset:'["ComponentLocation"]', badge:'out', type:'FVector'},
+                      {name:'AnimScriptInstance', offset:'["AnimScriptInstance"]', type:'UAnimInstance*', children:[
+                        {name:'PreEvalPawnState', offset:'["PreEvalPawnState"]', type:'FPawnState', children:[
+                          {name:'AimOffsets', offset:'["AimOffsets"]', badge:'out', type:'FVector2D'},
+                          {name:'bIsScoping_CP', offset:'["bIsScoping_CP"]', badge:'out', type:'bool'},
+                          {name:'bIsReloading_CP', offset:'["bIsReloading_CP"]', badge:'out', type:'bool'},
+                          {name:'ControlRotation_CP', offset:'["ControlRotation_CP"]', badge:'out', type:'FRotator'},
+                          {name:'RecoilADSRotation_CP', offset:'["RecoilADSRotation_CP"]', badge:'out', type:'FRotator'},
+                          {name:'LeanLeftAlpha_CP', offset:'["LeanLeftAlpha_CP"]', badge:'out', type:'float'},
+                          {name:'LeanRightAlpha_CP', offset:'["LeanRightAlpha_CP"]', badge:'out', type:'float'},
+                        ]}
+                      ]},
+                      {name:'Eyes', offset:'["Eyes"]', badge:'out', type:'FVector (eye pos)'},
+                      {name:'StaticSockets', offset:'["StaticSockets"]', type:'TArray', children:[
+                        {name:'StaticSocketName', offset:'["StaticSocketName"]', badge:'out', type:'FName'},
+                        {name:'StaticRelativeLocation', offset:'["StaticRelativeLocation"]', badge:'out', type:'FVector'},
+                        {name:'StaticRelativeRotation', offset:'["StaticRelativeRotation"]', badge:'out', type:'FRotator'},
+                      ]},
+                    ]},
+                    {name:'RootComponent', offset:'["RootComponent"] → Xe', badge:'xe', type:'USceneComponent*', children:[
+                      {name:'ComponentLocation', offset:'["ComponentLocation"]', badge:'out', type:'FVector (world pos)'},
+                    ]},
+                    {name:'CharacterMovement', offset:'["CharacterMovement"]', type:'UCharacterMovementComponent*', children:[
+                      {name:'LastUpdateVelocity', offset:'["LastUpdateVelocity"]', badge:'out', type:'FVector'},
+                    ]},
+                    {name:'Health (base)', offset:'["Health"]', type:'encrypted health struct', children:[
+                      {name:'bEncryptedHealth', offset:'Health + 0x15', badge:'out', type:'byte flag'},
+                      {name:'EncryptedHealthOffset', offset:'Health + 0x14', type:'byte', children:[
+                        {name:'DecryptedHealthOffset', offset:'Health + 0x10 → XOR keys[0..15]', badge:'ci', type:'float* → HP value', children:[
+                          {name:'HP float', offset:'*ptr', badge:'out', type:'float 0.0–100.0'},
+                        ]},
+                      ]},
+                    ]},
+                    {name:'GroggyHealth', offset:'["GroggyHealth"]', badge:'out', type:'float'},
+                    {name:'WeaponProcessor', offset:'["WeaponProcessor"]', type:'UWeaponProcessorComponent*', children:[
+                      {name:'CurrentWeaponIndex', offset:'["CurrentWeaponIndex"]', type:'int', badge:'out'},
+                      {name:'EquippedWeapons', offset:'["EquippedWeapons"][idx]', badge:'arr', type:'AWeapon*', children:[
+                        {name:'WeaponTrajectoryData', offset:'["WeaponTrajectoryData"]', type:'FWeaponTrajectoryData', children:[
+                          {name:'TrajectoryGravityZ', offset:'["TrajectoryGravityZ"]', badge:'out', type:'float'},
+                          {name:'TrajectoryConfig', offset:'["TrajectoryConfig"]', type:'FTrajectoryConfig', children:[
+                            {name:'BallisticCurve', offset:'["BallisticCurve"]', type:'FRichCurve', children:[
+                              {name:'FloatCurves', offset:'["FloatCurves"]', type:'TArray', children:[
+                                {name:'Keys', offset:'["Keys"]', badge:'arr', type:'FRichCurveKey[]', children:[
+                                  {name:'Time / Value', offset:'.Time / .Value', badge:'out', type:'float'},
+                                ]},
+                              ]},
+                            ]},
+                          ]},
+                        ]},
+                        {name:'CurrentAmmoData', offset:'["CurrentAmmoData"]', badge:'out', type:'FAmmoData'},
+                        {name:'AttachedItems', offset:'["AttachedItems"]', badge:'arr', type:'TArray<UItem*>', children:[
+                          {name:'WeaponAttachmentData', offset:'["WeaponAttachmentData"]', type:'FWeaponAttachment', children:[
+                            {name:'ItemID', offset:'["ItemID"]', badge:'out', type:'int'},
+                          ]},
+                        ]},
+                        {name:'Mesh3P', offset:'["Mesh3P"]', type:'USkeletalMeshComponent*', children:[
+                          {name:'FiringAttachPoint', offset:'["FiringAttachPoint"]', badge:'out', type:'FName (socket)'},
+                        ]},
+                      ]},
+                    ]},
+                    {name:'PlayerState', offset:'["PlayerState"]', type:'APlayerState*', children:[
+                      {name:'CharacterName', offset:'["CharacterName"]', badge:'out', type:'FText → string'},
+                      {name:'LastTeamNum', offset:'["LastTeamNum"]', badge:'out', type:'int'},
+                      {name:'SpectatedCount', offset:'["SpectatedCount"]', badge:'out', type:'int'},
+                      {name:'CharacterState', offset:'["CharacterState"]', badge:'out', type:'ECharacterState'},
+                    ]},
+                    {name:'VehicleRiderComponent', offset:'["VehicleRiderComponent"]', type:'UVehicleRiderComponent*', children:[
+                      {name:'SeatIndex', offset:'["SeatIndex"]', badge:'out', type:'int'},
+                      {name:'LastVehiclePawn', offset:'["LastVehiclePawn"]', badge:'out', type:'AVehiclePawn*'},
+                    ]},
+                    {name:'ReplicatedMovement', offset:'["ReplicatedMovement"]', badge:'out', type:'FRepMovement'},
+                  ]
+                },
+                {
+                  name:'PlayerCameraManager', offset:'["PlayerCameraManager"]', type:'APlayerCameraManager*',
+                  children:[
+                    {name:'ViewTarget', offset:'["ViewTarget"]', badge:'out', type:'AActor* (spectate target)'},
+                    {name:'CameraCacheLocation', offset:'["CameraCacheLocation"]', badge:'out', type:'FVector'},
+                    {name:'CameraCacheRotation', offset:'["CameraCacheRotation"]', badge:'out', type:'FRotator'},
+                    {name:'CameraCacheFOV', offset:'["CameraCacheFOV"]', badge:'out', type:'float'},
+                  ]
+                },
+                {name:'PlayerInput', offset:'["PlayerInput"]', type:'UPlayerInput*', children:[
+                  {name:'InputAxisProperties', offset:'["InputAxisProperties"]', badge:'out', type:'TArray<FInputAxisKeyMapping>'},
+                  {name:'InputYawScale', offset:'["InputYawScale"]', badge:'out', type:'float'},
+                  {name:'MouseX', offset:'["MouseX"]', badge:'out', type:'float'},
+                  {name:'MouseY', offset:'["MouseY"]', badge:'out', type:'float'},
+                ]},
+                {name:'MyHUD', offset:'["MyHUD"]', badge:'out', type:'AHUD*'},
+                {name:'bShowMouseCursor', offset:'["bShowMouseCursor"]', badge:'out', type:'byte (0x25 = true)'},
+                {name:'AntiCheatCharacterSyncManager', offset:'["AntiCheatCharacterSyncManager"]', type:'UObject*', children:[
+                  {name:'DormantCharacterClientList', offset:'["DormantCharacterClientList"]', badge:'arr', type:'TArray<APawn*> (fog players)'},
+                ]},
+              ]
+            }]
+          }]
+        },
+        {
+          name:'GameState', offset:'["GameState"]', badge:'xe', type:'AGameState*',
+          children:[
+            {name:'PlayerArray', offset:'["PlayerArray"]', badge:'arr', type:'TArray<APlayerState*>', children:[
+              {name:'pPlayerInfo [i]', offset:'array element', type:'APlayerState*', children:[
+                {name:'PlayerName', offset:'["PlayerName"]', type:'FText ptr', children:[
+                  {name:'name string', offset:'→ FText.buffer', badge:'out', type:'wchar_t* → string'},
+                ]},
+                {name:'TeamNumber', offset:'["TeamNumber"]', badge:'out', type:'int (−100000 if >100k)'},
+                {name:'AccountId', offset:'["AccountId"]', badge:'out', type:'FText → string'},
+                {name:'SquadMemberIndex', offset:'["SquadMemberIndex"]', badge:'out', type:'int'},
+                {name:'PartnerLevel', offset:'["PartnerLevel"]', badge:'out', type:'EPartnerLevel'},
+                {name:'SurvivalTier', offset:'["SurvivalTier"]', badge:'out', type:'int'},
+                {name:'SurvivalLevel', offset:'["SurvivalLevel"]', badge:'out', type:'int'},
+                {name:'PlayerStatistics', offset:'["PlayerStatistics"]', badge:'out', type:'int (kill count)'},
+                {name:'DamageDealtOnEnemy', offset:'["DamageDealtOnEnemy"]', badge:'out', type:'float'},
+                {name:'CharacterClanInfo', offset:'["CharacterClanInfo"] + 0x20', type:'FText ptr', children:[
+                  {name:'ClanName', offset:'→ FText.buffer', badge:'out', type:'wchar_t* → string'},
+                ]},
+              ]}
+            ]},
+            {name:'SafetyZoneRadius', offset:'["SafetyZoneRadius"]', badge:'out', type:'float'},
+            {name:'SafetyZonePosition', offset:'["SafetyZonePosition"]', badge:'out', type:'FVector'},
+            {name:'BlueZoneRadius', offset:'["BlueZoneRadius"]', badge:'out', type:'float'},
+            {name:'BlueZonePosition', offset:'["BlueZonePosition"]', badge:'out', type:'FVector'},
+            {name:'TimeSeconds', offset:'["TimeSeconds"]', badge:'out', type:'float'},
+            {name:'WorldToMap', offset:'["WorldToMap"]', badge:'out', type:'FTransform'},
+          ]
+        },
+        {
+          name:'CurrentLevel', offset:'["CurrentLevel"]', badge:'xe', type:'ULevel*',
+          children:[{
+            name:'ActorArray', offset:'["Actors"]', badge:'arr', type:'TArray<AActor*>',
+            children:[{
+              name:'Actor [i]', offset:'array element', type:'AActor*',
+              children:[
+                {name:'ObjID (raw)', offset:'["ObjID"]', badge:'ci', type:'int → Decrypt::CIndex', children:[
+                  {name:'EntityType', offset:'GNames lookup', badge:'out', type:'Player/Vehicle/Item/AI/…'},
+                ]},
+                {name:'─── if Vehicle ───', type:'', children:[
+                  {name:'RootComponent', offset:'["RootComponent"] → Xe', badge:'xe', type:'USceneComponent*', children:[
+                    {name:'ComponentLocation', offset:'["ComponentLocation"]', badge:'out', type:'FVector (location)'},
+                  ]},
+                  {name:'VehicleMovement', offset:'["VehicleMovement"]', type:'UVehicleMovementComponent*', children:[
+                    {name:'Wheels', offset:'["Wheels"]', badge:'arr', type:'TArray<UVehicleWheel*>', children:[
+                      {name:'Wheel [i]', offset:'ptr[i]', type:'UVehicleWheel*', children:[
+                        {name:'WheelLocation', offset:'["WheelLocation"]', badge:'out', type:'FVector'},
+                        {name:'DampingRate', offset:'["DampingRate"]', badge:'out', type:'float (flat >2.0)'},
+                        {name:'ShapeRadius', offset:'["ShapeRadius"]', badge:'out', type:'float'},
+                      ]},
+                    ]},
+                  ]},
+                ]},
+                {name:'─── if DroppedItem ───', type:'', children:[
+                  {name:'DroppedItem', offset:'["DroppedItem"] → Xe', badge:'xe', type:'UItem*', children:[
+                    {name:'ItemTable', offset:'["ItemTable"]', type:'UDataTable row', children:[
+                      {name:'ItemID', offset:'["ItemID"]', badge:'out', type:'int → entity lookup'},
+                    ]},
+                  ]},
+                  {name:'RootComponent', offset:'["RootComponent"] → Xe', badge:'xe', type:'USceneComponent*', children:[
+                    {name:'ComponentLocation', offset:'["ComponentLocation"]', badge:'out', type:'FVector'},
+                  ]},
+                ]},
+                {name:'─── if DroppedItemGroup ───', type:'', children:[
+                  {name:'DroppedItemGroup', offset:'["DroppedItemGroup"]', badge:'arr', type:'TArray (item group)', children:[
+                    {name:'pItemGroupComponent [i]', offset:'base + i×0x10', type:'component ptr', children:[
+                      {name:'DroppedItemGroupUItem', offset:'["DroppedItemGroupUItem"]', type:'UItem*', children:[
+                        {name:'ItemTable', offset:'["ItemTable"]', type:'UDataTable row', children:[
+                          {name:'ItemID', offset:'["ItemID"]', badge:'out', type:'int'},
+                        ]},
+                      ]},
+                    ]},
+                  ]},
+                ]},
+                {name:'─── if AirDrop / DeadBox ───', type:'', children:[
+                  {name:'ItemPackageItems', offset:'["ItemPackageItems"]', badge:'arr', type:'TArray<UItem*>', children:[
+                    {name:'ItemTable', offset:'["ItemTable"]', type:'UDataTable row', children:[
+                      {name:'ItemID', offset:'["ItemID"]', badge:'out', type:'int'},
+                    ]},
+                  ]},
+                  {name:'TimeTillExplosion', offset:'["TimeTillExplosion"]', badge:'out', type:'float'},
+                  {name:'ExplodeState', offset:'["ExplodeState"]', badge:'out', type:'byte'},
+                ]},
+              ]
+            }]
+          }]
+        },
+      ]
+    },
+    {
+      name:'GNamesPtr', offset:'["GNamesPtr"]', type:'TNameEntryArray** (ptr to ptr)',
+      children:[{
+        name:'GNames base', offset:'["GNames"]', type:'TNameEntryArray*',
+        children:[{
+          name:'ChunkSize', offset:'["ChunkSize"]', type:'int',
+          children:[{
+            name:'chunks[chunk][slot]', offset:'ptr arithmetic', badge:'arr', type:'FNameEntry*',
+            children:[{
+              name:'NameIndex (encrypted)', offset:'entry header', badge:'ci', type:'uint32 raw',
+              children:[
+                {name:'DecryptNameIndexRor', offset:'["DecryptNameIndexRor"]', badge:'out', type:'rotate amount'},
+                {name:'DecryptNameIndexXorKey1', offset:'["DecryptNameIndexXorKey1"]', badge:'out', type:'uint32'},
+                {name:'DecryptNameIndexXorKey2', offset:'["DecryptNameIndexXorKey2"]', badge:'out', type:'uint32'},
+                {name:'FName string', offset:'→ decoded name', badge:'out', type:'e.g. "TslCharacter_C"'},
+              ]
+            }]
+          }]
+        }]
+      }]
+    },
+  ]
+};
+
+function makeBadge(b){
+  if(!b) return '';
+  const labels={xe:'XE',ci:'CI',arr:'[]',out:'→',root:'★'};
+  return `<span class="badge b-${b}">${labels[b]||b}</span>`;
+}
+function nameClass(b){ return b||''; }
+
+function buildNode(node, depth=0){
+  const hasChildren = node.children && node.children.length > 0;
+  const isLeaf = !hasChildren;
+  const openByDefault = depth < 2;
+
+  const li = document.createElement('li');
+
+  const nodeDiv = document.createElement('div');
+  nodeDiv.className = 'node';
+
+  const toggle = document.createElement('span');
+  toggle.className = 'toggle' + (isLeaf ? ' leaf' : (openByDefault ? ' open' : ''));
+  toggle.textContent = isLeaf ? '·' : '▶';
+  nodeDiv.appendChild(toggle);
+
+  const inner = document.createElement('div');
+  inner.className = 'node-inner';
+
+  if(node.badge) inner.insertAdjacentHTML('beforeend', makeBadge(node.badge));
+  if(node.offset) inner.insertAdjacentHTML('beforeend', `<span class="n-offset">${escHtml(node.offset)}</span>`);
+  inner.insertAdjacentHTML('beforeend', `<span class="n-name ${nameClass(node.badge)}">${escHtml(node.name)}</span>`);
+  if(node.type) inner.insertAdjacentHTML('beforeend', `<span class="n-type">${escHtml(node.type)}</span>`);
+
+  nodeDiv.appendChild(inner);
+  li.appendChild(nodeDiv);
+
+  if(hasChildren){
+    const lineClass = node.badge==='xe'?'xe-line':node.badge==='out'?'out-line':'';
+    const ul = document.createElement('ul');
+    ul.className = `tree-children ${lineClass}${openByDefault?'':' hidden'}`;
+
+    node.children.forEach(child => ul.appendChild(buildNode(child, depth+1)));
+    li.appendChild(ul);
+
+    nodeDiv.addEventListener('click', ()=>{
+      const open = !ul.classList.contains('hidden');
+      ul.classList.toggle('hidden', open);
+      toggle.classList.toggle('open', !open);
+    });
+  }
+
+  return li;
+}
+
+function escHtml(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+const treeEl = document.getElementById('tree');
+const root = document.createElement('ul');
+root.appendChild(buildNode(TREE, 0));
+treeEl.appendChild(root);
+
+function expandAll(){
+  document.querySelectorAll('.tree-children').forEach(el=>el.classList.remove('hidden'));
+  document.querySelectorAll('.toggle:not(.leaf)').forEach(el=>el.classList.add('open'));
+}
+function collapseAll(){
+  document.querySelectorAll('.tree-children').forEach(el=>el.classList.add('hidden'));
+  document.querySelectorAll('.toggle:not(.leaf)').forEach(el=>el.classList.remove('open'));
+  // keep root open
+  const root = document.querySelector('.tree > ul > li > ul');
+  if(root){ root.classList.remove('hidden'); document.querySelector('.tree > ul > li .toggle').classList.add('open'); }
+}
+</script>

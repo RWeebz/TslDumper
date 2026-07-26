@@ -164,6 +164,17 @@ from current-invocation semantic evidence before they can participate in
 bootstrap. A known prologue, RVA, key, or copied routine is only a test/debug
 oracle.
 
+### XeDecrypt RVA
+
+The single module-relative routine-pointer storage RVA emitted for a uniquely
+accepted XeDecrypt family after equivalent aliases have been canonicalized.
+Consumers read a `u64` at `module_base + XENUINE_DECRYPT` to obtain the current
+callable routine pointer; the constant is not the callable code-entry RVA.
+Match order and the other contributing aliases remain evidence, not consumer
+outputs.
+
+_Avoid_: primary match, first XeDecrypt, last XeDecrypt.
+
 ### GNames
 
 The target's live name registry. Bootstrap must discover enough of its storage,
@@ -175,12 +186,34 @@ and the TslDumper behavioral reference use a chunked `TNameEntryArray` of
 target with a true pool layout requires a separate registry-layout adapter and
 its own live invariants.
 
+### GNames Root Recipe
+
+The detached ordered traversal from module storage to the accepted live GNames
+registry, including each Raw or Xe transformation and dereference. Its roles are
+ordered outer storage, zero or more intermediate storage links, inner storage,
+then the ephemeral live root; an intermediate module cell or pointer is not by
+itself the GNames Root Recipe. The Core Offset Catalog publishes this typed
+recipe directly as `GNAMES`; it does not publish scalar `GNAMES_PTR_READ` or
+`GNAMES_INNER_STORAGE` compatibility aliases. Absolute live roots remain
+ephemeral and are never generated.
+
+_Avoid_: GNames offset, GNames pointer.
+
 ### GObjects
 
 The target's live object registry. Bootstrap must discover its storage and item
 layout together with the core UObject layout needed to prove slot/index
 agreement, FName resolution, class closure, and valid outer chains before the
 one complete GObjects Walk.
+
+### GObjects Registry Recipe
+
+The detached facts required to locate and walk GObjects, including storage,
+pointer decoding, count relation, item stride, and the UObject pointer's item
+location. A GObjects storage RVA alone is not a complete registry recipe. The
+Core Offset Catalog publishes this typed recipe directly as `GOBJECTS`.
+
+_Avoid_: GObjects offset, object-array pointer.
 
 ### GObjects Walk
 
@@ -195,6 +228,182 @@ World identified through the retained Object Snapshot. GWorld discovery is
 Runtime Semantic Discovery. The selected absolute World pointer is ephemeral;
 only an admissible storage-relative result and typed evidence may enter detached
 artifacts.
+
+### First-Milestone Runtime Path
+
+The minimal generated live traversal contract from GWorld to the current World
+and its actor collection, and from that World through GameInstance, LocalPlayers,
+and PlayerController. Component transforms, velocity, skeletal storage, and
+trajectory configuration are outside this milestone.
+
+_Avoid_: core offsets, essential offsets, runtime offsets “etc.”
+
+### Actor Container
+
+The live native container reached from a Level and holding one or more Actor
+Array headers. It is not assumed to be a UObject or a GObjects member.
+
+_Avoid_: Actors Array, Level Actors.
+
+### Actor Array
+
+A bounded array layout inside an Actor Container whose non-null elements resolve
+to exact retained Actor identities. It is distinct from the Level member that
+points to the Actor Container.
+
+Runtime enrichment accepts this path only when the array data is non-null and
+readable, `0 < count <= capacity` within the configured safety bound, and at
+least one non-null element resolves through the retained Object Snapshot to an
+`AActor`-derived UObject. Array-shaped memory or an empty array is not sufficient
+authority.
+
+_Avoid_: Actor Container, Level Actors.
+
+### LocalPlayers Array
+
+The bounded array on a live GameInstance whose elements resolve to exact
+LocalPlayer identities and continue to PlayerController. Its field offset is
+not a singular LocalPlayer pointer; the detached path retains its array geometry
+and pointer recipes. Runtime enrichment requires `count >= 1`, reads only
+element `[0]`, applies its discovered pointer-decoding recipe, and validates the
+result as `ULocalPlayer`. It then applies the discovered PlayerController member
+recipe and validates a non-null `APlayerController`. Later array elements do not
+participate in selection or ambiguity.
+
+Its canonical Property Offset Alias is `LOCAL_PLAYERS`. `LOCAL_PLAYER` may exist
+only as an explicitly requested deprecated compatibility alias; it names the
+same array field and never represents element `[0]` or a singular pointer.
+
+_Avoid_: LocalPlayer offset, LocalPlayer field.
+
+### Runtime Path Recipe
+
+A detached typed description of an accepted live traversal. It records each
+edge's semantic roles, relative location, Raw or Xe pointer decoding, transition
+kind, and complete array geometry without retaining ephemeral object addresses.
+Edges are always ordered from the outer durable root toward the inner live
+terminal.
+
+In generated JSON, memory-derived addresses, RVAs, offsets, strides, masks, and
+geometry are canonical uppercase hexadecimal strings with a `0x` prefix.
+Ordinary counters and schema versions remain decimal JSON numbers. Generated
+Rust uses hexadecimal integer literals for the same memory-derived values.
+Top-level provenance keys use the exact generated Rust symbol names
+`XENUINE_DECRYPT`, `UWORLD`, `GNAMES`, `CHUNK_SIZE`, `GOBJECTS`, and
+`RUNTIME_ENRICHMENT`; nested recipe fields use `snake_case`.
+`RUNTIME_ENRICHMENT` is mandatory in schema 5 and is either the complete typed
+tree or explicit `null`, matching Rust's `Some(...)` or `None`. Omitting the key
+is invalid; diagnostic reasons for `null` remain in the Discovery Report.
+
+Runtime Enrichment composes these recipes as one rooted tree rather than
+repeating the Module-to-UWorld prefix. Its ownership branch is Module to
+encrypted GWorld storage to UWorld to GameInstance to LocalPlayers Array to
+element `[0]` to LocalPlayer to PlayerController. Its actor branch continues
+from the same UWorld through CurrentLevel, Actor Container, and Actor Array.
+Each recipe names the live role from which its relative traversal continues.
+
+For this fixed tree, the SDK supplies candidates for reflected CurrentLevel,
+GameInstance, LocalPlayers, and PlayerController members, but a declaration is
+never publication authority without current live non-null semantic validation.
+Reviewed GWorld candidates locate UWorld, while reviewed pattern/native
+detectors recover unreflected Actor Container and Actor Array edges. Every
+accepted edge records whether its pointer transition proved Raw or Xe-decoded.
+
+The World-to-Level role is canonicalized as `ActorLevel`. SDK declarations
+named CurrentLevel and PersistentLevel collapse into one candidate only when
+they have the same member offset and resolve to the same live `ULevel`; both
+source names remain evidence. Different valid live Levels are ambiguous and
+neither declaration order nor name preference breaks the tie.
+
+_Avoid_: offset chain, pointer comments, hardcoded traversal.
+
+### Runtime Offset Alias
+
+A stable consumer-facing scalar name for one relative location already carried
+by an accepted Runtime Path Recipe. It is a compatibility convenience, not a
+complete traversal contract, and never replaces the recipe's pointer decoding,
+array geometry, semantic roles, or live validation evidence.
+
+The Actor List target exposes the Level-to-container location as
+`ACTOR_CONTAINER` and reserves `ACTORS_ARRAY` for the array header inside that
+container. The two names are never aliases for the same edge.
+
+_Avoid_: authoritative flat offset, path replacement.
+
+### Property Offset Alias
+
+A stable consumer-facing scalar name backed by one accepted Property Offset
+from the SDK index. It may remain available when an optional live Runtime Path
+Recipe for the same field is unavailable, but it carries no implied pointer
+decoding or live terminal validation; the missing live recipe remains an
+explicit omission.
+
+_Avoid_: runtime-validated alias, complete traversal.
+
+### Runtime Discovery Request
+
+A detached collection of Runtime Discovery Targets a consumer wants discovered
+during runtime reattachment. It names semantic paths rather than numeric
+locations, and its required prerequisite paths are closed before live discovery
+begins.
+
+_Avoid_: offset checklist, interactive live traversal.
+
+### Runtime Discovery Target
+
+A consumer-selected terminal role such as Actor List, Local Pawn, Camera
+Manager, or Root Component. Selecting a target includes every prerequisite edge
+needed to reach and validate that terminal; prerequisite offsets are not
+independent user choices.
+
+Each selected target is independently atomic: it contributes either one
+complete accepted recipe or one typed omission. One target's omission does not
+suppress successful aliases or recipes from other targets; transactional
+publication still prevents a partially written artifact set.
+
+_Avoid_: individual offset checkbox, pipeline step.
+
+### Runtime Path Alternative
+
+One of multiple independently discovered and validated paths to the same
+Runtime Discovery Target. Alternatives may have an explicit consumption order,
+but success or numeric equality on one path is never evidence for another.
+
+For the Local Pawn target, `PlayerController::AcknowledgedPawn` is preferred and
+`Controller::Pawn` is the fallback only when both paths have their own accepted
+recipes. A null preferred terminal may select the fallback at consumption time;
+it does not weaken discovery of either path.
+
+_Avoid_: discovery fallback, copied alias.
+
+### Discovery Report
+
+The per-invocation diagnostic artifact containing every attempted discovery and
+typed omission, including dependency failures. It may be written when Offset
+Catalog generation fails, but it never presents an incomplete value set as
+current authority.
+
+By default it contains candidate counts, selected evidence, dependency status,
+validation predicates, and aggregated rejection reasons. `--debug-discovery`
+additionally records every candidate's raw and Xe-decoded values, rejection
+predicates, dependency failures, and ephemeral live addresses using canonical
+`0x...` strings. Those debug fields are diagnostic only and never enter the
+authoritative provenance artifact.
+
+For the full production pipeline, `--output <directory>` is the single artifact
+destination. That directory contains the SDK tree and fixed files
+`NamesDump.txt`, `ObjectsDump.txt`, `sdk-index.json`, `offsets.rs`,
+`offsets-provenance.json`, and `offsets-discovery-report.json`. The Rust and
+provenance files are the authoritative transactional pair; the report is always
+diagnostic.
+
+By default the output directory must be new or empty; a non-empty destination
+fails before attachment with guidance to choose another directory or pass
+`--force-output`. That explicit flag replaces only Dumper-managed artifacts,
+including the complete `DUMP/` tree, through a staged promotion. It preserves
+unrelated user files and never clears the output directory wholesale.
+
+_Avoid_: partial Offset Catalog, best-effort offsets, current offsets.
 
 ### Reflection Walking
 
@@ -225,10 +434,65 @@ historical value does not reclassify it as a Property Offset.
 
 ### Offset Manifest
 
-The version-controlled collection of semantic reflection selectors and stable
-consumer aliases. It may describe what to discover, but it must not contain an
-accepted number, resolved value, AOB, production RVA, profile fallback, or
-manual authority.
+The version-controlled collection of semantic reflection selectors, Runtime
+Discovery Targets, stable consumer aliases, and explicit compatibility
+options. It may describe what to discover, but it must not contain an accepted
+number, resolved value, AOB, production RVA, profile fallback, or manual
+authority.
+
+### Selected Offset Catalog
+
+The transactional consumer artifact produced by the selector workflow from one
+verified SDK index, one Offset Manifest, and the accepted results of its Runtime
+Discovery Request. It may contain Property Offset Aliases plus complete accepted
+Runtime Path Recipes and their Runtime Offset Aliases. It is separate from the
+fixed Core Offset Catalog and cannot add fields to or implicitly replace that
+production contract.
+
+_Avoid_: extended Core Offset Catalog, partial selected offsets.
+
+### Core Offset Catalog
+
+The minimal authoritative generated set containing exactly five top-level
+outputs: `XENUINE_DECRYPT`, `UWORLD`, `GNAMES`, `CHUNK_SIZE`, and `GOBJECTS`.
+Supporting UObject/FName layout facts, decoder details, pointer-read geometry,
+and traversal steps remain nested recipe or provenance evidence; they do not
+expand the top-level Core Offset Catalog. Actor ownership and gameplay-field
+paths are separate enrichments and do not define this catalog's completeness.
+`XENUINE_DECRYPT`, `UWORLD`, and `CHUNK_SIZE` are scalar values; `GNAMES` and
+`GOBJECTS` are typed recipes.
+
+The production full pipeline does not consume the Offset Selection Manifest.
+It resolves only this fixed core contract and the fixed optional Runtime
+Enrichment tree. Other reflected or gameplay offsets remain available through
+the SDK and the separate selector/TUI workflow; they cannot expand the
+production catalog implicitly.
+
+`CHUNK_SIZE` is the number of `FNameEntry` pointer slots per GNames chunk. It
+is neither a byte size nor GObjects geometry, and it is accepted only when the
+current live GNames walk validates the same chunk structure.
+
+Within that catalog, `UWORLD` is specifically the module-relative RVA of the
+encrypted GWorld storage. Consumers read the routine pointer stored at
+`module_base + XENUINE_DECRYPT`, read the encrypted GWorld storage, and apply
+that routine to obtain the live `UWorld` pointer. That live pointer is ephemeral
+validation state and is never generated or serialized.
+Core publication requires that traversal to resolve exactly one valid live
+`UWorld`. A complete Runtime Enrichment repeats the storage-to-`UWorld`
+contract as its first typed path before describing inner ownership paths.
+
+Live acceptance is invariant-based rather than state-name-based. A lobby-only
+run qualifies when it supplies the required valid UWorld, ActorLevel, non-empty
+Actor Array, `LocalPlayers[0]`, and PlayerController. Movement and an active
+match are not requirements. A lobby missing an enrichment invariant may prove
+the core layer only.
+
+Core-only generation with `RUNTIME_ENRICHMENT = None` is a valid operational
+outcome, but it does not complete delivery of this first Runtime Enrichment
+milestone. Milestone acceptance requires one current live run that publishes
+`RUNTIME_ENRICHMENT = Some(...)` with the entire rooted tree validated.
+
+_Avoid_: bootstrap offsets, runtime path, essential offsets.
 
 ### SDK index
 
@@ -253,6 +517,12 @@ returns a detached Capture Result plus a private current-session runtime
 handoff. The SDK and SDK index are verified and written before this attachment
 is closed.
 
+In the request-driven selector workflow, the detached SDK index is then opened
+in the TUI while no process handle is retained. Saving closes and validates a
+dependency-complete Runtime Discovery Request before the second attachment.
+The fixed production catalog workflow instead uses its fixed request and does
+not consume TUI selections.
+
 `LiveRuntimeCapture` accepts a fresh attachment to the same PID, a freshly
 captured matching module, the SDK index reloaded from JSON, the validated
 Pattern Catalog, and the private handoff. It owns GWorld and all requested
@@ -264,6 +534,13 @@ Process attachment, YAML/file parsing, the durable JSON handoff, and final
 artifact writes remain outside both deep modules. This keeps transport and
 filesystem adapters replaceable while making the exactly-once registry
 operation enforceable at their interfaces.
+
+For Windows production semantic discovery, process selection means resolving
+the `UnrealWindow` class with `FindWindowW`, obtaining its PID with
+`GetWindowThreadProcessId`, and validating the readable `TslGame.exe` module
+and PE identity. The validated PID is pinned across both attachments. Missing
+or invalid window selection fails closed; process-name enumeration and
+resident-memory ranking are not fallbacks.
 
 ### 1. Bootstrap Semantic Discovery
 

@@ -9,21 +9,28 @@ mod game_version;
 mod gnames_replay;
 mod gworld;
 mod live_capture;
+mod managed_publication;
 mod memory;
 mod names;
 mod objects;
+#[allow(dead_code)]
+// Schema-4 rendering remains regression-tested for explicit rejection/migration.
 mod offset_generator;
 mod pattern_catalog;
 mod pe_dumper;
 mod pinned_sdk;
 mod pipeline_debug;
 mod reflection_layout;
+#[allow(dead_code)] // Retained out-of-scope component detectors remain replay-tested.
 mod runtime_offsets;
+mod runtime_publication;
+mod runtime_selection;
 mod sdk_dump;
 #[cfg(test)]
 mod sdk_dump_replay;
 mod sdk_runtime;
 mod sdk_snapshot;
+mod selected_publication;
 mod sha256;
 mod tui;
 
@@ -40,6 +47,7 @@ const DEFAULT_SELECTIONS: &str = "offset-selections.toml";
 const DEFAULT_PE_DUMP: &str = "output/TslGame_dump.exe";
 const DEFAULT_RUNTIME_SAMPLE_LIMIT: usize = 4_096;
 const DEFAULT_RUNTIME_INTERVAL_MS: u64 = 50;
+const TSLGAME_MODULE_NAME: &str = "TslGame.exe";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -111,6 +119,12 @@ struct LiveArgs {
     /// Semantic mode: generate after capture without opening the TUI
     #[arg(long)]
     generate: bool,
+    /// Semantic generation: include per-candidate and ephemeral details in the Discovery Report
+    #[arg(long)]
+    debug_discovery: bool,
+    /// Semantic generation: replace only Dumper-managed artifacts in a non-empty output directory
+    #[arg(long)]
+    force_output: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -181,7 +195,7 @@ struct OffsetGeneratorArgs {
     #[arg(long, default_value = DEFAULT_SELECTIONS)]
     selections: PathBuf,
     /// Generated standalone Rust constants file
-    #[arg(long, default_value = "output/offsets.rs")]
+    #[arg(long, default_value = "output/selected-offsets.rs")]
     output: PathBuf,
     /// Generate immediately from exact semantic selectors without opening the TUI
     #[arg(long)]
@@ -214,6 +228,8 @@ fn select_run_route(args: &LiveArgs) -> anyhow::Result<RunRoute> {
             .map(|_| "--runtime-interval-ms"),
         args.selections.as_ref().map(|_| "--selections"),
         args.generate.then_some("--generate"),
+        args.debug_discovery.then_some("--debug-discovery"),
+        args.force_output.then_some("--force-output"),
     ]
     .into_iter()
     .flatten()
@@ -273,7 +289,14 @@ fn run_sdk_dump(args: SdkDumpArgs) -> anyhow::Result<()> {
             .sdk_index
             .unwrap_or_else(|| output.join("sdk-index.json")),
     )?;
-    capture_and_emit(&args.capture, &args.pattern_catalog, &output, &index)?;
+    capture_and_emit(
+        &args.capture,
+        &args.pattern_catalog,
+        &output,
+        &index,
+        CaptureTarget::ProcessName,
+        CapturePublication::Direct,
+    )?;
     Ok(())
 }
 
@@ -410,41 +433,173 @@ fn run_build_pinned(args: LiveArgs) -> anyhow::Result<()> {
 }
 
 fn run_semantic_full(args: LiveArgs) -> anyhow::Result<()> {
+    validate_semantic_target_module(&args.capture.process)?;
     let output = workspace_write_path(&args.capture.output)?;
+    if args.generate {
+        validate_full_output_destination(&output, args.force_output)?;
+        if args.selections.is_some() {
+            anyhow::bail!(
+                "the fixed semantic publication pipeline does not consume --selections; use the separate offset-generator/TUI workflow for additional reflected fields"
+            );
+        }
+    } else if args.force_output || args.debug_discovery {
+        anyhow::bail!("--force-output and --debug-discovery require --generate");
+    }
+    let pattern_catalog = args
+        .pattern_catalog
+        .as_deref()
+        .expect("semantic route validation requires the Pattern Catalog");
+    if args.generate {
+        let staging = managed_publication::StagingDirectory::create(&output)?;
+        let stage = staging.path();
+        let stage_index = workspace_write_path(&stage.join("sdk-index.json"))?;
+        let capture = capture_and_emit(
+            &args.capture,
+            pattern_catalog,
+            stage,
+            &stage_index,
+            CaptureTarget::UnrealWindow,
+            CapturePublication::Staged {
+                destination: &output,
+            },
+        )?;
+        let generated = runtime_publication::generate_artifacts_with_candidates(
+            &capture.snapshot,
+            stage,
+            args.debug_discovery,
+            &capture.debug_candidates,
+        );
+        let (rust_path, provenance_path, report_path) = match generated {
+            Ok(paths) => {
+                managed_publication::promote_runtime_complete(stage, &output)
+                    .context("promote the complete runtime index and authoritative catalog")?;
+                paths
+            }
+            Err(error) => {
+                if stage.join("offsets-discovery-report.json").is_file() {
+                    managed_publication::promote_runtime_incomplete(stage, &output).context(
+                        "publish the completed runtime index and diagnostic report without an incomplete authoritative pair",
+                    )?;
+                }
+                return Err(error);
+            }
+        };
+        tracing::info!(
+            path = %output.join(rust_path.file_name().expect("generated Rust filename")).display(),
+            provenance = %output.join(provenance_path.file_name().expect("provenance filename")).display(),
+            report = %output.join(report_path.file_name().expect("report filename")).display(),
+            "Published the fixed Core Offset Catalog and optional Runtime Enrichment"
+        );
+        return Ok(());
+    }
+    run_selected_semantic_workflow(&args, pattern_catalog, &output)
+}
+
+fn run_selected_semantic_workflow(
+    args: &LiveArgs,
+    pattern_catalog: &Path,
+    output: &Path,
+) -> anyhow::Result<()> {
     let index_path = workspace_write_path(&output.join("sdk-index.json"))?;
-    let rust_path = workspace_write_path(&output.join("offsets.rs"))?;
+    let selected_rust_path = workspace_write_path(&output.join("selected-offsets.rs"))?;
     let selections_path = workspace_write_path(
         args.selections
             .as_deref()
             .unwrap_or_else(|| Path::new(DEFAULT_SELECTIONS)),
     )?;
-
-    let pattern_catalog = args
-        .pattern_catalog
-        .as_deref()
-        .expect("semantic route validation requires the Pattern Catalog");
-    let snapshot = capture_and_emit(&args.capture, pattern_catalog, &output, &index_path)?;
-    let manifest = offset_generator::load_or_new_manifest(&selections_path)
-        .context("load the semantic offset selector manifest after preserving SDK outputs")?;
-    if args.generate {
-        let provenance_path =
-            offset_generator::generate_artifacts(&snapshot, &manifest, &rust_path)?;
+    let manifest_existed = selections_path.is_file();
+    let capture = capture_and_emit_with_decision(
+        &args.capture,
+        pattern_catalog,
+        output,
+        &index_path,
+        CaptureTarget::UnrealWindow,
+        CapturePublication::Direct,
+        capture_profile::CaptureRequest::sdk_only(),
+        |snapshot| {
+            let manifest = offset_generator::load_or_new_manifest(&selections_path).context(
+                "load the Runtime Discovery selector manifest after preserving SDK outputs",
+            )?;
+            if !interactive_terminal() {
+                if !manifest_existed {
+                    anyhow::bail!(
+                        "Runtime Discovery Target review requires a terminal or an existing schema-5 manifest; SDK and base index were preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
+                        pattern_catalog.display(),
+                        selections_path.display(),
+                        output.display()
+                    );
+                }
+                return Ok(DetachedRuntimeDecision::Continue(
+                    manifest.runtime_request()?,
+                ));
+            }
+            match tui::run_runtime_selection(snapshot.clone(), manifest, selections_path.clone())? {
+                tui::RuntimeSelectionAction::SaveOnly(request) => {
+                    Ok(DetachedRuntimeDecision::SaveOnly(request))
+                }
+                tui::RuntimeSelectionAction::SaveAndContinue(request) => {
+                    Ok(DetachedRuntimeDecision::Continue(request))
+                }
+            }
+        },
+        true,
+    )?;
+    if !capture.continued_after_selection {
         tracing::info!(
-            path = %rust_path.display(),
-            provenance = %provenance_path.display(),
-            "Generated semantic SDK offsets"
+            index = %index_path.display(),
+            selections = %selections_path.display(),
+            "Saved the Runtime Discovery Request without opening a second attachment"
         );
         return Ok(());
     }
-    if !interactive_terminal() {
+    let manifest = offset_generator::load_manifest(&selections_path)
+        .context("reload the saved Runtime Discovery Request for selected publication")?;
+    let (provenance, report) = selected_publication::generate_artifacts(
+        &capture.snapshot,
+        &manifest,
+        &selected_rust_path,
+    )?;
+    tracing::info!(
+        rust = %selected_rust_path.display(),
+        provenance = %provenance.display(),
+        report = %report.display(),
+        runtime_reattached = capture.runtime_reattached,
+        "Published the caller-selected Offset Catalog separately from the fixed Core Offset Catalog"
+    );
+    Ok(())
+}
+
+fn validate_semantic_target_module(process: &str) -> anyhow::Result<()> {
+    if !process.eq_ignore_ascii_case(TSLGAME_MODULE_NAME) {
         anyhow::bail!(
-            "SDK offset review requires an interactive terminal; SDK and index were preserved. Run: dumper offset-generator --index \"{}\" --selections \"{}\" --output \"{}\"",
-            index_path.display(),
-            selections_path.display(),
-            rust_path.display()
+            "semantic window selection validates the pinned PID against {TSLGAME_MODULE_NAME}; --process cannot name a different module"
         );
     }
-    tui::run(snapshot, manifest, selections_path, rust_path)
+    Ok(())
+}
+
+fn validate_full_output_destination(output: &Path, force_output: bool) -> anyhow::Result<()> {
+    if !output.exists() {
+        return Ok(());
+    }
+    if !output.is_dir() {
+        anyhow::bail!(
+            "semantic output {} exists but is not a directory",
+            output.display()
+        );
+    }
+    let non_empty = std::fs::read_dir(output)
+        .with_context(|| format!("inspect semantic output directory {}", output.display()))?
+        .next()
+        .transpose()?
+        .is_some();
+    if non_empty && !force_output {
+        anyhow::bail!(
+            "semantic output directory {} is not empty; choose a new directory or pass --force-output to replace only Dumper-managed artifacts",
+            output.display()
+        );
+    }
+    Ok(())
 }
 
 fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
@@ -453,11 +608,13 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
     let index = SdkSnapshot::load(&args.index)?;
     let manifest = offset_generator::load_or_new_manifest(&selections)?;
     if args.generate {
-        let provenance_path = offset_generator::generate_artifacts(&index, &manifest, &output)?;
+        let (provenance_path, report_path) =
+            selected_publication::generate_artifacts(&index, &manifest, &output)?;
         tracing::info!(
             path = %output.display(),
             provenance = %provenance_path.display(),
-            "Generated semantic SDK offsets"
+            report = %report_path.display(),
+            "Generated the selected Offset Catalog from detached accepted evidence"
         );
         return Ok(());
     }
@@ -477,7 +634,45 @@ fn capture_and_emit(
     pattern_catalog_path: &Path,
     output: &Path,
     index_path: &Path,
-) -> anyhow::Result<SdkSnapshot> {
+    target: CaptureTarget,
+    publication: CapturePublication<'_>,
+) -> anyhow::Result<CaptureAndEmitResult> {
+    let request = capture_profile::CaptureRequest::first_milestone();
+    let runtime_request = request.runtime_discovery.clone();
+    capture_and_emit_with_decision(
+        args,
+        pattern_catalog_path,
+        output,
+        index_path,
+        target,
+        publication,
+        request,
+        move |_| Ok(DetachedRuntimeDecision::Continue(runtime_request)),
+        matches!(publication, CapturePublication::Staged { .. }),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DetachedRuntimeDecision {
+    SaveOnly(crate::runtime_selection::RuntimeDiscoveryRequest),
+    Continue(crate::runtime_selection::RuntimeDiscoveryRequest),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_and_emit_with_decision<F>(
+    args: &CaptureArgs,
+    pattern_catalog_path: &Path,
+    output: &Path,
+    index_path: &Path,
+    target: CaptureTarget,
+    publication: CapturePublication<'_>,
+    capture_request: capture_profile::CaptureRequest,
+    decide: F,
+    retain_incomplete_runtime: bool,
+) -> anyhow::Result<CaptureAndEmitResult>
+where
+    F: FnOnce(&SdkSnapshot) -> anyhow::Result<DetachedRuntimeDecision>,
+{
     let pattern_catalog = pattern_catalog::ValidatedPatternCatalog::load(pattern_catalog_path)
         .with_context(|| {
             format!(
@@ -501,18 +696,35 @@ fn capture_and_emit(
             .unwrap_or(DEFAULT_RUNTIME_INTERVAL_MS),
     };
     runtime_sampling.validate()?;
-    let capture_request =
-        capture_profile::CaptureRequest::first_milestone().with_runtime_sampling(runtime_sampling);
+    let capture_request = capture_request.with_runtime_sampling(runtime_sampling);
     memory::configure_compute_workers(tuning.compute_workers)?;
+    let validated_window_target = match target {
+        CaptureTarget::ProcessName => None,
+        CaptureTarget::UnrealWindow => {
+            Some(select_validated_unreal_target(&LiveUnrealTargetAdapter {
+                args,
+                tuning,
+            })?)
+        }
+    };
+    let pinned_pid = validated_window_target
+        .as_ref()
+        .map(|target| target.attached.pid);
     let sdk_phase = (|| -> anyhow::Result<_> {
-        let attached =
-            AttachedProcess::attach(args.memory_transport, &args.process, &args.driver, tuning)
-                .context("attach SDK/declaration capture phase")?;
+        let (attached, captured_module) = match validated_window_target {
+            Some(target) => (target.attached, target.module),
+            None => {
+                let attached = attach_capture_target(args, tuning, None)
+                    .context("attach SDK/declaration capture phase")?;
+                let captured_module =
+                    bootstrap::capture_executable_sections(&attached.memory, attached.module_base)
+                        .context("validate the selected module's readable PE identity")?;
+                (attached, captured_module)
+            }
+        };
         let module_base = attached.module_base;
         let game_version = game_version::detect_from_memory(&attached.memory, module_base)
             .context("detect live TslGame version metadata")?;
-        let captured_module =
-            bootstrap::capture_executable_sections(&attached.memory, module_base)?;
         let result = live_capture::LiveCapture::new(
             &attached.memory,
             module_base,
@@ -553,35 +765,73 @@ fn capture_and_emit(
             attached.pid,
         ))
     })();
-    let (sdk_snapshot, runtime_handoff, summary, first_pid) =
-        preserve_capture_failure(sdk_phase, output, CapturePhase::SdkCapture)?;
+    let failure_output = publication.destination().unwrap_or(output);
+    let (sdk_snapshot, mut runtime_handoff, summary, first_pid) =
+        preserve_capture_failure(sdk_phase, failure_output, CapturePhase::SdkCapture)?;
 
+    let runtime_input_index = match publication {
+        CapturePublication::Direct => index_path.to_path_buf(),
+        CapturePublication::Staged { destination } => {
+            managed_publication::promote_sdk(output, destination, args.dump_pe)
+                .context("publish the verified SDK phase from staging")?;
+            destination.join("sdk-index.json")
+        }
+    };
+
+    let mut detached_snapshot = SdkSnapshot::load(&runtime_input_index)
+        .context("reload the emitted SDK JSON at the detached selection boundary")?;
+    let decision = decide(&detached_snapshot)?;
+    let (runtime_request, continue_runtime) = match decision {
+        DetachedRuntimeDecision::SaveOnly(request) => (request, false),
+        DetachedRuntimeDecision::Continue(request) => (request, true),
+    };
+    runtime_request.validate()?;
+    detached_snapshot.runtime_request = runtime_request.clone();
+    detached_snapshot.runtime_target_outcomes.clear();
+    detached_snapshot
+        .write_index(&runtime_input_index)
+        .context("persist the normalized Runtime Discovery Request before reattachment")?;
+    runtime_handoff.set_runtime_request(runtime_request.clone())?;
     drop(sdk_snapshot);
+    if !continue_runtime || runtime_request.is_empty() {
+        return Ok(CaptureAndEmitResult {
+            snapshot: detached_snapshot,
+            debug_candidates: Vec::new(),
+            runtime_reattached: false,
+            continued_after_selection: continue_runtime,
+        });
+    }
     let runtime_phase = (|| -> anyhow::Result<_> {
-        let detached_snapshot = SdkSnapshot::load(index_path)
-            .context("reload the emitted SDK JSON before runtime reattachment")?;
-        let attached =
-            AttachedProcess::attach(args.memory_transport, &args.process, &args.driver, tuning)
-                .context("reattach runtime/GWorld discovery phase")?;
+        let attached = attach_capture_target(args, tuning, pinned_pid)
+            .context("reattach runtime/GWorld discovery phase")?;
         require_same_runtime_process(first_pid, attached.pid)?;
         let captured_module =
             bootstrap::capture_executable_sections(&attached.memory, attached.module_base)?;
-        let runtime_snapshot = live_capture::LiveRuntimeCapture::new(
+        let capture = live_capture::LiveRuntimeCapture::new(
             &attached.memory,
             attached.module_base,
             &captured_module,
             &pattern_catalog,
             detached_snapshot,
             runtime_handoff,
-        )
-        .capture()?;
-        runtime_snapshot
+        );
+        let runtime_capture = if retain_incomplete_runtime {
+            capture.capture_for_publication()?
+        } else {
+            live_capture::RuntimePublicationCapture {
+                snapshot: capture.capture()?,
+                debug_candidates: Vec::new(),
+            }
+        };
+        runtime_capture
+            .snapshot
             .write_index(index_path)
             .context("replace the base SDK JSON with completed runtime evidence")?;
-        Ok(runtime_snapshot)
+        Ok(runtime_capture)
     })();
-    let runtime_snapshot =
-        preserve_capture_failure(runtime_phase, output, CapturePhase::RuntimeReattach)?;
+    let runtime_capture =
+        preserve_capture_failure(runtime_phase, failure_output, CapturePhase::RuntimeReattach)?;
+    let runtime_snapshot = &runtime_capture.snapshot;
     tracing::info!(
         gnames_chunk_size = format!("0x{:X}", summary.configured_gnames_chunk_size),
         names_reported = summary.names_reported,
@@ -611,7 +861,125 @@ fn capture_and_emit(
         output = %output.display(),
         "Two-attachment SDK and runtime capture completed"
     );
-    Ok(runtime_snapshot)
+    Ok(CaptureAndEmitResult {
+        snapshot: runtime_capture.snapshot,
+        debug_candidates: runtime_capture.debug_candidates,
+        runtime_reattached: true,
+        continued_after_selection: true,
+    })
+}
+
+#[derive(Debug)]
+struct CaptureAndEmitResult {
+    snapshot: SdkSnapshot,
+    debug_candidates: Vec<crate::sdk_snapshot::DiscoveryDebugCandidate>,
+    runtime_reattached: bool,
+    continued_after_selection: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    ProcessName,
+    UnrealWindow,
+}
+
+struct ValidatedWindowTarget {
+    attached: AttachedProcess,
+    module: bootstrap::CapturedModule,
+}
+
+trait UnrealTargetAdapter {
+    type Target;
+
+    fn window_pid(&self) -> anyhow::Result<u32>;
+    fn attach_and_validate(&self, pid: u32, expected_module: &str) -> anyhow::Result<Self::Target>;
+    fn attached_pid(&self, target: &Self::Target) -> u32;
+}
+
+fn select_validated_unreal_target<A: UnrealTargetAdapter>(
+    adapter: &A,
+) -> anyhow::Result<A::Target> {
+    let pid = adapter
+        .window_pid()
+        .context("select TslGame through the UnrealWindow class without fallback")?;
+    if pid == 0 {
+        anyhow::bail!("UnrealWindow did not yield a valid process ID");
+    }
+    let target = adapter
+        .attach_and_validate(pid, TSLGAME_MODULE_NAME)
+        .context(
+            "validate the UnrealWindow PID against the readable TslGame module and PE identity",
+        )?;
+    let attached_pid = adapter.attached_pid(&target);
+    if attached_pid != pid {
+        anyhow::bail!(
+            "UnrealWindow selected PID {pid}, but the validated module session attached PID {attached_pid}"
+        );
+    }
+    Ok(target)
+}
+
+struct LiveUnrealTargetAdapter<'a> {
+    args: &'a CaptureArgs,
+    tuning: MemoryTuning,
+}
+
+impl UnrealTargetAdapter for LiveUnrealTargetAdapter<'_> {
+    type Target = ValidatedWindowTarget;
+
+    fn window_pid(&self) -> anyhow::Result<u32> {
+        memory::unreal_window_pid()
+    }
+
+    fn attach_and_validate(&self, pid: u32, expected_module: &str) -> anyhow::Result<Self::Target> {
+        let attached = AttachedProcess::attach_pid(
+            self.args.memory_transport,
+            pid,
+            expected_module,
+            &self.args.driver,
+            self.tuning,
+        )
+        .context("attach the window-selected SDK/declaration capture phase")?;
+        let module = bootstrap::capture_executable_sections(&attached.memory, attached.module_base)
+            .context("capture and validate target module PE headers and readable sections")?;
+        Ok(ValidatedWindowTarget { attached, module })
+    }
+
+    fn attached_pid(&self, target: &Self::Target) -> u32 {
+        target.attached.pid
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CapturePublication<'a> {
+    Direct,
+    Staged { destination: &'a Path },
+}
+
+impl<'a> CapturePublication<'a> {
+    fn destination(self) -> Option<&'a Path> {
+        match self {
+            Self::Direct => None,
+            Self::Staged { destination } => Some(destination),
+        }
+    }
+}
+
+fn attach_capture_target(
+    args: &CaptureArgs,
+    tuning: MemoryTuning,
+    pinned_pid: Option<u32>,
+) -> anyhow::Result<AttachedProcess> {
+    match pinned_pid {
+        Some(pid) => AttachedProcess::attach_pid(
+            args.memory_transport,
+            pid,
+            &args.process,
+            &args.driver,
+            tuning,
+        ),
+        None => AttachedProcess::attach(args.memory_transport, &args.process, &args.driver, tuning),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -882,6 +1250,7 @@ mod tests {
             panic!("expected offset-generator command");
         };
         assert!(args.generate);
+        assert_eq!(args.output, PathBuf::from("output/selected-offsets.rs"));
     }
 
     #[test]
@@ -1118,6 +1487,134 @@ mod tests {
     }
 
     #[test]
+    fn semantic_generation_rejects_nonempty_output_before_capture_without_force() {
+        let root = std::env::temp_dir().join(format!(
+            "dumper_semantic_output_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("operator-notes.txt");
+        std::fs::write(&marker, "preserve").unwrap();
+
+        let error = validate_full_output_destination(&root, false)
+            .expect_err("nonempty destination must fail before attachment");
+        assert!(format!("{error:#}").contains("--force-output"));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "preserve");
+        validate_full_output_destination(&root, true).unwrap();
+
+        let empty = root.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        validate_full_output_destination(&empty, false).unwrap();
+        validate_full_output_destination(&root.join("new"), false).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn semantic_window_target_requires_the_tslgame_module_name() {
+        validate_semantic_target_module("TslGame.exe").unwrap();
+        validate_semantic_target_module("TSLGAME.EXE").unwrap();
+        let error = validate_semantic_target_module("notepad.exe").unwrap_err();
+        assert!(format!("{error:#}").contains("--process cannot name a different module"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeTargetValidation {
+        Accept { attached_pid: u32 },
+        Reject(&'static str),
+    }
+
+    struct FakeUnrealTargetAdapter {
+        window_pid: anyhow::Result<u32>,
+        validation: FakeTargetValidation,
+    }
+
+    impl UnrealTargetAdapter for FakeUnrealTargetAdapter {
+        type Target = u32;
+
+        fn window_pid(&self) -> anyhow::Result<u32> {
+            self.window_pid
+                .as_ref()
+                .copied()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))
+        }
+
+        fn attach_and_validate(
+            &self,
+            _pid: u32,
+            expected_module: &str,
+        ) -> anyhow::Result<Self::Target> {
+            assert_eq!(expected_module, TSLGAME_MODULE_NAME);
+            match self.validation {
+                FakeTargetValidation::Accept { attached_pid } => Ok(attached_pid),
+                FakeTargetValidation::Reject(reason) => anyhow::bail!("{reason}"),
+            }
+        }
+
+        fn attached_pid(&self, target: &Self::Target) -> u32 {
+            *target
+        }
+    }
+
+    #[test]
+    fn semantic_target_adapter_fails_closed_for_every_window_module_and_pe_boundary() {
+        let missing = select_validated_unreal_target(&FakeUnrealTargetAdapter {
+            window_pid: Err(anyhow::anyhow!("UnrealWindow is absent")),
+            validation: FakeTargetValidation::Accept { attached_pid: 42 },
+        })
+        .unwrap_err();
+        assert!(format!("{missing:#}").contains("UnrealWindow is absent"));
+
+        let zero = select_validated_unreal_target(&FakeUnrealTargetAdapter {
+            window_pid: Ok(0),
+            validation: FakeTargetValidation::Accept { attached_pid: 0 },
+        })
+        .unwrap_err();
+        assert!(format!("{zero:#}").contains("valid process ID"));
+
+        for reason in [
+            "wrong executable or expected module is absent",
+            "target module section is unreadable",
+            "target module has an invalid PE identity",
+        ] {
+            let error = select_validated_unreal_target(&FakeUnrealTargetAdapter {
+                window_pid: Ok(42),
+                validation: FakeTargetValidation::Reject(reason),
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(reason));
+        }
+
+        let substituted = select_validated_unreal_target(&FakeUnrealTargetAdapter {
+            window_pid: Ok(42),
+            validation: FakeTargetValidation::Accept { attached_pid: 43 },
+        })
+        .unwrap_err();
+        assert!(format!("{substituted:#}").contains("attached PID 43"));
+
+        assert_eq!(
+            select_validated_unreal_target(&FakeUnrealTargetAdapter {
+                window_pid: Ok(42),
+                validation: FakeTargetValidation::Accept { attached_pid: 42 },
+            })
+            .unwrap(),
+            42
+        );
+
+        let source = include_str!("main.rs");
+        let boundary = source
+            .split("fn select_validated_unreal_target")
+            .nth(1)
+            .and_then(|tail| tail.split("struct LiveUnrealTargetAdapter").next())
+            .expect("validated Unreal target boundary");
+        assert!(!boundary.contains("select_process("));
+        assert!(!boundary.contains("working_set"));
+    }
+
+    #[test]
     fn semantic_capture_does_not_consume_embedded_bootstrap_authority() {
         let source = include_str!("main.rs");
         let capture = source
@@ -1230,8 +1727,15 @@ mod tests {
         };
 
         let index = output.join("sdk-index.json");
-        let error = capture_and_emit(&args, &catalog, &output, &index)
-            .expect_err("a malformed catalog must stop before attachment/output promotion");
+        let error = capture_and_emit(
+            &args,
+            &catalog,
+            &output,
+            &index,
+            CaptureTarget::ProcessName,
+            CapturePublication::Direct,
+        )
+        .expect_err("a malformed catalog must stop before attachment/output promotion");
         assert!(format!("{error:#}").contains("Pattern Catalog"));
         assert!(
             !output.exists(),
@@ -1276,8 +1780,15 @@ patterns:
         };
 
         let index = output.join("sdk-index.json");
-        let error = capture_and_emit(&args, &catalog, &output, &index)
-            .expect_err("incomplete catalog coverage must fail before attachment");
+        let error = capture_and_emit(
+            &args,
+            &catalog,
+            &output,
+            &index,
+            CaptureTarget::ProcessName,
+            CapturePublication::Direct,
+        )
+        .expect_err("incomplete catalog coverage must fail before attachment");
         let error = format!("{error:#}");
         assert!(error.contains("complete Pattern Catalog coverage before attachment"));
         assert!(error.contains("g_names"));

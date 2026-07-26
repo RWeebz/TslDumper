@@ -1,7 +1,8 @@
 use crate::offset_generator::{
     ReflectionSelection, ReflectionSelector, SelectionManifest, SelectionResolution,
-    classify_manifest, save_and_generate, save_manifest, suggested_alias, validate_alias,
+    classify_manifest, save_manifest, suggested_alias, validate_alias,
 };
+use crate::runtime_selection::{RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId};
 use crate::sdk_snapshot::{AggregateIdentity, BoundaryKind, SdkSelector, SdkSnapshot};
 use anyhow::Context;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -84,6 +85,14 @@ pub struct TuiState {
     should_quit: bool,
     manifest_path: PathBuf,
     output_path: PathBuf,
+    runtime_selection_mode: bool,
+    exit_action: Option<RuntimeSelectionAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeSelectionAction {
+    SaveOnly(RuntimeDiscoveryRequest),
+    SaveAndContinue(RuntimeDiscoveryRequest),
 }
 
 impl TuiState {
@@ -114,8 +123,20 @@ impl TuiState {
             should_quit: false,
             manifest_path,
             output_path,
+            runtime_selection_mode: false,
+            exit_action: None,
         };
         state.rebuild_browser();
+        state
+    }
+
+    pub fn new_for_runtime_selection(
+        index: SdkSnapshot,
+        manifest: SelectionManifest,
+        manifest_path: PathBuf,
+    ) -> Self {
+        let mut state = Self::new(index, manifest, manifest_path, PathBuf::new());
+        state.runtime_selection_mode = true;
         state
     }
 
@@ -265,6 +286,25 @@ impl TuiState {
         Ok(())
     }
 
+    pub fn toggle_runtime_target(
+        &mut self,
+        target: RuntimeDiscoveryTargetId,
+    ) -> anyhow::Result<()> {
+        if !self.manifest.runtime_targets.remove(&target) {
+            self.manifest.runtime_targets.insert(target);
+        }
+        self.manifest.runtime_request()?.validate()?;
+        self.dirty = true;
+        self.refresh_resolutions();
+        Ok(())
+    }
+
+    pub fn toggle_local_player_compatibility(&mut self) {
+        self.manifest.compatibility.local_player_alias =
+            !self.manifest.compatibility.local_player_alias;
+        self.dirty = true;
+    }
+
     pub fn navigate_selected(&mut self) -> anyhow::Result<()> {
         let row = self
             .selected_browser_row()
@@ -327,10 +367,10 @@ impl TuiState {
     }
 
     pub fn save_generate(&mut self) -> anyhow::Result<()> {
-        save_and_generate(
+        save_manifest(&self.manifest_path, &self.manifest)?;
+        crate::selected_publication::generate_artifacts(
             &self.index,
             &self.manifest,
-            &self.manifest_path,
             &self.output_path,
         )?;
         self.dirty = false;
@@ -342,19 +382,81 @@ impl TuiState {
         Ok(())
     }
 
-    fn automatic_lines(&self) -> Vec<String> {
-        let mut lines = self
-            .index
-            .bootstrap_discoveries
-            .iter()
-            .map(|record| {
+    pub fn save_and_stop(&mut self) -> anyhow::Result<()> {
+        self.save_only()?;
+        let request = self.manifest.runtime_request()?;
+        self.exit_action = Some(RuntimeSelectionAction::SaveOnly(request));
+        self.should_quit = true;
+        Ok(())
+    }
+
+    pub fn save_and_continue(&mut self) -> anyhow::Result<()> {
+        save_manifest(&self.manifest_path, &self.manifest)?;
+        let request = self.manifest.runtime_request()?;
+        self.dirty = false;
+        self.exit_action = Some(RuntimeSelectionAction::SaveAndContinue(request));
+        self.should_quit = true;
+        Ok(())
+    }
+
+    fn target_lines(&self) -> Vec<String> {
+        let request = self
+            .manifest
+            .runtime_request()
+            .unwrap_or_else(|_| RuntimeDiscoveryRequest::empty());
+        RuntimeDiscoveryTargetId::ALL
+            .into_iter()
+            .map(|target| {
+                let selected = self.manifest.runtime_targets.contains(&target);
+                let dependencies = request
+                    .prerequisites(target)
+                    .into_iter()
+                    .map(RuntimeDiscoveryTargetId::label)
+                    .collect::<Vec<_>>();
+                let aliases = target.canonical_aliases().join(", ");
                 format!(
-                    "[auto/read-only] bootstrap {:?} status={}",
-                    record.id(),
-                    record.status_name()
+                    "[{}] target {} | prerequisites: {} | aliases: {}{}",
+                    if selected { "x" } else { " " },
+                    target.label(),
+                    if dependencies.is_empty() {
+                        "none".into()
+                    } else {
+                        format!("{} (automatic/read-only)", dependencies.join(", "))
+                    },
+                    aliases,
+                    if target == RuntimeDiscoveryTargetId::ActorList {
+                        " | CURRENT_LEVEL property; ACTOR_CONTAINER/ACTORS_ARRAY runtime"
+                    } else {
+                        " | property aliases; typed live recipe optional"
+                    }
                 )
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn automatic_lines(&self) -> Vec<String> {
+        let mut lines = self.target_lines();
+        lines.push(format!(
+            "[{}] compatibility LOCAL_PLAYER (deprecated alias of LOCAL_PLAYERS)",
+            if self.manifest.compatibility.local_player_alias {
+                "x"
+            } else {
+                " "
+            }
+        ));
+        lines.extend(
+            self.index
+                .bootstrap_discoveries
+                .iter()
+                .map(|record| {
+                    format!(
+                        "[auto/read-only] bootstrap {:?} status={}",
+                        record.id(),
+                        record.status_name()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
         lines.extend(self.index.runtime_discoveries.iter().map(|record| {
             let status = record.outcome.status();
             match record.outcome.value() {
@@ -383,6 +485,17 @@ impl TuiState {
 
     fn selected_saved_index(&self) -> Option<usize> {
         (self.saved_selection < self.manifest.reflection.len()).then_some(self.saved_selection)
+    }
+
+    fn selected_target(&self) -> Option<RuntimeDiscoveryTargetId> {
+        let index = self
+            .saved_selection
+            .checked_sub(self.manifest.reflection.len())?;
+        RuntimeDiscoveryTargetId::ALL.get(index).copied()
+    }
+
+    fn selected_compatibility(&self) -> bool {
+        self.saved_selection == self.manifest.reflection.len() + RuntimeDiscoveryTargetId::ALL.len()
     }
 
     fn handle_key(&mut self, code: KeyCode) {
@@ -493,12 +606,28 @@ impl TuiState {
                 }
             }
             KeyCode::Char('s') => {
-                let result = self.save_only();
+                let result = if self.runtime_selection_mode {
+                    self.save_and_stop()
+                } else {
+                    self.save_only()
+                };
                 self.report(result);
             }
             KeyCode::Char('g') => {
-                let result = self.save_generate();
+                let result = if self.runtime_selection_mode {
+                    self.save_and_continue()
+                } else {
+                    self.save_generate()
+                };
                 self.report(result);
+            }
+            KeyCode::Char('t') => {
+                if let Some(target) = self.selected_target() {
+                    let result = self.toggle_runtime_target(target);
+                    self.report(result);
+                } else if self.selected_compatibility() {
+                    self.toggle_local_player_compatibility();
+                }
             }
             KeyCode::Char('q') => self.request_quit(),
             _ => {}
@@ -529,6 +658,26 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+pub fn run_runtime_selection(
+    index: SdkSnapshot,
+    manifest: SelectionManifest,
+    manifest_path: PathBuf,
+) -> anyhow::Result<RuntimeSelectionAction> {
+    let mut terminal = TerminalSession::enter()?;
+    let mut state = TuiState::new_for_runtime_selection(index, manifest, manifest_path);
+    while !state.should_quit {
+        terminal.terminal.draw(|frame| draw(frame, &state))?;
+        if let Event::Key(key) = event::read().context("read Runtime Discovery selector input")?
+            && key.kind == KeyEventKind::Press
+        {
+            state.handle_key(key.code);
+        }
+    }
+    state.exit_action.context(
+        "Runtime Discovery selection quit without saving; SDK remains available and no runtime attachment was opened",
+    )
 }
 
 struct TerminalSession {
@@ -600,7 +749,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
     };
     frame.render_widget(
         Paragraph::new(format!(
-            "Tab panes  / search  Enter inline  Backspace up  a add  r retarget  e rename  d remove  s save  g save+generate  q quit\n{}\n{}",
+            "Tab panes  / search  Enter inline  Backspace up  a add  r retarget  e rename  d remove  t toggle target/compat  s save-only  g save+continue/generate  q quit\n{}\n{}",
             input, state.message
         ))
         .wrap(Wrap { trim: true })
@@ -861,6 +1010,8 @@ mod tests {
             ]),
             bootstrap_discoveries,
             runtime_discoveries,
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
         }
     }
 
@@ -953,6 +1104,7 @@ mod tests {
                 diagnostic: "runtime state was unsuitable".into(),
             };
         let lines = state.automatic_lines();
+        assert!(lines.iter().any(|line| line.contains("target Actor List")));
         assert!(lines.iter().any(|line| line.contains("bootstrap Decrypt")));
         assert!(lines.iter().any(|line| {
             line.contains("runtime GWorld") && line.contains("status=Unsupported")
@@ -960,7 +1112,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .all(|line| line.starts_with("[auto/read-only]"))
+                .any(|line| line.starts_with("[auto/read-only] runtime"))
         );
         assert!(state.manifest.reflection.is_empty());
         state.active_pane = Pane::Saved;
@@ -969,6 +1121,30 @@ mod tests {
         }
         assert_eq!(state.saved_selection, lines.len() - 1);
         assert!(state.selected_saved_index().is_none());
+    }
+
+    #[test]
+    fn runtime_target_selection_expands_read_only_dependencies_and_compatibility() {
+        let mut state = state();
+        state
+            .toggle_runtime_target(RuntimeDiscoveryTargetId::LocalPawn)
+            .unwrap();
+        let request = state.manifest.runtime_request().unwrap();
+        assert!(request.requests(RuntimeDiscoveryTargetId::LocalPawn));
+        assert!(request.includes(RuntimeDiscoveryTargetId::PlayerController));
+        assert!(
+            !state
+                .manifest
+                .runtime_targets
+                .contains(&RuntimeDiscoveryTargetId::PlayerController)
+        );
+        assert!(state.target_lines().iter().any(|line| {
+            line.contains("Local Pawn")
+                && line.contains("Player Controller (automatic/read-only)")
+                && line.contains("LOCAL_PAWN")
+        }));
+        state.toggle_local_player_compatibility();
+        assert!(state.manifest.compatibility.local_player_alias);
     }
 
     #[test]

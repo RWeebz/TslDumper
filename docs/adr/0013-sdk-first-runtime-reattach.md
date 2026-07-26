@@ -53,6 +53,15 @@ provenance must still agree. A mismatch fails closed. Live churn inside the
 same process is handled by the existing bounded semantic validators; it never
 authorizes a stale or default value.
 
+On Windows, the CLI identifies the initial candidate with
+`FindWindowW(L"UnrealWindow", null)` and obtains its PID with
+`GetWindowThreadProcessId`. It then requires the expected readable
+`TslGame.exe` module and matching PE identity before capture. Failure to obtain
+or validate that window-derived PID fails closed; production semantic discovery
+must not fall back to process-name enumeration or resident-memory ranking. The
+validated PID, not a repeated window or process-name lookup, is pinned for the
+second attachment.
+
 The second phase may read retained object addresses but cannot initialize or
 walk GNames or GObjects again. Runtime results continue to depend on the same
 capture ID and accepted bootstrap/reflection records. The detached Offset

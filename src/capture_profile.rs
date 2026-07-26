@@ -5,6 +5,7 @@
 //! first milestone intentionally defers skeletal and trajectory discoveries
 //! without silently treating their omissions as values.
 
+use crate::runtime_selection::{RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId};
 use crate::sdk_snapshot::{
     BootstrapDiscoveryId, BuildIdentity, CandidateAccounting, CaptureId, DiscoveryOutcome,
     RuntimeDiscoveryRecord, RuntimeOffsetId, SdkProvenance, SdkSnapshot,
@@ -70,6 +71,8 @@ pub struct CaptureRequest {
     pub requested_optional: BTreeSet<OptionalCapability>,
     #[serde(default)]
     pub runtime_sampling: RuntimeSampling,
+    #[serde(default)]
+    pub runtime_discovery: RuntimeDiscoveryRequest,
 }
 
 impl Default for CaptureRequest {
@@ -84,6 +87,16 @@ impl CaptureRequest {
             profile: OutputProfile::FirstMilestone,
             requested_optional: BTreeSet::new(),
             runtime_sampling: RuntimeSampling::default(),
+            runtime_discovery: RuntimeDiscoveryRequest::fixed_first_milestone(),
+        }
+    }
+
+    pub fn sdk_only() -> Self {
+        Self {
+            profile: OutputProfile::FirstMilestone,
+            requested_optional: BTreeSet::new(),
+            runtime_sampling: RuntimeSampling::default(),
+            runtime_discovery: RuntimeDiscoveryRequest::empty(),
         }
     }
 
@@ -103,7 +116,31 @@ impl CaptureRequest {
     }
 
     pub fn should_run(&self, id: RuntimeOffsetId) -> bool {
-        self.requirements().required_runtime.contains(&id)
+        let requested_target = match id {
+            RuntimeOffsetId::GWorld => !self.runtime_discovery.is_empty(),
+            RuntimeOffsetId::ActorsArray => self
+                .runtime_discovery
+                .includes(RuntimeDiscoveryTargetId::ActorList),
+            RuntimeOffsetId::GameInstance
+            | RuntimeOffsetId::LocalPlayers
+            | RuntimeOffsetId::PlayerController => self
+                .runtime_discovery
+                .includes(RuntimeDiscoveryTargetId::PlayerController),
+            RuntimeOffsetId::AcknowledgedPawn | RuntimeOffsetId::ControllerPawn => self
+                .runtime_discovery
+                .includes(RuntimeDiscoveryTargetId::LocalPawn),
+            RuntimeOffsetId::PlayerCameraManager => self
+                .runtime_discovery
+                .includes(RuntimeDiscoveryTargetId::CameraManager),
+            RuntimeOffsetId::RootComponent => self
+                .runtime_discovery
+                .includes(RuntimeDiscoveryTargetId::RootComponent),
+            RuntimeOffsetId::ComponentToWorld
+            | RuntimeOffsetId::RootComponentTranslation
+            | RuntimeOffsetId::ComponentVelocity => false,
+            RuntimeOffsetId::BoneArray | RuntimeOffsetId::TrajectoryGravityZ => false,
+        };
+        requested_target
             || self
                 .requested_optional
                 .iter()
@@ -135,7 +172,10 @@ impl CaptureRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileRequirements {
     pub required_bootstrap: BTreeSet<BootstrapDiscoveryId>,
+    /// Core publication gate. Runtime enrichment is attempted separately and
+    /// degrades atomically to `None` when any complete branch is unavailable.
     pub required_runtime: BTreeSet<RuntimeOffsetId>,
+    pub enrichment_runtime: BTreeSet<RuntimeOffsetId>,
     pub deferred_runtime: BTreeSet<RuntimeOffsetId>,
 }
 
@@ -152,15 +192,12 @@ impl ProfileRequirements {
                 ]
                 .into_iter()
                 .collect(),
-                required_runtime: [
-                    RuntimeOffsetId::GWorld,
+                required_runtime: [RuntimeOffsetId::GWorld].into_iter().collect(),
+                enrichment_runtime: [
                     RuntimeOffsetId::ActorsArray,
                     RuntimeOffsetId::GameInstance,
                     RuntimeOffsetId::LocalPlayers,
                     RuntimeOffsetId::PlayerController,
-                    RuntimeOffsetId::ComponentToWorld,
-                    RuntimeOffsetId::RootComponentTranslation,
-                    RuntimeOffsetId::ComponentVelocity,
                 ]
                 .into_iter()
                 .collect(),
@@ -243,6 +280,11 @@ impl ProfileRequirements {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_enrichment_runtime(&self, id: RuntimeOffsetId) -> bool {
+        self.enrichment_runtime.contains(&id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_deferred_runtime(&self, id: RuntimeOffsetId) -> bool {
         self.deferred_runtime.contains(&id)
     }
@@ -284,7 +326,12 @@ mod tests {
     fn first_milestone_requires_only_included_runtime_results() {
         let requirements = CaptureRequest::first_milestone().requirements();
         assert!(requirements.is_required_runtime(RuntimeOffsetId::GWorld));
-        assert!(requirements.is_required_runtime(RuntimeOffsetId::ComponentVelocity));
+        assert!(requirements.is_enrichment_runtime(RuntimeOffsetId::ActorsArray));
+        assert!(requirements.is_enrichment_runtime(RuntimeOffsetId::GameInstance));
+        assert!(requirements.is_enrichment_runtime(RuntimeOffsetId::LocalPlayers));
+        assert!(requirements.is_enrichment_runtime(RuntimeOffsetId::PlayerController));
+        assert!(!requirements.is_required_runtime(RuntimeOffsetId::ComponentVelocity));
+        assert!(!requirements.is_enrichment_runtime(RuntimeOffsetId::ComponentVelocity));
         assert!(!requirements.is_required_runtime(RuntimeOffsetId::BoneArray));
         assert!(!requirements.is_required_runtime(RuntimeOffsetId::TrajectoryGravityZ));
         assert!(requirements.is_deferred_runtime(RuntimeOffsetId::BoneArray));
@@ -392,6 +439,8 @@ mod tests {
             packages: Default::default(),
             bootstrap_discoveries,
             runtime_discoveries,
+            runtime_request: RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
         };
         CaptureRequest::first_milestone()
             .requirements()
@@ -418,5 +467,38 @@ mod tests {
                 .require_accepted(&snapshot)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn selected_requests_run_only_their_dependency_closed_runtime_detectors() {
+        let local_pawn = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::LocalPawn].into_iter().collect(),
+            Default::default(),
+        )
+        .unwrap();
+        let request = CaptureRequest::sdk_only();
+        assert!(!request.should_run(RuntimeOffsetId::GWorld));
+
+        let request = CaptureRequest {
+            runtime_discovery: local_pawn,
+            ..CaptureRequest::sdk_only()
+        };
+        for id in [
+            RuntimeOffsetId::GWorld,
+            RuntimeOffsetId::GameInstance,
+            RuntimeOffsetId::LocalPlayers,
+            RuntimeOffsetId::PlayerController,
+            RuntimeOffsetId::AcknowledgedPawn,
+            RuntimeOffsetId::ControllerPawn,
+        ] {
+            assert!(request.should_run(id), "{id:?} should be dependency-closed");
+        }
+        for id in [
+            RuntimeOffsetId::ActorsArray,
+            RuntimeOffsetId::PlayerCameraManager,
+            RuntimeOffsetId::RootComponent,
+        ] {
+            assert!(!request.should_run(id), "{id:?} was not requested");
+        }
     }
 }

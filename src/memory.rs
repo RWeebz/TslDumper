@@ -738,11 +738,47 @@ impl AttachedProcess {
     ) -> anyhow::Result<Self> {
         tuning.validate()?;
         let selected = select_process(process)?;
-        let selected_pid = selected.pid as u64;
+        Self::attach_pid_with_working_set(
+            transport,
+            selected.pid,
+            process,
+            driver_address,
+            tuning,
+            Some(selected.working_set_size),
+        )
+    }
+
+    /// Attach to an already selected PID. This is the semantic-production
+    /// route's no-fallback boundary: callers may pin the PID obtained from the
+    /// Unreal window and reuse it for the second attachment without process
+    /// enumeration or resident-memory ranking.
+    pub fn attach_pid(
+        transport: MemoryTransport,
+        pid: u32,
+        process: &str,
+        driver_address: &str,
+        tuning: MemoryTuning,
+    ) -> anyhow::Result<Self> {
+        Self::attach_pid_with_working_set(transport, pid, process, driver_address, tuning, None)
+    }
+
+    fn attach_pid_with_working_set(
+        transport: MemoryTransport,
+        pid: u32,
+        process: &str,
+        driver_address: &str,
+        tuning: MemoryTuning,
+        working_set_size: Option<u64>,
+    ) -> anyhow::Result<Self> {
+        tuning.validate()?;
+        if pid == 0 {
+            anyhow::bail!("target PID cannot be zero");
+        }
+        let selected_pid = u64::from(pid);
         let (memory, pid, module_base) = match transport {
             MemoryTransport::Process => {
-                let module_base = find_module_base(selected.pid, process)?;
-                let memory = ProcessMemory::attach(selected.pid, tuning.read_workers)?;
+                let module_base = find_module_base(pid, process)?;
+                let memory = ProcessMemory::attach(pid, tuning.read_workers)?;
                 (SelectedMemory::Process(memory), selected_pid, module_base)
             }
             MemoryTransport::Driver => {
@@ -767,7 +803,7 @@ impl AttachedProcess {
         tracing::info!(
             transport = %transport,
             pid,
-            working_set_size = selected.working_set_size,
+            working_set_size = working_set_size.map(|value| value.to_string()).unwrap_or_else(|| "not-ranked".into()),
             module_base = format!("0x{module_base:016X}"),
             read_workers = if transport == MemoryTransport::Driver {
                 DRIVER_MAX_IN_FLIGHT_READS
@@ -782,9 +818,54 @@ impl AttachedProcess {
             memory,
             module_base,
             tuning,
-            pid: selected.pid,
+            pid: pid as u32,
         })
     }
+}
+
+/// Select the production semantic target through the game window class only.
+/// No process-name enumeration or resident-memory ranking is used here.
+pub fn unreal_window_pid() -> anyhow::Result<u32> {
+    unreal_window_pid_with(&SystemUnrealWindowLookup)
+}
+
+trait UnrealWindowLookup {
+    fn lookup(&self) -> anyhow::Result<Option<(u32, u32)>>;
+}
+
+struct SystemUnrealWindowLookup;
+
+impl UnrealWindowLookup for SystemUnrealWindowLookup {
+    fn lookup(&self) -> anyhow::Result<Option<(u32, u32)>> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+        use windows::core::PCWSTR;
+
+        let class = std::ffi::OsStr::new("UnrealWindow")
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let window = match unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+            Ok(window) => window,
+            Err(_) => return Ok(None),
+        };
+        let mut pid = 0u32;
+        let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        Ok(Some((thread, pid)))
+    }
+}
+
+fn unreal_window_pid_with(lookup: &impl UnrealWindowLookup) -> anyhow::Result<u32> {
+    let Some((thread, pid)) = lookup
+        .lookup()
+        .context("query the UnrealWindow class and owning process")?
+    else {
+        anyhow::bail!("UnrealWindow is absent; no process-name fallback is allowed")
+    };
+    if thread == 0 || pid == 0 {
+        anyhow::bail!("UnrealWindow did not yield a valid process ID");
+    }
+    Ok(pid)
 }
 
 fn enumerate_process_ids(process_name: &str) -> anyhow::Result<Vec<u32>> {
@@ -980,6 +1061,35 @@ impl MemoryReader for FakeMemory {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeWindowLookup(Option<(u32, u32)>);
+
+    impl UnrealWindowLookup for FakeWindowLookup {
+        fn lookup(&self) -> anyhow::Result<Option<(u32, u32)>> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn unreal_window_selection_fails_closed_and_returns_only_a_nonzero_pid() {
+        let absent = unreal_window_pid_with(&FakeWindowLookup(None)).unwrap_err();
+        assert!(format!("{absent:#}").contains("no process-name fallback"));
+        assert!(unreal_window_pid_with(&FakeWindowLookup(Some((0, 42)))).is_err());
+        assert!(unreal_window_pid_with(&FakeWindowLookup(Some((7, 0)))).is_err());
+        assert_eq!(
+            unreal_window_pid_with(&FakeWindowLookup(Some((7, 42)))).unwrap(),
+            42
+        );
+
+        let source = include_str!("memory.rs");
+        let route = source
+            .split("pub fn unreal_window_pid()")
+            .nth(1)
+            .and_then(|tail| tail.split("fn enumerate_process_ids(").next())
+            .unwrap();
+        assert!(!route.contains("select_process("));
+        assert!(!route.contains("working_set_size"));
+    }
 
     #[test]
     fn scattered_read_batches_stay_within_proven_safe_response_budget() {

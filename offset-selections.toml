@@ -3,8 +3,10 @@ profile = "first_milestone"
 
 [[reflection]]
 name = "CURRENT_LEVEL"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -13,8 +15,10 @@ property = "CurrentLevel"
 
 [[reflection]]
 name = "ROOT_COMPONENT"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -23,8 +27,10 @@ property = "RootComponent"
 
 [[reflection]]
 name = "SPECTATED_COUNT"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -33,8 +39,10 @@ property = "_1eb4cd735f"
 
 [[reflection]]
 name = "PLAYER_CAMERA_MANAGER"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -43,8 +51,10 @@ property = "PlayerCameraManager"
 
 [[reflection]]
 name = "LOCAL_PAWN"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -53,8 +63,10 @@ property = "_f354dd8dab"
 
 [[reflection]]
 name = "CONTROLLER_PAWN"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -63,8 +75,10 @@ property = "Pawn"
 
 [[reflection]]
 name = "TEAM_ID"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -73,8 +87,10 @@ property = "_9c22d38e92"
 
 [[reflection]]
 name = "MESH"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -83,8 +99,10 @@ property = "Mesh"
 
 [[reflection]]
 name = "GENDER"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -93,8 +111,10 @@ property = "Gender"
 
 [[reflection]]
 name = "ANIM_SCRIPT_INSTANCE"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -103,8 +123,10 @@ property = "AnimScriptInstance"
 
 [[reflection]]
 name = "VEHICLE_RIDER_COMPONENT"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -113,8 +135,10 @@ property = "VehicleRiderComponent"
 
 [[reflection]]
 name = "LAST_VEHICLE_PAWN"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -123,13 +147,16 @@ property = "_5f4e4bb905"
 
 [[reflection]]
 name = "REPLICATED_MOVEMENT"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
 owner = "Actor"
 property = "ReplicatedMovement"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
@@ -138,8 +165,10 @@ property = "_ee6f6107eb"
 
 [[reflection]]
 name = "SEAT_INDEX"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -148,18 +177,22 @@ property = "SeatIndex"
 
 [[reflection]]
 name = "CAMERA_CACHE_FOV"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
 owner = "PlayerCameraManager"
 property = "_6335449dc4"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
 owner = "*9d56dd3f63"
 property = "_46fa0679ed"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
@@ -168,18 +201,22 @@ property = "FOV"
 
 [[reflection]]
 name = "CAMERA_CACHE_LOCATION"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
 owner = "PlayerCameraManager"
 property = "_6335449dc4"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
 owner = "*9d56dd3f63"
 property = "_46fa0679ed"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
@@ -188,18 +225,22 @@ property = "Location"
 
 [[reflection]]
 name = "CAMERA_CACHE_ROTATION"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
 owner = "PlayerCameraManager"
 property = "_6335449dc4"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
 owner = "*9d56dd3f63"
 property = "_46fa0679ed"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
@@ -208,8 +249,10 @@ property = "Rotation"
 
 [[reflection]]
 name = "WEAPON_PROCESSOR"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -218,8 +261,10 @@ property = "WeaponProcessor"
 
 [[reflection]]
 name = "EQUIPPED_WEAPONS"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -228,13 +273,16 @@ property = "_c39f86b6f7"
 
 [[reflection]]
 name = "CURRENT_WEAPON_INDEX"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
 owner = "WeaponProcessorComponent"
 property = "_1b2cc5427b"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "struct"
@@ -243,8 +291,10 @@ property = "_0dcab2c586"
 
 [[reflection]]
 name = "WEAPON_TRAJECTORY_DATA"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -253,8 +303,10 @@ property = "WeaponTrajectoryData"
 
 [[reflection]]
 name = "TRAJECTORY_CONFIG"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -263,8 +315,10 @@ property = "_d928d0001b"
 
 [[reflection]]
 name = "MESH_3P"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -273,8 +327,10 @@ property = "_a1810e71ce"
 
 [[reflection]]
 name = "FIRING_ATTACH_POINT"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -283,8 +339,10 @@ property = "_7f2392564d"
 
 [[reflection]]
 name = "SCOPING_ATTACH_POINT"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
@@ -293,13 +351,16 @@ property = "ScopingAttachPoint"
 
 [[reflection]]
 name = "WEAPON_CONFIG_WEAPON_CLASS"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "class"
 owner = "TslWeapon"
 property = "WeaponConfig"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "struct"
@@ -308,8 +369,10 @@ property = "_f48ff329e1"
 
 [[reflection]]
 name = "BALLISTIC_CURVE"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "struct"
@@ -318,8 +381,10 @@ property = "_cfe9e38b31"
 
 [[reflection]]
 name = "FLOAT_CURVES"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "class"
@@ -328,8 +393,10 @@ property = "_a289dc7667"
 
 [[reflection]]
 name = "KEYS"
+
 [reflection.selector]
 kind = "exact_path"
+
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"

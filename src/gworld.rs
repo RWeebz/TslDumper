@@ -3,14 +3,19 @@ use crate::bootstrap::CapturedModule;
 use crate::bootstrap::WritableSection;
 use crate::decrypt::PointerDecrypt;
 use crate::objects::ObjectSnapshot;
-use crate::sdk_snapshot::RuntimePointerRecipe;
+use crate::sdk_snapshot::{
+    DiscoveryDebugCandidate, DiscoveryDebugPointerStep, DiscoveryReference, RuntimeOffsetId,
+    RuntimePointerRecipe,
+};
 #[cfg(test)]
 use anyhow::Context;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
 
 const ENGINE_WORLD_CLASS: &str = "/Script/Engine.World";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GWorldDiscovery {
     pub rva: u32,
     pub world_address: u64,
@@ -19,12 +24,14 @@ pub struct GWorldDiscovery {
     pub pattern_match_count: u32,
     pub decoded_pattern_target_count: u32,
     pub pointer_recipe: RuntimePointerRecipe,
+    pub debug_candidates: Vec<DiscoveryDebugCandidate>,
 }
 
 #[derive(Debug)]
 pub(crate) struct GWorldSelectionFailure {
     accounting: crate::sdk_snapshot::CandidateAccounting,
     diagnostic: String,
+    debug_candidates: Vec<DiscoveryDebugCandidate>,
 }
 
 impl GWorldSelectionFailure {
@@ -34,6 +41,10 @@ impl GWorldSelectionFailure {
 
     pub(crate) fn diagnostic(&self) -> &str {
         &self.diagnostic
+    }
+
+    pub(crate) fn debug_candidates(&self) -> &[DiscoveryDebugCandidate] {
+        &self.debug_candidates
     }
 }
 
@@ -65,6 +76,7 @@ fn world_objects(objects: &ObjectSnapshot) -> anyhow::Result<HashSet<u64>> {
     Ok(worlds)
 }
 
+#[cfg(test)]
 fn decoded_worlds(
     raw: u64,
     decrypt: &impl PointerDecrypt,
@@ -108,6 +120,7 @@ pub fn discover(
             accepted: 0,
         },
         diagnostic: format!("identify exact retained World instances: {error:#}"),
+        debug_candidates: Vec::new(),
     })?;
     let mut candidates = BTreeMap::<(u32, RuntimePointerRecipe), u64>::new();
     let mut candidates_examined = 0u32;
@@ -195,13 +208,15 @@ pub fn discover(
         pattern_match_count,
         decoded_pattern_target_count: pattern_targets.len().try_into().unwrap_or(u32::MAX),
         pointer_recipe,
+        debug_candidates: Vec::new(),
     })
 }
 
 /// Catalog-only GWorld selection for production capture.  The closed direct
 /// store decoder exposes every RIP-relative target; retained exact World
-/// identity and the explicit raw/Xe recipe determine viability.  A writable
-/// scan is intentionally not a fallback on this route.
+/// identity after one current-invocation Xe transition determines viability.
+/// Raw values remain diagnostic evidence, never a production UWORLD recipe.
+/// A writable scan is intentionally not a fallback on this route.
 pub(crate) fn discover_from_catalog(
     objects: &ObjectSnapshot,
     decrypt: &impl PointerDecrypt,
@@ -217,6 +232,7 @@ pub(crate) fn discover_from_catalog(
             accepted: 0,
         },
         diagnostic: format!("identify exact retained World instances: {error:#}"),
+        debug_candidates: Vec::new(),
     })?;
     let targets = catalog.rip_relative_targets(PatternTargetKind::GWorld);
     let raw_sites = catalog.raw_site_count(PatternTargetKind::GWorld);
@@ -229,18 +245,102 @@ pub(crate) fn discover_from_catalog(
             },
             diagnostic: "validated GWorld catalog alternatives decoded no direct-store targets"
                 .into(),
+            debug_candidates: Vec::new(),
         });
     }
     let mut candidates = BTreeMap::<(u32, RuntimePointerRecipe), u64>::new();
-    for target in &targets {
+    let mut debug_candidates = Vec::with_capacity(targets.len());
+    for (candidate_index, target) in targets.iter().enumerate() {
         let Some(raw) = section_qword(sections, *target) else {
+            debug_candidates.push(DiscoveryDebugCandidate {
+                discovery: DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+                candidate_index: candidate_index.try_into().unwrap_or(u32::MAX),
+                storage_rva: Some(*target),
+                steps: vec![DiscoveryDebugPointerStep {
+                    label: "Module::GWorld storage".into(),
+                    member_offset: None,
+                    raw_values: Vec::new(),
+                    raw_decoded_values: Vec::new(),
+                    xe_decoded_values: Vec::new(),
+                    selected_recipe: None,
+                    selected_values: Vec::new(),
+                }],
+                accepted: false,
+                rejection_predicates: vec![
+                    "catalog-decoded storage is outside the captured readable writable sections"
+                        .into(),
+                ],
+            });
             continue;
         };
-        for (world, recipe) in decoded_worlds(raw, decrypt, &worlds) {
-            candidates.insert((*target, recipe), world);
+        let xe_decoded = decrypt.decrypt_ptr(raw);
+        let raw_is_world = worlds.contains(&raw);
+        let xe_is_world = xe_decoded != raw && worlds.contains(&xe_decoded);
+        if xe_is_world && !raw_is_world {
+            candidates.insert(
+                (*target, RuntimePointerRecipe::CurrentInvocationXe),
+                xe_decoded,
+            );
         }
+        let (selected_value, pointer_recipe) = match (raw_is_world, xe_is_world) {
+            (false, true) => (
+                Some(xe_decoded),
+                Some(RuntimePointerRecipe::CurrentInvocationXe),
+            ),
+            _ => (None, None),
+        };
+        let mut rejection_predicates = Vec::new();
+        if !raw_is_world {
+            rejection_predicates
+                .push("raw value is not an exact retained World identity (diagnostic)".into());
+        }
+        if !xe_is_world {
+            rejection_predicates
+                .push("Xe-decoded value is not an exact retained World identity".into());
+        }
+        if raw_is_world {
+            rejection_predicates.push(
+                "raw value resolved to a World identity, but production UWORLD requires an unambiguous Xe transition"
+                    .into(),
+            );
+        }
+        if raw_is_world && xe_is_world {
+            rejection_predicates.push(
+                "raw and Xe decoding resolve distinct exact World identities at one storage".into(),
+            );
+        }
+        debug_candidates.push(DiscoveryDebugCandidate {
+            discovery: DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+            candidate_index: candidate_index.try_into().unwrap_or(u32::MAX),
+            storage_rva: Some(*target),
+            steps: vec![DiscoveryDebugPointerStep {
+                label: "Module::GWorld storage".into(),
+                member_offset: None,
+                raw_values: vec![raw],
+                raw_decoded_values: vec![raw],
+                xe_decoded_values: vec![xe_decoded],
+                selected_recipe: pointer_recipe,
+                selected_values: selected_value.into_iter().collect(),
+            }],
+            accepted: false,
+            rejection_predicates,
+        });
     }
     if candidates.len() != 1 {
+        if candidates.len() > 1 {
+            for candidate in &mut debug_candidates {
+                if candidate
+                    .steps
+                    .iter()
+                    .any(|step| !step.selected_values.is_empty())
+                {
+                    candidate.rejection_predicates.push(
+                        "another storage or decoding candidate also passed exact World identity"
+                            .into(),
+                    );
+                }
+            }
+        }
         return Err(GWorldSelectionFailure {
             accounting: crate::sdk_snapshot::CandidateAccounting {
                 examined: targets.len().try_into().unwrap_or(u32::MAX),
@@ -254,10 +354,21 @@ pub(crate) fn discover_from_catalog(
                 targets.len(),
                 worlds.len(),
             ),
+            debug_candidates,
         });
     }
     let (&(rva, pointer_recipe), &world_address) =
         candidates.first_key_value().expect("one candidate");
+    if let Some(candidate) = debug_candidates.iter_mut().find(|candidate| {
+        candidate.storage_rva == Some(rva)
+            && candidate.steps.first().is_some_and(|step| {
+                step.selected_recipe == Some(pointer_recipe)
+                    && step.selected_values == [world_address]
+            })
+    }) {
+        candidate.accepted = true;
+        candidate.rejection_predicates.clear();
+    }
     Ok(GWorldDiscovery {
         rva,
         world_address,
@@ -266,6 +377,7 @@ pub(crate) fn discover_from_catalog(
         pattern_match_count: raw_sites,
         decoded_pattern_target_count: targets.len().try_into().unwrap_or(u32::MAX),
         pointer_recipe,
+        debug_candidates,
     })
 }
 
@@ -284,6 +396,14 @@ mod tests {
     impl PointerDecrypt for IdentityDecrypt {
         fn decrypt_ptr(&self, value: u64) -> u64 {
             value
+        }
+    }
+
+    struct XorDecrypt;
+
+    impl PointerDecrypt for XorDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            value ^ 0xA5A5_5A5A
         }
     }
 
@@ -326,6 +446,7 @@ mod tests {
                 pattern_match_count: 0,
                 decoded_pattern_target_count: 0,
                 pointer_recipe: RuntimePointerRecipe::Raw,
+                debug_candidates: Vec::new(),
             }
         );
     }
@@ -444,7 +565,8 @@ mod tests {
         // The catalog-authorized slot and a plausible unlisted slot both
         // contain retained World pointers.  Only the direct-store target is
         // admissible on the production path.
-        bytes[0x08..0x10].copy_from_slice(&0x4000u64.to_le_bytes());
+        let encrypted_world = 0x4000u64 ^ 0xA5A5_5A5A;
+        bytes[0x08..0x10].copy_from_slice(&encrypted_world.to_le_bytes());
         bytes[0x18..0x20].copy_from_slice(&0x4000u64.to_le_bytes());
         let section = WritableSection {
             name: ".data".into(),
@@ -453,23 +575,66 @@ mod tests {
         };
 
         let discovery =
-            discover_from_catalog(&objects(), &IdentityDecrypt, &[section], &catalog).unwrap();
+            discover_from_catalog(&objects(), &XorDecrypt, &[section], &catalog).unwrap();
         assert_eq!(discovery.rva, target_rva);
-        assert_eq!(discovery.pointer_recipe, RuntimePointerRecipe::Raw);
+        assert_eq!(
+            discovery.pointer_recipe,
+            RuntimePointerRecipe::CurrentInvocationXe
+        );
         assert_eq!(discovery.candidates_examined, 1);
+        assert_eq!(discovery.debug_candidates.len(), 1);
+        assert_eq!(discovery.debug_candidates[0].storage_rva, Some(target_rva));
+        assert_eq!(
+            discovery.debug_candidates[0].steps[0].raw_values,
+            [encrypted_world]
+        );
+        assert_eq!(
+            discovery.debug_candidates[0].steps[0].xe_decoded_values,
+            [0x4000]
+        );
+        assert!(discovery.debug_candidates[0].accepted);
+        assert!(
+            discovery.debug_candidates[0]
+                .rejection_predicates
+                .is_empty()
+        );
+
+        let mut raw_world_bytes = vec![0u8; 0x40];
+        raw_world_bytes[0x08..0x10].copy_from_slice(&0x4000u64.to_le_bytes());
+        let raw_world = discover_from_catalog(
+            &objects(),
+            &XorDecrypt,
+            &[WritableSection {
+                name: ".data".into(),
+                rva: 0x5000,
+                bytes: raw_world_bytes,
+            }],
+            &catalog,
+        )
+        .expect_err("a raw World pointer cannot satisfy encrypted UWORLD authority");
+        assert_eq!(raw_world.accounting().viable, 0);
+        assert!(
+            raw_world.debug_candidates()[0]
+                .rejection_predicates
+                .iter()
+                .any(|reason| reason.contains("requires an unambiguous Xe transition"))
+        );
 
         let missing_section = WritableSection {
             name: ".data".into(),
             rva: 0x5000,
             bytes: vec![0u8; 0x40],
         };
-        let error =
-            discover_from_catalog(&objects(), &IdentityDecrypt, &[missing_section], &catalog)
-                .expect_err("an authorized store without a retained World must fail closed");
+        let error = discover_from_catalog(&objects(), &XorDecrypt, &[missing_section], &catalog)
+            .expect_err("an authorized store without a retained World must fail closed");
         let failure = error;
         assert_eq!(failure.accounting().examined, 1);
         assert_eq!(failure.accounting().viable, 0);
         assert_eq!(failure.accounting().accepted, 0);
+        assert_eq!(failure.debug_candidates().len(), 1);
+        assert_eq!(failure.debug_candidates()[0].steps[0].raw_values, [0]);
+        assert!(!failure.debug_candidates()[0].accepted);
+        assert_eq!(failure.debug_candidates()[0].rejection_predicates.len(), 2);
 
         let second_instruction_rva = 0x120u32;
         let second_target_rva = 0x5018u32;
@@ -506,11 +671,11 @@ mod tests {
         .decode_all(&two_site_module)
         .unwrap();
         let mut two_world_slots = vec![0u8; 0x40];
-        two_world_slots[0x08..0x10].copy_from_slice(&0x4000u64.to_le_bytes());
-        two_world_slots[0x18..0x20].copy_from_slice(&0x4000u64.to_le_bytes());
+        two_world_slots[0x08..0x10].copy_from_slice(&encrypted_world.to_le_bytes());
+        two_world_slots[0x18..0x20].copy_from_slice(&encrypted_world.to_le_bytes());
         let error = discover_from_catalog(
             &objects(),
-            &IdentityDecrypt,
+            &XorDecrypt,
             &[WritableSection {
                 name: ".data".into(),
                 rva: 0x5000,
@@ -522,5 +687,13 @@ mod tests {
         assert_eq!(error.accounting().examined, 2);
         assert_eq!(error.accounting().viable, 2);
         assert_eq!(error.accounting().accepted, 0);
+        assert_eq!(error.debug_candidates().len(), 2);
+        assert!(error.debug_candidates().iter().all(|candidate| {
+            !candidate.accepted
+                && candidate
+                    .rejection_predicates
+                    .iter()
+                    .any(|reason| reason.contains("another storage"))
+        }));
     }
 }

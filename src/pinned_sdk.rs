@@ -279,8 +279,10 @@ impl CurrentBuild6A59Cc87Definition {
         Ok(BoundCurrentBuild {
             decrypt: DiscoveredDecrypt {
                 routine_storage_rva: decrypt_rva,
+                routine_storage_aliases: vec![decrypt_rva],
                 keyed_storage_rva: decrypt_rva,
                 secondary_keyed_storage_rva: decrypt_rva,
+                keyed_storage_pair_aliases: vec![[decrypt_rva, decrypt_rva]],
                 executable_extent: 35,
             },
             gnames: DiscoveredGNames {

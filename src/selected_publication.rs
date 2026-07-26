@@ -1,0 +1,2126 @@
+//! Transactional publication for the caller-selected Offset Catalog.
+//!
+//! This artifact is intentionally separate from the fixed five-symbol Core
+//! Offset Catalog. Property aliases retain exact SDK authority; native runtime
+//! aliases exist only when their complete selected target recipe was accepted.
+
+use crate::offset_generator::{
+    ReflectionSelector, SelectionManifest, classify_manifest, validate_manifest,
+};
+use crate::runtime_publication::{HexU32, HexU64, PublishedBuildIdentity};
+use crate::runtime_selection::{
+    RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId, RuntimeTargetBlocker,
+};
+use crate::sdk_snapshot::{
+    BoundaryKind, CaptureId, DiscoveryStatus, RuntimeArrayOwner, RuntimeDiscoveryValue,
+    RuntimeOffsetId, RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
+    RuntimeTargetRecipe, RuntimeTransitionKind, SdkSelector, SdkSnapshot, SemanticAnchor,
+    ValidationEvidence,
+};
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 5;
+pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedOffsetCatalog {
+    pub schema_version: u32,
+    pub build: PublishedBuildIdentity,
+    pub capture_id: CaptureId,
+    pub request: RuntimeDiscoveryRequest,
+    pub availability: Vec<SelectedTargetAvailability>,
+    pub items: Vec<SelectedCatalogItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedTargetAvailability {
+    pub target: RuntimeDiscoveryTargetId,
+    pub status: DiscoveryStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectedCatalogItem {
+    Alias {
+        name: String,
+        value: HexU64,
+        authority: SelectedAliasAuthority,
+    },
+    Recipe {
+        name: String,
+        target: RuntimeDiscoveryTargetId,
+        recipe: PublishedTargetRecipe,
+    },
+}
+
+impl SelectedCatalogItem {
+    fn name(&self) -> &str {
+        match self {
+            Self::Alias { name, .. } | Self::Recipe { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "authority", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectedAliasAuthority {
+    PropertyOffsetAlias {
+        source: SelectedPropertyAliasSource,
+        path: Vec<SdkSelector>,
+        component_offsets: Vec<HexU32>,
+        #[serde(default)]
+        deprecated: bool,
+    },
+    RuntimeOffsetAlias {
+        target: RuntimeDiscoveryTargetId,
+        discovery: RuntimeOffsetId,
+        edge_index: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectedPropertyAliasSource {
+    #[serde(rename = "gobjects_reflection")]
+    GObjectsReflection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum PublishedPathLocation {
+    ModuleRva(HexU32),
+    MemberOffset(HexU32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedPathEdge {
+    pub source: RuntimePathRole,
+    pub destination: RuntimePathRole,
+    pub location: PublishedPathLocation,
+    pub pointer_recipe: RuntimePointerRecipe,
+    pub transition: RuntimeTransitionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedArrayGeometry {
+    pub owner: RuntimeArrayOwner,
+    pub field_offset: HexU32,
+    pub data_member_offset: HexU32,
+    pub count_member_offset: HexU32,
+    pub capacity_member_offset: HexU32,
+    pub data_recipe: RuntimePointerRecipe,
+    pub element_recipe: RuntimePointerRecipe,
+    pub element_index: Option<HexU32>,
+    pub element_destination: RuntimePathRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedPathRecipe {
+    pub edges: Vec<PublishedPathEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<PublishedArrayGeometry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedPathAlternative {
+    pub discovery: RuntimeOffsetId,
+    pub consumption_order: u8,
+    pub path: PublishedPathRecipe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PublishedTargetRecipe {
+    ActorList {
+        path: PublishedPathRecipe,
+    },
+    PlayerController {
+        game_instance: PublishedPathRecipe,
+        local_players: PublishedPathRecipe,
+        player_controller: PublishedPathRecipe,
+    },
+    LocalPawn {
+        game_instance: PublishedPathRecipe,
+        local_players: PublishedPathRecipe,
+        player_controller: PublishedPathRecipe,
+        alternatives: Vec<PublishedPathAlternative>,
+    },
+    CameraManager {
+        game_instance: PublishedPathRecipe,
+        local_players: PublishedPathRecipe,
+        player_controller: PublishedPathRecipe,
+        path: PublishedPathRecipe,
+    },
+    RootComponent {
+        actor_list: PublishedPathRecipe,
+        path: PublishedPathRecipe,
+    },
+}
+
+impl From<&RuntimePathRecipe> for PublishedPathRecipe {
+    fn from(path: &RuntimePathRecipe) -> Self {
+        Self {
+            edges: path
+                .edges
+                .iter()
+                .map(|edge| PublishedPathEdge {
+                    source: edge.source,
+                    destination: edge.destination,
+                    location: match edge.location {
+                        RuntimePathLocation::ModuleRva(value) => {
+                            PublishedPathLocation::ModuleRva(HexU32(value))
+                        }
+                        RuntimePathLocation::MemberOffset(value) => {
+                            PublishedPathLocation::MemberOffset(HexU32(value))
+                        }
+                    },
+                    pointer_recipe: edge.pointer_recipe,
+                    transition: edge.transition,
+                })
+                .collect(),
+            array: path.array.as_ref().map(|array| {
+                let array_destination = path
+                    .edges
+                    .iter()
+                    .find(|edge| edge.transition == RuntimeTransitionKind::Array)
+                    .map(|edge| edge.destination);
+                PublishedArrayGeometry {
+                    owner: array.owner,
+                    field_offset: HexU32(array.field_offset),
+                    data_member_offset: HexU32(array.data_member_offset),
+                    count_member_offset: HexU32(array.count_member_offset),
+                    capacity_member_offset: HexU32(array.capacity_member_offset),
+                    data_recipe: array.data_recipe,
+                    element_recipe: array.element_recipe,
+                    element_index: (array_destination == Some(RuntimePathRole::LocalPlayers))
+                        .then_some(HexU32(0)),
+                    element_destination: match array_destination {
+                        Some(RuntimePathRole::LocalPlayers) => RuntimePathRole::LocalPlayer,
+                        Some(RuntimePathRole::ActorArray) => RuntimePathRole::Actor,
+                        _ => unreachable!(
+                            "verified selected recipes contain only LocalPlayers and Actor arrays"
+                        ),
+                    },
+                }
+            }),
+        }
+    }
+}
+
+impl From<&RuntimeTargetRecipe> for PublishedTargetRecipe {
+    fn from(recipe: &RuntimeTargetRecipe) -> Self {
+        match recipe {
+            RuntimeTargetRecipe::ActorList { path } => Self::ActorList { path: path.into() },
+            RuntimeTargetRecipe::PlayerController {
+                game_instance,
+                local_players,
+                player_controller,
+            } => Self::PlayerController {
+                game_instance: game_instance.into(),
+                local_players: local_players.into(),
+                player_controller: player_controller.into(),
+            },
+            RuntimeTargetRecipe::LocalPawn {
+                game_instance,
+                local_players,
+                player_controller,
+                alternatives,
+            } => Self::LocalPawn {
+                game_instance: game_instance.into(),
+                local_players: local_players.into(),
+                player_controller: player_controller.into(),
+                alternatives: alternatives
+                    .iter()
+                    .map(|alternative| PublishedPathAlternative {
+                        discovery: alternative.discovery,
+                        consumption_order: alternative.consumption_order,
+                        path: (&alternative.path).into(),
+                    })
+                    .collect(),
+            },
+            RuntimeTargetRecipe::CameraManager {
+                game_instance,
+                local_players,
+                player_controller,
+                path,
+            } => Self::CameraManager {
+                game_instance: game_instance.into(),
+                local_players: local_players.into(),
+                player_controller: player_controller.into(),
+                path: path.into(),
+            },
+            RuntimeTargetRecipe::RootComponent { actor_list, path } => Self::RootComponent {
+                actor_list: actor_list.into(),
+                path: path.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedDiscoveryReport {
+    pub schema_version: u32,
+    pub build: PublishedBuildIdentity,
+    pub capture_id: CaptureId,
+    pub request: RuntimeDiscoveryRequest,
+    pub target_outcomes: Vec<SelectedTargetReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedTargetReport {
+    pub target: RuntimeDiscoveryTargetId,
+    pub status: DiscoveryStatus,
+    pub accounting: crate::sdk_snapshot::CandidateAccounting,
+    pub dependencies: Vec<RuntimeDiscoveryTargetId>,
+    pub dependency_status: Vec<SelectedTargetAvailability>,
+    pub blocked_by: Vec<RuntimeTargetBlocker>,
+    pub accepted_evidence: Vec<SemanticAnchor>,
+    pub predicates: Vec<ValidationEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_summary: Option<String>,
+}
+
+pub fn generate_artifacts(
+    snapshot: &SdkSnapshot,
+    manifest: &SelectionManifest,
+    rust_path: &Path,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    snapshot.verify()?;
+    validate_manifest(manifest)?;
+    if manifest.runtime_request()? != snapshot.runtime_request {
+        anyhow::bail!(
+            "Offset Manifest Runtime Discovery Request does not match the enriched SDK index; run or resume a matching live semantic capture"
+        );
+    }
+    let report_path = report_path_for(rust_path);
+    let report = SelectedDiscoveryReport {
+        schema_version: SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION,
+        build: selected_build(snapshot),
+        capture_id: snapshot.provenance.capture_id.clone(),
+        request: snapshot.runtime_request.clone(),
+        target_outcomes: snapshot
+            .runtime_target_outcomes
+            .iter()
+            .map(|outcome| SelectedTargetReport {
+                target: outcome.target,
+                status: outcome.outcome.status(),
+                accounting: outcome.accounting,
+                dependencies: outcome.dependencies.clone(),
+                dependency_status: outcome
+                    .dependencies
+                    .iter()
+                    .copied()
+                    .map(|target| SelectedTargetAvailability {
+                        target,
+                        status: prerequisite_status(snapshot, target),
+                    })
+                    .collect(),
+                blocked_by: outcome.blocked_by.clone(),
+                accepted_evidence: outcome
+                    .anchors
+                    .iter()
+                    .map(crate::runtime_publication::redacted_anchor)
+                    .collect(),
+                predicates: outcome
+                    .validations
+                    .iter()
+                    .map(crate::runtime_publication::redacted_validation)
+                    .collect(),
+                rejection_summary: match &outcome.outcome {
+                    crate::sdk_snapshot::DiscoveryOutcome::Unique { .. } => None,
+                    crate::sdk_snapshot::DiscoveryOutcome::Missing { diagnostic }
+                    | crate::sdk_snapshot::DiscoveryOutcome::Ambiguous { diagnostic }
+                    | crate::sdk_snapshot::DiscoveryOutcome::Unsupported { diagnostic }
+                    | crate::sdk_snapshot::DiscoveryOutcome::ReadFailed { diagnostic } => {
+                        Some(crate::runtime_publication::redact_hex_values(diagnostic))
+                    }
+                },
+            })
+            .collect(),
+    };
+    let report_bytes =
+        serde_json::to_vec_pretty(&report).context("serialize selected Discovery Report")?;
+    crate::sdk_snapshot::atomic_write(&report_path, &report_bytes)?;
+
+    let catalog = resolve_catalog(snapshot, manifest)?;
+    let rust = render_rust(&catalog)?;
+    let provenance = serde_json::to_vec_pretty(&catalog)
+        .context("serialize selected Offset Catalog provenance")?;
+    let provenance_path = provenance_path_for(rust_path);
+    write_pair(rust_path, &rust, &provenance_path, &provenance)?;
+    Ok((provenance_path, report_path))
+}
+
+fn prerequisite_status(
+    snapshot: &SdkSnapshot,
+    target: RuntimeDiscoveryTargetId,
+) -> DiscoveryStatus {
+    let ids = target.required_discoveries();
+    let statuses = ids
+        .iter()
+        .filter_map(|id| {
+            snapshot
+                .runtime_discoveries
+                .iter()
+                .find(|record| record.id == *id)
+                .map(|record| record.outcome.status())
+        })
+        .collect::<Vec<_>>();
+    if statuses.len() == ids.len()
+        && statuses
+            .iter()
+            .all(|status| *status == DiscoveryStatus::Unique)
+    {
+        return DiscoveryStatus::Unique;
+    }
+    [
+        DiscoveryStatus::ReadFailed,
+        DiscoveryStatus::Ambiguous,
+        DiscoveryStatus::Unsupported,
+        DiscoveryStatus::Missing,
+    ]
+    .into_iter()
+    .find(|status| statuses.contains(status))
+    .unwrap_or(DiscoveryStatus::Missing)
+}
+
+pub fn resolve_catalog(
+    snapshot: &SdkSnapshot,
+    manifest: &SelectionManifest,
+) -> anyhow::Result<SelectedOffsetCatalog> {
+    snapshot.verify()?;
+    validate_manifest(manifest)?;
+    let request = manifest.runtime_request()?;
+    if snapshot.runtime_request != request {
+        anyhow::bail!(
+            "Offset Manifest Runtime Discovery Request does not match the enriched SDK index; run or resume a matching live semantic capture"
+        );
+    }
+    let completed_targets = snapshot
+        .runtime_target_outcomes
+        .iter()
+        .map(|outcome| outcome.target)
+        .collect::<BTreeSet<_>>();
+    if !request.is_empty() && completed_targets != request.selected_targets {
+        anyhow::bail!(
+            "SDK index does not contain one outcome for every requested Runtime Discovery Target"
+        );
+    }
+
+    let mut items = BTreeMap::<String, SelectedCatalogItem>::new();
+    let resolutions = classify_manifest(snapshot, manifest);
+    for (selection, resolution) in manifest.reflection.iter().zip(resolutions) {
+        if !resolution.can_generate() {
+            anyhow::bail!(
+                "selected Property Offset Alias {} is {}: {}",
+                selection.name,
+                resolution.status,
+                resolution.reason.as_deref().unwrap_or("unresolved")
+            );
+        }
+        let ReflectionSelector::ExactPath { path } = &selection.selector else {
+            anyhow::bail!(
+                "selected Property Offset Alias {} requires a currently supported exact SDK path",
+                selection.name
+            );
+        };
+        insert_item(
+            &mut items,
+            SelectedCatalogItem::Alias {
+                name: selection.name.clone(),
+                value: HexU64(
+                    resolution
+                        .current_offset
+                        .context("resolved Property Offset Alias has no value")?,
+                ),
+                authority: SelectedAliasAuthority::PropertyOffsetAlias {
+                    source: SelectedPropertyAliasSource::GObjectsReflection,
+                    path: path.clone(),
+                    component_offsets: resolution
+                        .component_offsets
+                        .into_iter()
+                        .map(HexU32)
+                        .collect(),
+                    deprecated: false,
+                },
+            },
+        )?;
+    }
+
+    add_canonical_property_aliases(snapshot, &request, &mut items)?;
+    add_runtime_aliases(snapshot, &request, &mut items)?;
+    for outcome in &snapshot.runtime_target_outcomes {
+        if let Some(recipe) = outcome.outcome.value() {
+            insert_item(
+                &mut items,
+                SelectedCatalogItem::Recipe {
+                    name: recipe_name(outcome.target).into(),
+                    target: outcome.target,
+                    recipe: recipe.into(),
+                },
+            )?;
+        }
+    }
+    let availability = request
+        .selected_targets
+        .iter()
+        .copied()
+        .map(|target| SelectedTargetAvailability {
+            target,
+            status: snapshot
+                .runtime_target_outcomes
+                .iter()
+                .find(|outcome| outcome.target == target)
+                .map_or(DiscoveryStatus::Missing, |outcome| outcome.outcome.status()),
+        })
+        .collect();
+    let catalog = SelectedOffsetCatalog {
+        schema_version: SELECTED_PROVENANCE_SCHEMA_VERSION,
+        build: selected_build(snapshot),
+        capture_id: snapshot.provenance.capture_id.clone(),
+        request,
+        availability,
+        items: items.into_values().collect(),
+    };
+    validate_catalog(&catalog)?;
+    Ok(catalog)
+}
+
+#[allow(dead_code)]
+pub fn load_provenance(path: &Path) -> anyhow::Result<SelectedOffsetCatalog> {
+    let contents = std::fs::read(path)
+        .with_context(|| format!("read selected provenance {}", path.display()))?;
+    require_document_schema(
+        &contents,
+        SELECTED_PROVENANCE_SCHEMA_VERSION,
+        "selected provenance",
+    )?;
+    let catalog: SelectedOffsetCatalog = serde_json::from_slice(&contents)
+        .with_context(|| format!("parse selected provenance {}", path.display()))?;
+    validate_catalog(&catalog)?;
+    Ok(catalog)
+}
+
+#[allow(dead_code)]
+pub fn load_discovery_report(path: &Path) -> anyhow::Result<SelectedDiscoveryReport> {
+    let contents = std::fs::read(path)
+        .with_context(|| format!("read selected Discovery Report {}", path.display()))?;
+    require_document_schema(
+        &contents,
+        SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION,
+        "selected Discovery Report",
+    )?;
+    let report: SelectedDiscoveryReport = serde_json::from_slice(&contents)
+        .with_context(|| format!("parse selected Discovery Report {}", path.display()))?;
+    validate_report(&report)?;
+    Ok(report)
+}
+
+fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyhow::Result<()> {
+    let version = serde_json::from_slice::<serde_json::Value>(contents)
+        .with_context(|| format!("parse {label} schema"))?
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .with_context(|| format!("{label} has no numeric schema_version"))?;
+    if version != u64::from(expected) {
+        anyhow::bail!(
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-8 SDK index and reviewed schema-5 manifest"
+        );
+    }
+    Ok(())
+}
+
+fn validate_report(report: &SelectedDiscoveryReport) -> anyhow::Result<()> {
+    if report.schema_version != SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION {
+        anyhow::bail!("selected Discovery Report schema version is invalid");
+    }
+    if report.build.game_version.trim().is_empty()
+        || report.build.timestamp.0 == 0
+        || report.build.image_size.0 == 0
+    {
+        anyhow::bail!("selected Discovery Report build identity is incomplete");
+    }
+    report.request.validate()?;
+    let mut targets = BTreeSet::new();
+    for outcome in &report.target_outcomes {
+        if !targets.insert(outcome.target)
+            || !report.request.requests(outcome.target)
+            || outcome.dependencies != outcome.target.direct_dependencies()
+        {
+            anyhow::bail!(
+                "selected Discovery Report contains a noncanonical target outcome {:?}",
+                outcome.target
+            );
+        }
+        outcome
+            .accounting
+            .validate(outcome.status, outcome.target.label())?;
+        let dependency_targets = outcome
+            .dependency_status
+            .iter()
+            .map(|dependency| dependency.target)
+            .collect::<BTreeSet<_>>();
+        if dependency_targets.len() != outcome.dependency_status.len()
+            || dependency_targets
+                != outcome
+                    .dependencies
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+        {
+            anyhow::bail!(
+                "selected Discovery Report target {:?} has inconsistent dependency status",
+                outcome.target
+            );
+        }
+        if (outcome.status == DiscoveryStatus::Unique) != outcome.rejection_summary.is_none() {
+            anyhow::bail!(
+                "selected Discovery Report target {:?} has inconsistent rejection summary",
+                outcome.target
+            );
+        }
+        if outcome.status == DiscoveryStatus::Unique
+            && (outcome.accepted_evidence.is_empty() || outcome.predicates.is_empty())
+        {
+            anyhow::bail!(
+                "selected Discovery Report target {:?} has incomplete accepted evidence",
+                outcome.target
+            );
+        }
+        if !outcome.blocked_by.is_empty() && outcome.status != DiscoveryStatus::Unsupported {
+            anyhow::bail!(
+                "selected Discovery Report target {:?} has blockers without an unsupported outcome",
+                outcome.target
+            );
+        }
+        for blocker in &outcome.blocked_by {
+            match blocker {
+                RuntimeTargetBlocker::Target(target) if outcome.dependencies.contains(target) => {}
+                RuntimeTargetBlocker::Discovery(RuntimeOffsetId::GWorld) => {}
+                _ => {
+                    anyhow::bail!(
+                        "selected Discovery Report target {:?} names a non-prerequisite blocker",
+                        outcome.target
+                    );
+                }
+            }
+        }
+    }
+    if targets != report.request.selected_targets {
+        anyhow::bail!(
+            "selected Discovery Report outcomes do not exactly match the original request"
+        );
+    }
+    Ok(())
+}
+
+fn add_canonical_property_aliases(
+    snapshot: &SdkSnapshot,
+    request: &RuntimeDiscoveryRequest,
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+) -> anyhow::Result<()> {
+    if request.includes(RuntimeDiscoveryTargetId::ActorList) {
+        add_canonical_alias(
+            snapshot,
+            items,
+            "CURRENT_LEVEL",
+            &[
+                selector("World", "CurrentLevel"),
+                selector("World", "PersistentLevel"),
+            ],
+            BoundaryKind::UObjectReference,
+            "Level",
+            accepted_member_offset(
+                snapshot,
+                RuntimeOffsetId::ActorsArray,
+                RuntimePathRole::World,
+                RuntimePathRole::Level,
+            ),
+            false,
+        )?;
+    }
+    if request.includes(RuntimeDiscoveryTargetId::PlayerController) {
+        add_canonical_alias(
+            snapshot,
+            items,
+            "GAME_INSTANCE",
+            &[
+                selector("World", "OwningGameInstance"),
+                selector("World", "GameInstance"),
+            ],
+            BoundaryKind::UObjectReference,
+            "GameInstance",
+            accepted_member_offset(
+                snapshot,
+                RuntimeOffsetId::GameInstance,
+                RuntimePathRole::World,
+                RuntimePathRole::GameInstance,
+            ),
+            false,
+        )?;
+        let local_players = canonical_selector(
+            snapshot,
+            &[selector("GameInstance", "LocalPlayers")],
+            BoundaryKind::Array,
+            "LocalPlayer",
+            None,
+        );
+        if let Some(local_players) = local_players {
+            insert_property_alias(snapshot, items, "LOCAL_PLAYERS", &local_players, false)?;
+            if request.compatibility.local_player_alias {
+                insert_property_alias(snapshot, items, "LOCAL_PLAYER", &local_players, true)?;
+            }
+        }
+        add_canonical_alias(
+            snapshot,
+            items,
+            "PLAYER_CONTROLLER",
+            &[selector("LocalPlayer", "PlayerController")],
+            BoundaryKind::UObjectReference,
+            "PlayerController",
+            None,
+            false,
+        )?;
+    }
+    if request.includes(RuntimeDiscoveryTargetId::LocalPawn) {
+        add_canonical_alias(
+            snapshot,
+            items,
+            "LOCAL_PAWN",
+            &[selector("PlayerController", "AcknowledgedPawn")],
+            BoundaryKind::UObjectReference,
+            "Pawn",
+            None,
+            false,
+        )?;
+        add_canonical_alias(
+            snapshot,
+            items,
+            "CONTROLLER_PAWN",
+            &[selector("Controller", "Pawn")],
+            BoundaryKind::UObjectReference,
+            "Pawn",
+            None,
+            false,
+        )?;
+    }
+    if request.includes(RuntimeDiscoveryTargetId::CameraManager) {
+        add_canonical_alias(
+            snapshot,
+            items,
+            "PLAYER_CAMERA_MANAGER",
+            &[selector("PlayerController", "PlayerCameraManager")],
+            BoundaryKind::UObjectReference,
+            "PlayerCameraManager",
+            None,
+            false,
+        )?;
+    }
+    if request.includes(RuntimeDiscoveryTargetId::RootComponent) {
+        add_canonical_alias(
+            snapshot,
+            items,
+            "ROOT_COMPONENT",
+            &[selector("Actor", "RootComponent")],
+            BoundaryKind::UObjectReference,
+            "SceneComponent",
+            None,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_canonical_alias(
+    snapshot: &SdkSnapshot,
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+    name: &str,
+    candidates: &[SdkSelector],
+    boundary: BoundaryKind,
+    target: &str,
+    accepted_offset: Option<u32>,
+    deprecated: bool,
+) -> anyhow::Result<()> {
+    let Some(selected) =
+        canonical_selector(snapshot, candidates, boundary, target, accepted_offset)
+    else {
+        return Ok(());
+    };
+    insert_property_alias(snapshot, items, name, &selected, deprecated)
+}
+
+fn canonical_selector(
+    snapshot: &SdkSnapshot,
+    candidates: &[SdkSelector],
+    boundary: BoundaryKind,
+    target: &str,
+    accepted_offset: Option<u32>,
+) -> Option<SdkSelector> {
+    let mut viable = candidates
+        .iter()
+        .filter_map(|selector| {
+            let matches = snapshot.exact_matches(selector);
+            let resolved = matches.as_slice().first().filter(|_| matches.len() == 1)?;
+            let property_target = resolved.property.normalized_type.target.as_ref()?;
+            (resolved.property.normalized_type.boundary == boundary
+                && property_target.package == "Engine"
+                && property_target.owner_kind == crate::sdk_snapshot::AggregateKind::Class
+                && property_target.owner == target
+                && accepted_offset.is_none_or(|offset| offset == resolved.property.offset))
+            .then(|| (selector.clone(), resolved.property.offset))
+        })
+        .collect::<Vec<_>>();
+    let offsets = viable
+        .iter()
+        .map(|(_, offset)| *offset)
+        .collect::<BTreeSet<_>>();
+    if offsets.len() != 1 {
+        return None;
+    }
+    viable.sort_by_key(|(selector, _)| {
+        candidates
+            .iter()
+            .position(|candidate| candidate == selector)
+            .unwrap_or(usize::MAX)
+    });
+    viable.into_iter().next().map(|(selector, _)| selector)
+}
+
+fn insert_property_alias(
+    snapshot: &SdkSnapshot,
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+    name: &str,
+    selector: &SdkSelector,
+    deprecated: bool,
+) -> anyhow::Result<()> {
+    let matches = snapshot.exact_matches(selector);
+    let Some(resolved) = matches.as_slice().first().filter(|_| matches.len() == 1) else {
+        return Ok(());
+    };
+    insert_item(
+        items,
+        SelectedCatalogItem::Alias {
+            name: name.into(),
+            value: HexU64(u64::from(resolved.property.offset)),
+            authority: SelectedAliasAuthority::PropertyOffsetAlias {
+                source: SelectedPropertyAliasSource::GObjectsReflection,
+                path: vec![selector.clone()],
+                component_offsets: vec![HexU32(resolved.property.offset)],
+                deprecated,
+            },
+        },
+    )
+}
+
+fn accepted_member_offset(
+    snapshot: &SdkSnapshot,
+    id: RuntimeOffsetId,
+    source: RuntimePathRole,
+    destination: RuntimePathRole,
+) -> Option<u32> {
+    let record = snapshot
+        .runtime_discoveries
+        .iter()
+        .find(|record| record.id == id && record.outcome.value().is_some())?;
+    record.path.as_ref()?.edges.iter().find_map(|edge| {
+        (edge.source == source && edge.destination == destination)
+            .then_some(edge.location)
+            .and_then(|location| match location {
+                RuntimePathLocation::MemberOffset(offset) => Some(offset),
+                RuntimePathLocation::ModuleRva(_) => None,
+            })
+    })
+}
+
+fn add_runtime_aliases(
+    snapshot: &SdkSnapshot,
+    request: &RuntimeDiscoveryRequest,
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+) -> anyhow::Result<()> {
+    if !request.includes(RuntimeDiscoveryTargetId::ActorList) {
+        return Ok(());
+    }
+    let Some(record) = snapshot
+        .runtime_discoveries
+        .iter()
+        .find(|record| record.id == RuntimeOffsetId::ActorsArray)
+    else {
+        return Ok(());
+    };
+    let Some(RuntimeDiscoveryValue::ActorArrayPath {
+        level_to_container_offset,
+        array_field_offset,
+        ..
+    }) = record.outcome.value()
+    else {
+        return Ok(());
+    };
+    let Some(authority_target) = snapshot.runtime_target_outcomes.iter().find_map(|outcome| {
+        outcome.outcome.value().and_then(|recipe| {
+            recipe
+                .discovery_paths()
+                .iter()
+                .any(|(id, path)| {
+                    *id == RuntimeOffsetId::ActorsArray && record.path.as_ref() == Some(*path)
+                })
+                .then_some(outcome.target)
+        })
+    }) else {
+        return Ok(());
+    };
+    let path = record
+        .path
+        .as_ref()
+        .context("accepted Actor List runtime record is missing its path")?;
+    let edge_index = |source, destination| {
+        path.edges
+            .iter()
+            .position(|edge| edge.source == source && edge.destination == destination)
+            .and_then(|index| u32::try_from(index).ok())
+    };
+    let aliases = [
+        (
+            "ACTOR_CONTAINER",
+            *level_to_container_offset,
+            edge_index(
+                RuntimePathRole::Level,
+                RuntimePathRole::NativeActorContainer,
+            )
+            .context("accepted Actor List recipe has no Level-to-container edge")?,
+        ),
+        (
+            "ACTORS_ARRAY",
+            *array_field_offset,
+            edge_index(
+                RuntimePathRole::NativeActorContainer,
+                RuntimePathRole::ActorArray,
+            )
+            .context("accepted Actor List recipe has no container-to-array edge")?,
+        ),
+    ];
+    for (name, value, edge_index) in aliases {
+        insert_item(
+            items,
+            SelectedCatalogItem::Alias {
+                name: name.into(),
+                value: HexU64(u64::from(value)),
+                authority: SelectedAliasAuthority::RuntimeOffsetAlias {
+                    target: authority_target,
+                    discovery: RuntimeOffsetId::ActorsArray,
+                    edge_index,
+                },
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn selector(owner: &str, property: &str) -> SdkSelector {
+    SdkSelector {
+        package: "Engine".into(),
+        owner_kind: crate::sdk_snapshot::AggregateKind::Class,
+        owner: owner.into(),
+        property: property.into(),
+    }
+}
+
+fn insert_item(
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+    item: SelectedCatalogItem,
+) -> anyhow::Result<()> {
+    let name = item.name().to_owned();
+    if items.insert(name.clone(), item).is_some() {
+        anyhow::bail!("duplicate selected catalog item {name}");
+    }
+    Ok(())
+}
+
+fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
+    if catalog.schema_version != SELECTED_PROVENANCE_SCHEMA_VERSION {
+        anyhow::bail!("selected catalog schema version is invalid");
+    }
+    catalog.request.validate()?;
+    let availability = catalog
+        .availability
+        .iter()
+        .map(|entry| entry.target)
+        .collect::<BTreeSet<_>>();
+    if availability.len() != catalog.availability.len()
+        || availability != catalog.request.selected_targets
+    {
+        anyhow::bail!(
+            "selected catalog availability does not exactly match the selected Runtime Discovery Targets"
+        );
+    }
+    let mut names = BTreeSet::new();
+    let mut recipes = BTreeMap::<RuntimeDiscoveryTargetId, &PublishedTargetRecipe>::new();
+    for item in &catalog.items {
+        if !names.insert(item.name()) {
+            anyhow::bail!("selected catalog contains duplicate item {}", item.name());
+        }
+        match item {
+            SelectedCatalogItem::Recipe {
+                name,
+                target,
+                recipe,
+            } => {
+                let paths = published_discovery_paths(recipe);
+                let discoveries = paths.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+                if name != recipe_name(*target)
+                    || !catalog.request.requests(*target)
+                    || !published_recipe_matches_target(recipe, *target)
+                    || discoveries.len() != paths.len()
+                    || discoveries
+                        != target
+                            .required_discoveries()
+                            .iter()
+                            .copied()
+                            .collect::<BTreeSet<_>>()
+                    || recipes.insert(*target, recipe).is_some()
+                {
+                    anyhow::bail!(
+                        "selected catalog recipe does not uniquely match requested Runtime Discovery Target {target:?}"
+                    );
+                }
+                for (id, path) in paths {
+                    validate_published_path(id, path, catalog.build.image_size)?;
+                }
+            }
+            SelectedCatalogItem::Alias {
+                name,
+                value,
+                authority:
+                    SelectedAliasAuthority::PropertyOffsetAlias {
+                        source: _,
+                        path,
+                        component_offsets,
+                        deprecated,
+                    },
+            } => {
+                let total = component_offsets
+                    .iter()
+                    .try_fold(0u64, |total, offset| total.checked_add(u64::from(offset.0)));
+                if path.is_empty()
+                    || path.len() != component_offsets.len()
+                    || total != Some(value.0)
+                    || (*deprecated && name != "LOCAL_PLAYER")
+                    || (name == "LOCAL_PLAYER"
+                        && (!*deprecated || !catalog.request.compatibility.local_player_alias))
+                {
+                    anyhow::bail!(
+                        "selected Property Offset Alias {name} has inconsistent exact path authority"
+                    );
+                }
+            }
+            SelectedCatalogItem::Alias {
+                authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
+                ..
+            } => {}
+        }
+    }
+    for availability in &catalog.availability {
+        let has_recipe = recipes.contains_key(&availability.target);
+        if has_recipe != (availability.status == DiscoveryStatus::Unique) {
+            anyhow::bail!(
+                "selected target {:?} availability and recipe presence disagree",
+                availability.target
+            );
+        }
+    }
+    for item in &catalog.items {
+        let SelectedCatalogItem::Alias {
+            name,
+            value,
+            authority:
+                SelectedAliasAuthority::RuntimeOffsetAlias {
+                    target,
+                    discovery,
+                    edge_index,
+                },
+        } = item
+        else {
+            continue;
+        };
+        let recipe = recipes.get(target).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Runtime Offset Alias {name} cites unavailable target recipe {target:?}"
+            )
+        })?;
+        let path = published_discovery_paths(recipe)
+            .into_iter()
+            .find_map(|(id, path)| (id == *discovery).then_some(path))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Runtime Offset Alias {name} cites discovery {discovery:?} outside its target recipe"
+                )
+            })?;
+        let edge = usize::try_from(*edge_index)
+            .ok()
+            .and_then(|index| path.edges.get(index))
+            .ok_or_else(|| anyhow::anyhow!("Runtime Offset Alias {name} cites an invalid edge"))?;
+        let PublishedPathLocation::MemberOffset(offset) = edge.location else {
+            anyhow::bail!("Runtime Offset Alias {name} does not cite a member-offset edge");
+        };
+        let expected_roles = match (name.as_str(), discovery) {
+            ("ACTOR_CONTAINER", RuntimeOffsetId::ActorsArray) => (
+                RuntimePathRole::Level,
+                RuntimePathRole::NativeActorContainer,
+            ),
+            ("ACTORS_ARRAY", RuntimeOffsetId::ActorsArray) => (
+                RuntimePathRole::NativeActorContainer,
+                RuntimePathRole::ActorArray,
+            ),
+            _ => anyhow::bail!("selected catalog contains an unknown Runtime Offset Alias {name}"),
+        };
+        if (edge.source, edge.destination) != expected_roles || u64::from(offset.0) != value.0 {
+            anyhow::bail!(
+                "Runtime Offset Alias {name} value does not match its authoritative recipe edge"
+            );
+        }
+    }
+    if let Some(SelectedCatalogItem::Alias {
+        value: local_player,
+        ..
+    }) = catalog
+        .items
+        .iter()
+        .find(|item| item.name() == "LOCAL_PLAYER")
+    {
+        let local_players = catalog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SelectedCatalogItem::Alias { name, value, .. } if name == "LOCAL_PLAYERS" => {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .context("deprecated LOCAL_PLAYER alias exists without LOCAL_PLAYERS")?;
+        if local_player != local_players {
+            anyhow::bail!("deprecated LOCAL_PLAYER alias does not equal LOCAL_PLAYERS");
+        }
+    }
+    Ok(())
+}
+
+fn validate_published_path(
+    id: RuntimeOffsetId,
+    path: &PublishedPathRecipe,
+    image_size: HexU32,
+) -> anyhow::Result<()> {
+    if path.edges.is_empty() {
+        anyhow::bail!("selected recipe path {id:?} has no edges");
+    }
+    for edge in &path.edges {
+        if edge.source == edge.destination {
+            anyhow::bail!("selected recipe path {id:?} contains a self edge");
+        }
+        match edge.location {
+            PublishedPathLocation::ModuleRva(rva)
+                if edge.source != RuntimePathRole::Module || rva.0 >= image_size.0 =>
+            {
+                anyhow::bail!("selected recipe path {id:?} contains an invalid module RVA");
+            }
+            PublishedPathLocation::MemberOffset(_) if edge.source == RuntimePathRole::Module => {
+                anyhow::bail!(
+                    "selected recipe path {id:?} contains a module-relative member offset"
+                );
+            }
+            _ => {}
+        }
+    }
+    if path
+        .edges
+        .windows(2)
+        .any(|edges| edges[0].destination != edges[1].source)
+    {
+        anyhow::bail!("selected recipe path {id:?} is not ordered outer-to-inner");
+    }
+    let expected_roles = match id {
+        RuntimeOffsetId::ActorsArray => (
+            RuntimePathRole::NativeActorContainer,
+            RuntimePathRole::ActorArray,
+        ),
+        RuntimeOffsetId::GameInstance => (RuntimePathRole::World, RuntimePathRole::GameInstance),
+        RuntimeOffsetId::LocalPlayers => {
+            (RuntimePathRole::GameInstance, RuntimePathRole::LocalPlayers)
+        }
+        RuntimeOffsetId::PlayerController => (
+            RuntimePathRole::LocalPlayer,
+            RuntimePathRole::PlayerController,
+        ),
+        RuntimeOffsetId::AcknowledgedPawn => (
+            RuntimePathRole::PlayerController,
+            RuntimePathRole::AcknowledgedPawn,
+        ),
+        RuntimeOffsetId::ControllerPawn => (
+            RuntimePathRole::PlayerController,
+            RuntimePathRole::ControllerPawn,
+        ),
+        RuntimeOffsetId::PlayerCameraManager => (
+            RuntimePathRole::PlayerController,
+            RuntimePathRole::PlayerCameraManager,
+        ),
+        RuntimeOffsetId::RootComponent => (RuntimePathRole::Actor, RuntimePathRole::RootComponent),
+        _ => anyhow::bail!("selected catalog contains unsupported recipe discovery {id:?}"),
+    };
+    if !path
+        .edges
+        .iter()
+        .any(|edge| (edge.source, edge.destination) == expected_roles)
+    {
+        anyhow::bail!("selected recipe path {id:?} lacks its semantic terminal edge");
+    }
+    let array_edge = path
+        .edges
+        .iter()
+        .find(|edge| edge.transition == RuntimeTransitionKind::Array);
+    match (id, array_edge, &path.array) {
+        (
+            RuntimeOffsetId::LocalPlayers,
+            Some(_),
+            Some(PublishedArrayGeometry {
+                owner: RuntimeArrayOwner::UObject,
+                element_index: Some(HexU32(0)),
+                element_destination: RuntimePathRole::LocalPlayer,
+                ..
+            }),
+        )
+        | (
+            RuntimeOffsetId::ActorsArray,
+            Some(_),
+            Some(PublishedArrayGeometry {
+                owner: RuntimeArrayOwner::NativeContainer,
+                element_index: None,
+                element_destination: RuntimePathRole::Actor,
+                ..
+            }),
+        ) => {}
+        (RuntimeOffsetId::LocalPlayers | RuntimeOffsetId::ActorsArray, _, _) => {
+            anyhow::bail!("selected array recipe {id:?} has incomplete traversal geometry");
+        }
+        (_, None, None) => {}
+        _ => anyhow::bail!("non-array selected recipe {id:?} contains array geometry"),
+    }
+    Ok(())
+}
+
+fn recipe_name(target: RuntimeDiscoveryTargetId) -> &'static str {
+    match target {
+        RuntimeDiscoveryTargetId::ActorList => "ACTOR_LIST_RECIPE",
+        RuntimeDiscoveryTargetId::PlayerController => "PLAYER_CONTROLLER_RECIPE",
+        RuntimeDiscoveryTargetId::LocalPawn => "LOCAL_PAWN_RECIPE",
+        RuntimeDiscoveryTargetId::CameraManager => "CAMERA_MANAGER_RECIPE",
+        RuntimeDiscoveryTargetId::RootComponent => "ROOT_COMPONENT_RECIPE",
+    }
+}
+
+pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
+    validate_catalog(catalog)?;
+    let mut output = String::from(
+        "// Generated selected offsets. Do not edit.\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum PointerRecipe { Raw, Xe }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum PathRole { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum PathLocation { ModuleRva(u32), MemberOffset(u32) }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum Transition { ModuleStorage, UObject, NativeContainer, Inline, Pointer, Array }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct PathEdge { pub source: PathRole, pub destination: PathRole, pub location: PathLocation, pub pointer: PointerRecipe, pub transition: Transition }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum ArrayOwner { UObject, NativeContainer, Inline }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct ArrayGeometry { pub owner: ArrayOwner, pub field_offset: u32, pub data_member_offset: u32, pub count_member_offset: u32, pub capacity_member_offset: u32, pub data_pointer: PointerRecipe, pub element_pointer: PointerRecipe, pub element_index: Option<u32>, pub element_destination: PathRole }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct PathRecipe { pub edges: &'static [PathEdge], pub array: Option<ArrayGeometry> }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum RuntimeTarget { ActorList, PlayerController, LocalPawn, CameraManager, RootComponent }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum RuntimeDiscovery { ActorsArray, GameInstance, LocalPlayers, PlayerController, AcknowledgedPawn, ControllerPawn, PlayerCameraManager, RootComponent }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct DiscoveryPath { pub discovery: RuntimeDiscovery, pub path: PathRecipe }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct TargetRecipe { pub target: RuntimeTarget, pub paths: &'static [DiscoveryPath], pub alternative_order: &'static [RuntimeDiscovery] }\n\n",
+    );
+    for item in &catalog.items {
+        match item {
+            SelectedCatalogItem::Alias { name, value, .. } => {
+                writeln!(output, "pub const {name}: u64 = 0x{:X};", value.0)?;
+            }
+            SelectedCatalogItem::Recipe {
+                name,
+                target,
+                recipe,
+            } => {
+                let paths = published_discovery_paths(recipe);
+                let rendered = paths
+                    .iter()
+                    .map(|(discovery, path)| {
+                        format!(
+                            "DiscoveryPath {{ discovery: RuntimeDiscovery::{discovery:?}, path: {} }}",
+                            render_path(path)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let order = match recipe {
+                    PublishedTargetRecipe::LocalPawn { alternatives, .. } => alternatives
+                        .iter()
+                        .map(|alternative| format!("RuntimeDiscovery::{:?}", alternative.discovery))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => String::new(),
+                };
+                writeln!(
+                    output,
+                    "pub const {name}: TargetRecipe = TargetRecipe {{ target: RuntimeTarget::{target:?}, paths: &[{rendered}], alternative_order: &[{order}] }};"
+                )?;
+            }
+        }
+    }
+    Ok(output.into_bytes())
+}
+
+fn published_recipe_matches_target(
+    recipe: &PublishedTargetRecipe,
+    target: RuntimeDiscoveryTargetId,
+) -> bool {
+    matches!(
+        (recipe, target),
+        (
+            PublishedTargetRecipe::ActorList { .. },
+            RuntimeDiscoveryTargetId::ActorList
+        ) | (
+            PublishedTargetRecipe::PlayerController { .. },
+            RuntimeDiscoveryTargetId::PlayerController
+        ) | (
+            PublishedTargetRecipe::LocalPawn { .. },
+            RuntimeDiscoveryTargetId::LocalPawn
+        ) | (
+            PublishedTargetRecipe::CameraManager { .. },
+            RuntimeDiscoveryTargetId::CameraManager
+        ) | (
+            PublishedTargetRecipe::RootComponent { .. },
+            RuntimeDiscoveryTargetId::RootComponent
+        )
+    )
+}
+
+fn published_discovery_paths(
+    recipe: &PublishedTargetRecipe,
+) -> Vec<(RuntimeOffsetId, &PublishedPathRecipe)> {
+    match recipe {
+        PublishedTargetRecipe::ActorList { path } => {
+            vec![(RuntimeOffsetId::ActorsArray, path)]
+        }
+        PublishedTargetRecipe::PlayerController {
+            game_instance,
+            local_players,
+            player_controller,
+        } => vec![
+            (RuntimeOffsetId::GameInstance, game_instance),
+            (RuntimeOffsetId::LocalPlayers, local_players),
+            (RuntimeOffsetId::PlayerController, player_controller),
+        ],
+        PublishedTargetRecipe::LocalPawn {
+            game_instance,
+            local_players,
+            player_controller,
+            alternatives,
+        } => [
+            (RuntimeOffsetId::GameInstance, game_instance),
+            (RuntimeOffsetId::LocalPlayers, local_players),
+            (RuntimeOffsetId::PlayerController, player_controller),
+        ]
+        .into_iter()
+        .chain(
+            alternatives
+                .iter()
+                .map(|alternative| (alternative.discovery, &alternative.path)),
+        )
+        .collect(),
+        PublishedTargetRecipe::CameraManager {
+            game_instance,
+            local_players,
+            player_controller,
+            path,
+        } => vec![
+            (RuntimeOffsetId::GameInstance, game_instance),
+            (RuntimeOffsetId::LocalPlayers, local_players),
+            (RuntimeOffsetId::PlayerController, player_controller),
+            (RuntimeOffsetId::PlayerCameraManager, path),
+        ],
+        PublishedTargetRecipe::RootComponent { actor_list, path } => {
+            vec![
+                (RuntimeOffsetId::ActorsArray, actor_list),
+                (RuntimeOffsetId::RootComponent, path),
+            ]
+        }
+    }
+}
+
+#[cfg(test)]
+fn recipe_paths(recipe: &PublishedTargetRecipe) -> Vec<&PublishedPathRecipe> {
+    published_discovery_paths(recipe)
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect()
+}
+
+fn render_path(path: &PublishedPathRecipe) -> String {
+    let edges = path
+        .edges
+        .iter()
+        .map(|edge| {
+            let location = match edge.location {
+                PublishedPathLocation::ModuleRva(value) => {
+                    format!("PathLocation::ModuleRva(0x{:X})", value.0)
+                }
+                PublishedPathLocation::MemberOffset(value) => {
+                    format!("PathLocation::MemberOffset(0x{:X})", value.0)
+                }
+            };
+            format!(
+                "PathEdge {{ source: PathRole::{:?}, destination: PathRole::{:?}, location: {location}, pointer: PointerRecipe::{}, transition: Transition::{:?} }}",
+                edge.source,
+                edge.destination,
+                pointer_name(edge.pointer_recipe),
+                edge.transition
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let array = path
+        .array
+        .as_ref()
+        .map_or_else(|| "None".into(), render_array);
+    format!("PathRecipe {{ edges: &[{edges}], array: {array} }}")
+}
+
+fn render_array(array: &PublishedArrayGeometry) -> String {
+    let element_index = array
+        .element_index
+        .map_or_else(|| "None".into(), |index| format!("Some(0x{:X})", index.0));
+    format!(
+        "Some(ArrayGeometry {{ owner: ArrayOwner::{:?}, field_offset: 0x{:X}, data_member_offset: 0x{:X}, count_member_offset: 0x{:X}, capacity_member_offset: 0x{:X}, data_pointer: PointerRecipe::{}, element_pointer: PointerRecipe::{}, element_index: {element_index}, element_destination: PathRole::{:?} }})",
+        array.owner,
+        array.field_offset.0,
+        array.data_member_offset.0,
+        array.count_member_offset.0,
+        array.capacity_member_offset.0,
+        pointer_name(array.data_recipe),
+        pointer_name(array.element_recipe),
+        array.element_destination,
+    )
+}
+
+fn pointer_name(pointer: RuntimePointerRecipe) -> &'static str {
+    match pointer {
+        RuntimePointerRecipe::Raw => "Raw",
+        RuntimePointerRecipe::CurrentInvocationXe => "Xe",
+    }
+}
+
+fn selected_build(snapshot: &SdkSnapshot) -> PublishedBuildIdentity {
+    PublishedBuildIdentity {
+        game_version: snapshot.provenance.build.game_version.clone(),
+        timestamp: HexU32(snapshot.provenance.build.module.timestamp),
+        image_size: HexU32(snapshot.provenance.build.module.image_size),
+    }
+}
+
+pub fn provenance_path_for(rust_path: &Path) -> PathBuf {
+    sibling_with_suffix(rust_path, "-provenance.json")
+}
+
+pub fn report_path_for(rust_path: &Path) -> PathBuf {
+    sibling_with_suffix(rust_path, "-discovery-report.json")
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("selected-offsets");
+    path.with_file_name(format!("{stem}{suffix}"))
+}
+
+fn write_pair(
+    rust_path: &Path,
+    rust: &[u8],
+    provenance_path: &Path,
+    provenance: &[u8],
+) -> anyhow::Result<()> {
+    let old_rust = std::fs::read(rust_path).ok();
+    let old_provenance = std::fs::read(provenance_path).ok();
+    crate::sdk_snapshot::atomic_write(rust_path, rust)?;
+    if let Err(error) = crate::sdk_snapshot::atomic_write(provenance_path, provenance) {
+        let rollback = match old_rust {
+            Some(bytes) => crate::sdk_snapshot::atomic_write(rust_path, &bytes),
+            None => match std::fs::remove_file(rust_path) {
+                Ok(()) => Ok(()),
+                Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(remove) => Err(remove.into()),
+            },
+        };
+        if let Some(bytes) = old_provenance {
+            let _ = crate::sdk_snapshot::atomic_write(provenance_path, &bytes);
+        }
+        return match rollback {
+            Ok(()) => Err(error).context("selected artifact pair rolled back cleanly"),
+            Err(rollback) => Err(error).context(format!(
+                "selected artifact promotion failed and Rust rollback also failed: {rollback:#}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::offset_generator::SelectionManifest;
+    use crate::runtime_selection::{RuntimeCompatibilityOptions, RuntimeTargetOutcomeRecord};
+    use crate::sdk_snapshot::{
+        AggregateIdentity, AggregateKind, BoundaryKind, CandidateAccounting, DiscoveryOutcome,
+        NormalizedType, RuntimeTargetRecipe, SdkAggregate, SdkPackage, SdkProperty,
+    };
+
+    fn fixture() -> (SdkSnapshot, SelectionManifest) {
+        let provenance = crate::sdk_snapshot::test_provenance("selected-v1", 7, 0x2000_0000);
+        let (bootstrap_discoveries, runtime_discoveries) =
+            crate::sdk_snapshot::test_required_discoveries(
+                &provenance,
+                0x1000,
+                0x2000,
+                0x3000,
+                0x4000,
+            );
+        let actor = runtime_discoveries
+            .iter()
+            .find(|record| record.id == RuntimeOffsetId::ActorsArray)
+            .unwrap();
+        let request = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::ActorList].into_iter().collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+        let target_outcome = RuntimeTargetOutcomeRecord {
+            target: RuntimeDiscoveryTargetId::ActorList,
+            outcome: DiscoveryOutcome::Unique {
+                value: RuntimeTargetRecipe::ActorList {
+                    path: actor.path.clone().unwrap(),
+                },
+            },
+            build: provenance.build.clone(),
+            capture_id: provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined: actor.accounting.examined.max(1),
+                viable: 1,
+                accepted: 1,
+            },
+            anchors: actor.anchors.clone(),
+            validations: actor.validations.clone(),
+            dependencies: vec![],
+            blocked_by: vec![],
+        };
+        let property = SdkProperty {
+            name: "CurrentLevel".into(),
+            cpp_type: "ULevel*".into(),
+            offset: 0x30,
+            element_size: 8,
+            array_dim: 1,
+            size: 8,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType {
+                boundary: BoundaryKind::UObjectReference,
+                target: Some(AggregateIdentity {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "Level".into(),
+                }),
+            },
+        };
+        let aggregate = |name: &str, properties| SdkAggregate {
+            kind: AggregateKind::Class,
+            package: "Engine".into(),
+            name: name.into(),
+            cpp_name: format!("U{name}"),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x100,
+            alignment: 8,
+            properties,
+            functions: vec![],
+        };
+        let snapshot = SdkSnapshot {
+            schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            provenance,
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate("World", vec![property]),
+                        aggregate("Level", vec![]),
+                    ],
+                    ..SdkPackage::default()
+                },
+            )]),
+            bootstrap_discoveries,
+            runtime_discoveries,
+            runtime_request: request.clone(),
+            runtime_target_outcomes: vec![target_outcome],
+        };
+        let manifest = SelectionManifest {
+            runtime_targets: request.selected_targets.clone(),
+            compatibility: request.compatibility,
+            ..SelectionManifest::default()
+        };
+        (snapshot, manifest)
+    }
+
+    #[test]
+    fn actor_list_publishes_separate_property_runtime_aliases_and_typed_recipe() {
+        let (snapshot, manifest) = fixture();
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let names = catalog
+            .items
+            .iter()
+            .map(SelectedCatalogItem::name)
+            .collect::<BTreeSet<_>>();
+        assert!(names.contains("CURRENT_LEVEL"));
+        assert!(names.contains("ACTOR_CONTAINER"));
+        assert!(names.contains("ACTORS_ARRAY"));
+        assert!(names.contains("ACTOR_LIST_RECIPE"));
+        let json = serde_json::to_vec_pretty(&catalog).unwrap();
+        let json_text = String::from_utf8(json.clone()).unwrap();
+        assert!(json_text.contains("\"0x30\""));
+        assert!(json_text.contains("\"0x20\""));
+        assert!(json_text.contains("\"0x20000000\""));
+        assert!(json_text.contains("\"source\": \"gobjects_reflection\""));
+        assert!(!json_text.contains("\"component_offsets\": [\n          48"));
+        assert!(
+            serde_json::from_str::<SelectedOffsetCatalog>(&json_text.replacen("\"0x30\"", "48", 1))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SelectedOffsetCatalog>(&json_text.replacen(
+                "\"0x30\"",
+                "\"0x030\"",
+                1
+            ))
+            .is_err()
+        );
+        let decoded: SelectedOffsetCatalog = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded, catalog);
+        let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
+        assert!(rust.contains("pub const ACTOR_CONTAINER: u64"));
+        assert!(rust.contains("pub const ACTOR_LIST_RECIPE: TargetRecipe"));
+        let root = std::env::temp_dir().join(format!(
+            "selected_catalog_compile_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("selected.rs");
+        std::fs::write(&source, rust).unwrap();
+        let status = std::process::Command::new("rustc")
+            .arg("--crate-type")
+            .arg("lib")
+            .arg("--edition")
+            .arg("2024")
+            .arg(&source)
+            .arg("-o")
+            .arg(root.join("selected.rlib"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn actor_list_omission_withholds_native_aliases_but_keeps_sdk_alias() {
+        let (mut snapshot, manifest) = fixture();
+        let actor = snapshot
+            .runtime_discoveries
+            .iter_mut()
+            .find(|record| record.id == RuntimeOffsetId::ActorsArray)
+            .unwrap();
+        actor.outcome = DiscoveryOutcome::Missing {
+            diagnostic: "no actor population".into(),
+        };
+        actor.accounting = CandidateAccounting {
+            examined: 1,
+            viable: 0,
+            accepted: 0,
+        };
+        actor.path = None;
+        snapshot.runtime_target_outcomes[0] = RuntimeTargetOutcomeRecord {
+            target: RuntimeDiscoveryTargetId::ActorList,
+            outcome: DiscoveryOutcome::Missing {
+                diagnostic: "no actor population".into(),
+            },
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined: 1,
+                viable: 0,
+                accepted: 0,
+            },
+            anchors: vec![],
+            validations: vec![],
+            dependencies: vec![],
+            blocked_by: vec![],
+        };
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let names = catalog
+            .items
+            .iter()
+            .map(SelectedCatalogItem::name)
+            .collect::<BTreeSet<_>>();
+        assert!(names.contains("CURRENT_LEVEL"));
+        assert!(!names.contains("ACTOR_CONTAINER"));
+        assert!(!names.contains("ACTORS_ARRAY"));
+        assert!(!names.contains("ACTOR_LIST_RECIPE"));
+
+        snapshot.runtime_target_outcomes[0].outcome = DiscoveryOutcome::Missing {
+            diagnostic: "no actor population at 0x1234ABCD".into(),
+        };
+        let root = std::env::temp_dir().join(format!(
+            "selected_report_redaction_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rust_path = root.join("selected.rs");
+        let (provenance_path, report_path) =
+            generate_artifacts(&snapshot, &manifest, &rust_path).unwrap();
+        assert_eq!(load_provenance(&provenance_path).unwrap(), catalog);
+        load_discovery_report(&report_path).unwrap();
+        let report = std::fs::read_to_string(report_path).unwrap();
+        assert!(report.contains("no actor population at <hex>"));
+        assert!(!report.contains("0x1234ABCD"));
+        assert!(report.contains("\"image_size\": \"0x20000000\""));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn player_controller_compatibility_alias_is_explicit_deprecated_and_array_valued() {
+        let (mut snapshot, mut manifest) = fixture();
+        let typed_property =
+            |name: &str, cpp_type: &str, offset, boundary, target: &str| SdkProperty {
+                name: name.into(),
+                cpp_type: cpp_type.into(),
+                offset,
+                element_size: 8,
+                array_dim: 1,
+                size: if boundary == BoundaryKind::Array {
+                    16
+                } else {
+                    8
+                },
+                flags: 0,
+                bool_mask: None,
+                normalized_type: NormalizedType {
+                    boundary,
+                    target: Some(AggregateIdentity {
+                        package: "Engine".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: target.into(),
+                    }),
+                },
+            };
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        engine
+            .classes
+            .iter_mut()
+            .find(|aggregate| aggregate.name == "World")
+            .unwrap()
+            .properties
+            .push(typed_property(
+                "OwningGameInstance",
+                "UGameInstance*",
+                0x90,
+                BoundaryKind::UObjectReference,
+                "GameInstance",
+            ));
+        engine.classes.extend([
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                package: "Engine".into(),
+                name: "GameInstance".into(),
+                cpp_name: "UGameInstance".into(),
+                super_cpp_name: None,
+                super_size: 0,
+                size: 0x100,
+                alignment: 8,
+                properties: vec![typed_property(
+                    "LocalPlayers",
+                    "TArray<ULocalPlayer*>",
+                    0xA0,
+                    BoundaryKind::Array,
+                    "LocalPlayer",
+                )],
+                functions: vec![],
+            },
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                package: "Engine".into(),
+                name: "LocalPlayer".into(),
+                cpp_name: "ULocalPlayer".into(),
+                super_cpp_name: None,
+                super_size: 0,
+                size: 0x100,
+                alignment: 8,
+                properties: vec![typed_property(
+                    "PlayerController",
+                    "APlayerController*",
+                    0xB0,
+                    BoundaryKind::UObjectReference,
+                    "PlayerController",
+                )],
+                functions: vec![],
+            },
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                package: "Engine".into(),
+                name: "PlayerController".into(),
+                cpp_name: "APlayerController".into(),
+                super_cpp_name: None,
+                super_size: 0,
+                size: 0x100,
+                alignment: 8,
+                properties: vec![],
+                functions: vec![],
+            },
+        ]);
+        let record = |id| {
+            snapshot
+                .runtime_discoveries
+                .iter()
+                .find(|record| record.id == id)
+                .unwrap()
+        };
+        let request = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::PlayerController]
+                .into_iter()
+                .collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+        snapshot.runtime_request = request.clone();
+        snapshot.runtime_target_outcomes = vec![RuntimeTargetOutcomeRecord {
+            target: RuntimeDiscoveryTargetId::PlayerController,
+            outcome: DiscoveryOutcome::Unique {
+                value: RuntimeTargetRecipe::PlayerController {
+                    game_instance: record(RuntimeOffsetId::GameInstance).path.clone().unwrap(),
+                    local_players: record(RuntimeOffsetId::LocalPlayers).path.clone().unwrap(),
+                    player_controller: record(RuntimeOffsetId::PlayerController)
+                        .path
+                        .clone()
+                        .unwrap(),
+                },
+            },
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined: 3,
+                viable: 1,
+                accepted: 1,
+            },
+            anchors: vec![SemanticAnchor::RuntimeOwnershipChain {
+                description: "complete ownership chain".into(),
+            }],
+            validations: vec![ValidationEvidence {
+                predicate: crate::sdk_snapshot::ValidationPredicate::ExactClassMembership,
+                sample_count: 1,
+                passed_count: 1,
+                detail: "complete ownership chain".into(),
+            }],
+            dependencies: vec![],
+            blocked_by: vec![],
+        }];
+        manifest.runtime_targets = request.selected_targets.clone();
+        let without_compat = resolve_catalog(&snapshot, &manifest).unwrap();
+        assert!(
+            without_compat
+                .items
+                .iter()
+                .any(|item| item.name() == "LOCAL_PLAYERS")
+        );
+        assert!(
+            !without_compat
+                .items
+                .iter()
+                .any(|item| item.name() == "LOCAL_PLAYER")
+        );
+
+        manifest.compatibility.local_player_alias = true;
+        snapshot.runtime_request = manifest.runtime_request().unwrap();
+        let with_compat = resolve_catalog(&snapshot, &manifest).unwrap();
+        let aliases = with_compat
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SelectedCatalogItem::Alias {
+                    name,
+                    value,
+                    authority,
+                } if matches!(name.as_str(), "LOCAL_PLAYER" | "LOCAL_PLAYERS") => {
+                    Some((name.as_str(), (*value, authority)))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(aliases["LOCAL_PLAYER"].0, aliases["LOCAL_PLAYERS"].0);
+        assert!(matches!(
+            aliases["LOCAL_PLAYER"].1,
+            SelectedAliasAuthority::PropertyOffsetAlias {
+                deprecated: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn root_component_recipe_closes_actor_prerequisite_and_authorizes_runtime_aliases() {
+        let (mut snapshot, mut manifest) = fixture();
+        let actor_path = snapshot
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == RuntimeOffsetId::ActorsArray)
+            .and_then(|record| record.path.clone())
+            .unwrap();
+        let root_value = RuntimeDiscoveryValue::MemberOffset { offset: 0x50 };
+        let root_path = RuntimePathRecipe {
+            edges: vec![crate::sdk_snapshot::RuntimePathEdge {
+                source: RuntimePathRole::Actor,
+                destination: RuntimePathRole::RootComponent,
+                location: RuntimePathLocation::MemberOffset(0x50),
+                pointer_recipe: RuntimePointerRecipe::Raw,
+                transition: RuntimeTransitionKind::UObject,
+            }],
+            array: None,
+        };
+        let root_property = SdkProperty {
+            name: "RootComponent".into(),
+            cpp_type: "USceneComponent*".into(),
+            offset: 0x50,
+            element_size: 8,
+            array_dim: 1,
+            size: 8,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType {
+                boundary: BoundaryKind::UObjectReference,
+                target: Some(AggregateIdentity {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "SceneComponent".into(),
+                }),
+            },
+        };
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        engine.classes.extend([
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                package: "Engine".into(),
+                name: "Actor".into(),
+                cpp_name: "AActor".into(),
+                super_cpp_name: None,
+                super_size: 0,
+                size: 0x100,
+                alignment: 8,
+                properties: vec![root_property],
+                functions: vec![],
+            },
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                package: "Engine".into(),
+                name: "SceneComponent".into(),
+                cpp_name: "USceneComponent".into(),
+                super_cpp_name: None,
+                super_size: 0,
+                size: 0x100,
+                alignment: 8,
+                properties: vec![],
+                functions: vec![],
+            },
+        ]);
+        snapshot
+            .runtime_discoveries
+            .push(crate::sdk_snapshot::RuntimeDiscoveryRecord {
+                id: RuntimeOffsetId::RootComponent,
+                outcome: DiscoveryOutcome::Unique { value: root_value },
+                build: snapshot.provenance.build.clone(),
+                capture_id: snapshot.provenance.capture_id.clone(),
+                accounting: CandidateAccounting {
+                    examined: 2,
+                    viable: 1,
+                    accepted: 1,
+                },
+                anchors: vec![SemanticAnchor::RuntimeValueInvariant {
+                    description: "two exact retained Actor roots".into(),
+                }],
+                validations: vec![ValidationEvidence {
+                    predicate: crate::sdk_snapshot::ValidationPredicate::ExactClassMembership,
+                    sample_count: 2,
+                    passed_count: 2,
+                    detail: "both roots are exact retained SceneComponents".into(),
+                }],
+                dependencies: vec![crate::sdk_snapshot::DiscoveryDependency {
+                    discovery: crate::sdk_snapshot::DiscoveryReference::Runtime(
+                        RuntimeOffsetId::ActorsArray,
+                    ),
+                    build: snapshot.provenance.build.clone(),
+                    capture_id: snapshot.provenance.capture_id.clone(),
+                }],
+                path: Some(root_path.clone()),
+            });
+        let request = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::RootComponent]
+                .into_iter()
+                .collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+        snapshot.runtime_request = request.clone();
+        snapshot.runtime_target_outcomes = vec![RuntimeTargetOutcomeRecord {
+            target: RuntimeDiscoveryTargetId::RootComponent,
+            outcome: DiscoveryOutcome::Unique {
+                value: RuntimeTargetRecipe::RootComponent {
+                    actor_list: actor_path,
+                    path: root_path,
+                },
+            },
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined: 3,
+                viable: 1,
+                accepted: 1,
+            },
+            anchors: vec![SemanticAnchor::RuntimeValueInvariant {
+                description: "complete Root Component target".into(),
+            }],
+            validations: vec![ValidationEvidence {
+                predicate: crate::sdk_snapshot::ValidationPredicate::ExactClassMembership,
+                sample_count: 2,
+                passed_count: 2,
+                detail: "complete Root Component target".into(),
+            }],
+            dependencies: vec![RuntimeDiscoveryTargetId::ActorList],
+            blocked_by: vec![],
+        }];
+        manifest.runtime_targets = request.selected_targets;
+
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let actor_alias = catalog
+            .items
+            .iter()
+            .find(|item| item.name() == "ACTOR_CONTAINER")
+            .unwrap();
+        assert!(matches!(
+            actor_alias,
+            SelectedCatalogItem::Alias {
+                authority: SelectedAliasAuthority::RuntimeOffsetAlias {
+                    target: RuntimeDiscoveryTargetId::RootComponent,
+                    ..
+                },
+                ..
+            }
+        ));
+        let root_recipe = catalog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SelectedCatalogItem::Recipe {
+                    target: RuntimeDiscoveryTargetId::RootComponent,
+                    recipe,
+                    ..
+                } => Some(recipe),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(recipe_paths(root_recipe).len(), 2);
+        assert!(
+            catalog
+                .items
+                .iter()
+                .any(|item| item.name() == "ROOT_COMPONENT")
+        );
+    }
+
+    #[test]
+    fn legacy_selected_document_schemas_require_explicit_regeneration() {
+        let root = std::env::temp_dir().join(format!(
+            "selected_legacy_schema_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let provenance = root.join("provenance.json");
+        let report = root.join("report.json");
+        std::fs::write(&provenance, br#"{"schema_version":4}"#).unwrap();
+        std::fs::write(&report, br#"{"schema_version":1}"#).unwrap();
+        let provenance_error = load_provenance(&provenance).unwrap_err().to_string();
+        let report_error = load_discovery_report(&report).unwrap_err().to_string();
+        assert!(provenance_error.contains("schema 4"));
+        assert!(provenance_error.contains("regenerate"));
+        assert!(report_error.contains("schema 1"));
+        assert!(report_error.contains("regenerate"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selected_pair_rolls_back_rust_when_provenance_promotion_fails() {
+        let (snapshot, manifest) = fixture();
+        let root = std::env::temp_dir().join(format!(
+            "selected_pair_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rust_path = root.join("selected.rs");
+        let provenance_path = provenance_path_for(&rust_path);
+        std::fs::write(&rust_path, b"old selected rust\n").unwrap();
+        std::fs::create_dir_all(&provenance_path).unwrap();
+
+        assert!(generate_artifacts(&snapshot, &manifest, &rust_path).is_err());
+        assert_eq!(std::fs::read(&rust_path).unwrap(), b"old selected rust\n");
+        assert!(provenance_path.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

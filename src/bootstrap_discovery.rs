@@ -35,8 +35,10 @@ fn is_gpr64(register: iced_x86::Register) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DiscoveredDecrypt {
     pub routine_storage_rva: u32,
+    pub routine_storage_aliases: Vec<u32>,
     pub keyed_storage_rva: u32,
     pub secondary_keyed_storage_rva: u32,
+    pub keyed_storage_pair_aliases: Vec<[u32; 2]>,
     pub executable_extent: u32,
 }
 
@@ -1352,7 +1354,7 @@ fn select_xe_decrypt_recipe(
     }
     let keyed = keyed_storage_rvas.into_iter().collect::<BTreeSet<_>>();
     let mut adjacent_pair_count = 0usize;
-    let mut keyed_identities = BTreeMap::new();
+    let mut keyed_identities = BTreeMap::<(u64, u64), Vec<[u32; 2]>>::new();
     for primary in &keyed {
         let Some(secondary) = primary.checked_add(8) else {
             continue;
@@ -1370,42 +1372,50 @@ fn select_xe_decrypt_recipe(
                     "XeDecrypt adjacent keyed storage pair 0x{primary:08X}/0x{secondary:08X} changed or lost its validated ABI structure"
                 );
             }
-            let storage_pair = (*primary, secondary);
             keyed_identities
                 .entry((primary_routine, secondary_routine))
-                .and_modify(|representative| {
-                    if storage_pair < *representative {
-                        *representative = storage_pair;
-                    }
-                })
-                .or_insert(storage_pair);
+                .or_default()
+                .push([*primary, secondary]);
         }
     }
-    let (keyed_storage_rva, secondary_keyed_storage_rva) = match keyed_identities.len() {
-        1 => *keyed_identities
-            .values()
-            .next()
-            .expect("one keyed routine identity exists"),
-        0 if is_keyed_xe_prefix(&routine_prefix) => {
-            // Some current invocations expose only the keyed default entry
-            // point.  Reusing that *live-validated* storage for both slots is
-            // an ABI fact, not a persisted address fallback.
-            (routine_storage_rva, routine_storage_rva)
-        }
-        _ => {
-            anyhow::bail!(
-                "XeDecrypt semantic scan yielded {} distinct keyed routine identities across {adjacent_pair_count} adjacent storage pairs; no storage-order tie-break is allowed",
-                keyed_identities.len()
-            );
-        }
-    };
+    let (keyed_storage_rva, secondary_keyed_storage_rva, mut keyed_storage_pair_aliases) =
+        match keyed_identities.len() {
+            1 => {
+                let mut aliases = keyed_identities
+                    .into_values()
+                    .next()
+                    .expect("one keyed routine identity exists");
+                aliases.sort_unstable();
+                aliases.dedup();
+                let [primary, secondary] = aliases[0];
+                (primary, secondary, aliases)
+            }
+            0 if is_keyed_xe_prefix(&routine_prefix) => {
+                // Some current invocations expose only the keyed default entry
+                // point.  Reusing that *live-validated* storage for both slots is
+                // an ABI fact, not a persisted address fallback.
+                (
+                    routine_storage_rva,
+                    routine_storage_rva,
+                    vec![[routine_storage_rva, routine_storage_rva]],
+                )
+            }
+            _ => {
+                anyhow::bail!(
+                    "XeDecrypt semantic scan yielded {} distinct keyed routine identities across {adjacent_pair_count} adjacent storage pairs; no storage-order tie-break is allowed",
+                    keyed_identities.len()
+                );
+            }
+        };
     if !(MIN_XE_EXECUTABLE_EXTENT..=MAX_XE_EXECUTABLE_EXTENT as u32).contains(&executable_extent) {
         anyhow::bail!("XeDecrypt decoded executable extent is outside bounds");
     }
     Ok(DiscoveredDecrypt {
         routine_storage_rva,
+        routine_storage_aliases: vec![routine_storage_rva],
         keyed_storage_rva,
         secondary_keyed_storage_rva,
+        keyed_storage_pair_aliases: std::mem::take(&mut keyed_storage_pair_aliases),
         executable_extent,
     })
 }
@@ -1644,7 +1654,7 @@ pub(crate) fn discover_xe_decrypt_from_catalog(
         );
     }
     let keyed_storage_rvas = live_keyed_xe_storage_rvas(memory, module_base, captured_module);
-    let mut candidates = BTreeMap::new();
+    let mut candidates = BTreeMap::<XeDecryptSemanticIdentity, DiscoveredDecrypt>::new();
     let mut viable_storage_targets = 0u32;
     let mut read_failures = Vec::new();
     for storage_rva in targets {
@@ -1655,9 +1665,23 @@ pub(crate) fn discover_xe_decrypt_from_catalog(
                     candidates
                         .entry(identity)
                         .and_modify(|representative| {
-                            if candidate < *representative {
-                                *representative = candidate.clone();
+                            let mut routine_aliases =
+                                representative.routine_storage_aliases.clone();
+                            routine_aliases
+                                .extend(candidate.routine_storage_aliases.iter().copied());
+                            routine_aliases.sort_unstable();
+                            routine_aliases.dedup();
+                            let mut keyed_aliases =
+                                representative.keyed_storage_pair_aliases.clone();
+                            keyed_aliases
+                                .extend(candidate.keyed_storage_pair_aliases.iter().copied());
+                            keyed_aliases.sort_unstable();
+                            keyed_aliases.dedup();
+                            if candidate.routine_storage_rva < representative.routine_storage_rva {
+                                representative.routine_storage_rva = candidate.routine_storage_rva;
                             }
+                            representative.routine_storage_aliases = routine_aliases;
+                            representative.keyed_storage_pair_aliases = keyed_aliases;
                         })
                         .or_insert(candidate);
                 }
@@ -2792,8 +2816,13 @@ pub fn test_discovered_decrypt(
 ) -> DiscoveredDecrypt {
     DiscoveredDecrypt {
         routine_storage_rva,
+        routine_storage_aliases: vec![routine_storage_rva],
         keyed_storage_rva: definition.keyed_data_rva,
         secondary_keyed_storage_rva: definition.secondary_keyed_data_rva,
+        keyed_storage_pair_aliases: vec![[
+            definition.keyed_data_rva,
+            definition.secondary_keyed_data_rva,
+        ]],
         executable_extent: definition.shellcode_size,
     }
 }
@@ -3985,8 +4014,10 @@ impl DiscoveredBootstrap {
 fn decrypt_value(recipe: &DiscoveredDecrypt) -> crate::sdk_snapshot::DecryptValue {
     crate::sdk_snapshot::DecryptValue {
         routine_storage_rva: recipe.routine_storage_rva,
+        routine_storage_aliases: recipe.routine_storage_aliases.clone(),
         keyed_storage_rva: recipe.keyed_storage_rva,
         secondary_keyed_storage_rva: recipe.secondary_keyed_storage_rva,
+        keyed_storage_pair_aliases: recipe.keyed_storage_pair_aliases.clone(),
         executable_extent: recipe.executable_extent,
         supports_primary_keyed: true,
         supports_secondary_keyed: recipe.keyed_storage_rva != recipe.secondary_keyed_storage_rva,
@@ -4242,8 +4273,10 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
         outcome: crate::sdk_snapshot::DiscoveryOutcome::Unique {
             value: crate::sdk_snapshot::DecryptValue {
                 routine_storage_rva: decrypt.routine_storage_rva,
+                routine_storage_aliases: decrypt.routine_storage_aliases.clone(),
                 keyed_storage_rva: decrypt.keyed_storage_rva,
                 secondary_keyed_storage_rva: decrypt.secondary_keyed_storage_rva,
+                keyed_storage_pair_aliases: decrypt.keyed_storage_pair_aliases.clone(),
                 executable_extent: decrypt.executable_extent,
                 supports_primary_keyed: true,
                 supports_secondary_keyed: true,
@@ -4525,6 +4558,10 @@ mod tests {
 
         assert_eq!(discovery.keyed_storage_rva, 0x300);
         assert_eq!(discovery.secondary_keyed_storage_rva, 0x308);
+        assert_eq!(
+            discovery.keyed_storage_pair_aliases,
+            vec![[0x300, 0x308], [0x400, 0x408]]
+        );
     }
 
     #[test]
@@ -4934,8 +4971,13 @@ mod tests {
         memory.write_u64(module_base + secondary_keyed_storage_rva, 0x0000_0006_0000);
         let decrypt = DiscoveredDecrypt {
             routine_storage_rva: 0x2300,
+            routine_storage_aliases: vec![0x2300],
             keyed_storage_rva: keyed_storage_rva as u32,
             secondary_keyed_storage_rva: secondary_keyed_storage_rva as u32,
+            keyed_storage_pair_aliases: vec![[
+                keyed_storage_rva as u32,
+                secondary_keyed_storage_rva as u32,
+            ]],
             executable_extent: 0x40,
         };
         let recipe = crate::pattern_catalog::DecodedGNamesRootRecipe {

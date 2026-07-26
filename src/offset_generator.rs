@@ -1,20 +1,20 @@
 use crate::capture_profile::{OutputProfile, ProfileRequirements};
 use crate::sdk_snapshot::{
     AggregateIdentity, BootstrapDiscoveryId, BootstrapDiscoveryRecord, BoundaryKind, BuildIdentity,
-    CandidateAccounting, CaptureId, DiscoveryDependency, DiscoveryOutcome, RuntimeDiscoveryRecord,
-    RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot, SemanticAnchor,
-    ValidationEvidence, WordDecoder32,
+    CandidateAccounting, CaptureId, DiscoveryDependency, DiscoveryOutcome, DiscoveryStatus,
+    RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot,
+    SemanticAnchor, ValidationEvidence, WordDecoder32,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 4;
+pub const SELECTION_SCHEMA_VERSION: u32 = 5;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
-const RESERVED_AUTOMATIC_ALIASES: [&str; 21] = [
+const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
     "XENUINE_DECRYPT",
     "GOBJECTS",
     "GNAMES",
@@ -27,14 +27,20 @@ const RESERVED_AUTOMATIC_ALIASES: [&str; 21] = [
     "OBJECT_ID_2",
     "ENABLE_DECRYPT_C_INDEX_2",
     "UWORLD",
+    "CURRENT_LEVEL",
     "ACTOR_CONTAINER",
     "ACTORS_ARRAY",
     "ACTORS_ARRAY_DATA",
     "ACTORS_ARRAY_COUNT",
     "ACTORS_ARRAY_CAPACITY",
     "GAME_INSTANCE",
+    "LOCAL_PLAYERS",
     "LOCAL_PLAYER",
     "PLAYER_CONTROLLER",
+    "LOCAL_PAWN",
+    "CONTROLLER_PAWN",
+    "PLAYER_CAMERA_MANAGER",
+    "ROOT_COMPONENT",
     "COMPONENT_TO_WORLD",
     "ACTOR_ROOT_COMPONENT_POSITION",
     "COMPONENT_VELOCITY",
@@ -47,6 +53,9 @@ pub struct SelectionManifest {
     pub profile: OutputProfile,
     #[serde(default)]
     pub reflection: Vec<ReflectionSelection>,
+    #[serde(default)]
+    pub runtime_targets: BTreeSet<crate::runtime_selection::RuntimeDiscoveryTargetId>,
+    pub compatibility: crate::runtime_selection::RuntimeCompatibilityOptions,
 }
 
 impl Default for SelectionManifest {
@@ -55,7 +64,20 @@ impl Default for SelectionManifest {
             schema_version: SELECTION_SCHEMA_VERSION,
             profile: OutputProfile::FirstMilestone,
             reflection: Vec::new(),
+            runtime_targets: BTreeSet::new(),
+            compatibility: crate::runtime_selection::RuntimeCompatibilityOptions::default(),
         }
+    }
+}
+
+impl SelectionManifest {
+    pub fn runtime_request(
+        &self,
+    ) -> anyhow::Result<crate::runtime_selection::RuntimeDiscoveryRequest> {
+        crate::runtime_selection::RuntimeDiscoveryRequest::compile(
+            self.runtime_targets.clone(),
+            self.compatibility,
+        )
     }
 }
 
@@ -263,6 +285,15 @@ pub enum GeneratedProvenance {
 pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("read selection manifest {}", path.display()))?;
+    if toml::from_str::<toml::Value>(&contents)
+        .ok()
+        .and_then(|value| value.get("schema_version")?.as_integer())
+        == Some(4)
+    {
+        anyhow::bail!(
+            "selection manifest schema 4 predates Runtime Discovery Targets; review and save a schema-5 manifest instead of silently inserting an empty runtime request"
+        );
+    }
     let manifest: SelectionManifest = toml::from_str(&contents)
         .with_context(|| format!("parse selection manifest {}", path.display()))?;
     validate_manifest(&manifest)?;
@@ -280,7 +311,7 @@ pub fn load_or_new_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
 pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
     if manifest.schema_version != SELECTION_SCHEMA_VERSION {
         anyhow::bail!(
-            "unsupported selection manifest schema {} (expected {}); schema 2 numeric history cannot be promoted",
+            "unsupported selection manifest schema {} (expected {}); old manifests require explicit review and cannot be silently migrated",
             manifest.schema_version,
             SELECTION_SCHEMA_VERSION
         );
@@ -312,6 +343,7 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
             }
         }
     }
+    manifest.runtime_request()?.validate()?;
     Ok(())
 }
 
@@ -583,6 +615,23 @@ pub fn resolve_catalog(
                 )
             })?;
         add_runtime_constant(record, &mut by_name)?;
+    }
+
+    // The legacy selector generator remains useful for exploratory consumers.
+    // Include independently accepted enrichment records when present, but do
+    // not turn the production pipeline's optional atomic layer into a core
+    // publication gate here.
+    for id in &requirements.enrichment_runtime {
+        let Some(record) = index
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == *id)
+        else {
+            continue;
+        };
+        if record.outcome.status() == DiscoveryStatus::Unique {
+            add_runtime_constant(record, &mut by_name)?;
+        }
     }
 
     let catalog = GeneratedOffsetCatalog {
@@ -1370,6 +1419,8 @@ mod tests {
             ]),
             bootstrap_discoveries,
             runtime_discoveries,
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
         }
     }
 
@@ -1391,7 +1442,7 @@ mod tests {
 
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 4);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 5);
         for legacy in [
             "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
             "last_generated_sdk={game_version='old'}",
@@ -1407,6 +1458,57 @@ mod tests {
     }
 
     #[test]
+    fn schema_five_manifest_round_trips_closed_targets_and_explicit_compatibility() {
+        let manifest = SelectionManifest {
+            runtime_targets: [
+                crate::runtime_selection::RuntimeDiscoveryTargetId::LocalPawn,
+                crate::runtime_selection::RuntimeDiscoveryTargetId::RootComponent,
+            ]
+            .into_iter()
+            .collect(),
+            compatibility: crate::runtime_selection::RuntimeCompatibilityOptions {
+                local_player_alias: true,
+            },
+            ..SelectionManifest::default()
+        };
+        validate_manifest(&manifest).unwrap();
+        let encoded = toml::to_string_pretty(&manifest).unwrap();
+        let decoded: SelectionManifest = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+        let request = decoded.runtime_request().unwrap();
+        assert!(
+            request.includes(crate::runtime_selection::RuntimeDiscoveryTargetId::PlayerController)
+        );
+        assert!(request.includes(crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList));
+        assert!(request.compatibility.local_player_alias);
+
+        let unknown = encoded.replace("local_pawn", "future_unknown_target");
+        assert!(toml::from_str::<SelectionManifest>(&unknown).is_err());
+    }
+
+    #[test]
+    fn schema_four_manifest_load_requires_explicit_review() {
+        let root = std::env::temp_dir().join(format!(
+            "offset_manifest_schema4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("selection.toml");
+        std::fs::write(
+            &path,
+            "schema_version=4\nprofile='first_milestone'\nreflection=[]\n",
+        )
+        .unwrap();
+        let error = load_manifest(&path).unwrap_err();
+        assert!(error.to_string().contains("schema 4"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn relocated_exact_reflection_values_generate_without_numeric_acceptance() {
         let mut index = fixture();
         let manifest = SelectionManifest {
@@ -1419,6 +1521,7 @@ mod tests {
                     step("Core", AggregateKind::Struct, "Vector", "X"),
                 ],
             )],
+            ..SelectionManifest::default()
         };
         assert_eq!(
             resolve_selection(&index, &manifest.reflection[0]).current_offset,
@@ -1453,6 +1556,7 @@ mod tests {
                     schema_version: SELECTION_SCHEMA_VERSION,
                     profile: OutputProfile::FirstMilestone,
                     reflection: vec![entry],
+                    ..SelectionManifest::default()
                 }
             )
             .is_err()
@@ -1554,6 +1658,7 @@ mod tests {
                     "DoesNotExist",
                 )],
             )],
+            ..SelectionManifest::default()
         };
 
         assert!(save_and_generate(&fixture(), &manifest, &manifest_path, &output).is_err());
@@ -1574,6 +1679,7 @@ mod tests {
                     step("Core", AggregateKind::Struct, "Vector", "X"),
                 ],
             )],
+            ..SelectionManifest::default()
         };
         let catalog = resolve_catalog(&fixture(), &manifest).unwrap();
         let json = render_provenance_json(&catalog).unwrap();

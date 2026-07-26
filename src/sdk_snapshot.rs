@@ -3,10 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Schema 7 adds complete detached Runtime Path Recipes.  Earlier schemas
-/// stored only scalar runtime offsets and cannot be safely replayed because
-/// they lost pointer decoding and array-geometry semantics.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 7;
+/// Schema 8 persists the normalized Runtime Discovery Request and independent
+/// per-target outcomes in addition to schema 7's detached path recipes.
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +85,7 @@ pub struct CandidateAccounting {
 }
 
 impl CandidateAccounting {
-    fn validate(self, status: DiscoveryStatus, label: &str) -> anyhow::Result<()> {
+    pub(crate) fn validate(self, status: DiscoveryStatus, label: &str) -> anyhow::Result<()> {
         if self.viable > self.examined || self.accepted > self.viable {
             anyhow::bail!(
                 "{label} candidate accounting is inconsistent: examined={}, viable={}, accepted={}",
@@ -194,6 +193,10 @@ pub enum RuntimeOffsetId {
     GameInstance,
     LocalPlayers,
     PlayerController,
+    AcknowledgedPawn,
+    ControllerPawn,
+    PlayerCameraManager,
+    RootComponent,
     ComponentToWorld,
     RootComponentTranslation,
     ComponentVelocity,
@@ -212,6 +215,31 @@ pub enum DiscoveryReference {
     Bootstrap(BootstrapDiscoveryId),
     Runtime(RuntimeOffsetId),
     ExactDeclaration(SdkSelector),
+}
+
+/// Invocation-only diagnostic evidence for one bounded memory candidate.
+/// These values may contain ASLR-dependent addresses and therefore travel
+/// alongside the in-memory publication result rather than entering the SDK
+/// index or authoritative offsets provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryDebugCandidate {
+    pub discovery: DiscoveryReference,
+    pub candidate_index: u32,
+    pub storage_rva: Option<u32>,
+    pub steps: Vec<DiscoveryDebugPointerStep>,
+    pub accepted: bool,
+    pub rejection_predicates: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryDebugPointerStep {
+    pub label: String,
+    pub member_offset: Option<u32>,
+    pub raw_values: Vec<u64>,
+    pub raw_decoded_values: Vec<u64>,
+    pub xe_decoded_values: Vec<u64>,
+    pub selected_recipe: Option<RuntimePointerRecipe>,
+    pub selected_values: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,8 +298,12 @@ impl<T> DiscoveryOutcome<T> {
 #[serde(deny_unknown_fields)]
 pub struct DecryptValue {
     pub routine_storage_rva: u32,
+    #[serde(default)]
+    pub routine_storage_aliases: Vec<u32>,
     pub keyed_storage_rva: u32,
     pub secondary_keyed_storage_rva: u32,
+    #[serde(default)]
+    pub keyed_storage_pair_aliases: Vec<[u32; 2]>,
     pub executable_extent: u32,
     pub supports_primary_keyed: bool,
     pub supports_secondary_keyed: bool,
@@ -598,9 +630,14 @@ pub enum RuntimePathRole {
     LocalPlayers,
     LocalPlayer,
     PlayerController,
+    AcknowledgedPawn,
+    ControllerPawn,
+    Pawn,
+    PlayerCameraManager,
     NativeActorContainer,
     ActorArray,
     Actor,
+    RootComponent,
     SceneComponent,
     ComponentTransform,
     RootComponentTranslation,
@@ -675,6 +712,165 @@ pub struct RuntimePathRecipe {
     pub edges: Vec<RuntimePathEdge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub array: Option<RuntimeArrayGeometry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimePathAlternative {
+    pub discovery: RuntimeOffsetId,
+    pub consumption_order: u8,
+    pub path: RuntimePathRecipe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuntimeTargetRecipe {
+    ActorList {
+        path: RuntimePathRecipe,
+    },
+    PlayerController {
+        game_instance: RuntimePathRecipe,
+        local_players: RuntimePathRecipe,
+        player_controller: RuntimePathRecipe,
+    },
+    LocalPawn {
+        game_instance: RuntimePathRecipe,
+        local_players: RuntimePathRecipe,
+        player_controller: RuntimePathRecipe,
+        alternatives: Vec<RuntimePathAlternative>,
+    },
+    CameraManager {
+        game_instance: RuntimePathRecipe,
+        local_players: RuntimePathRecipe,
+        player_controller: RuntimePathRecipe,
+        path: RuntimePathRecipe,
+    },
+    RootComponent {
+        actor_list: RuntimePathRecipe,
+        path: RuntimePathRecipe,
+    },
+}
+
+impl RuntimeTargetRecipe {
+    pub fn discovery_paths(&self) -> Vec<(RuntimeOffsetId, &RuntimePathRecipe)> {
+        match self {
+            Self::ActorList { path } => vec![(RuntimeOffsetId::ActorsArray, path)],
+            Self::PlayerController {
+                game_instance,
+                local_players,
+                player_controller,
+            } => vec![
+                (RuntimeOffsetId::GameInstance, game_instance),
+                (RuntimeOffsetId::LocalPlayers, local_players),
+                (RuntimeOffsetId::PlayerController, player_controller),
+            ],
+            Self::LocalPawn {
+                game_instance,
+                local_players,
+                player_controller,
+                alternatives,
+            } => [
+                (RuntimeOffsetId::GameInstance, game_instance),
+                (RuntimeOffsetId::LocalPlayers, local_players),
+                (RuntimeOffsetId::PlayerController, player_controller),
+            ]
+            .into_iter()
+            .chain(
+                alternatives
+                    .iter()
+                    .map(|alternative| (alternative.discovery, &alternative.path)),
+            )
+            .collect(),
+            Self::CameraManager {
+                game_instance,
+                local_players,
+                player_controller,
+                path,
+            } => vec![
+                (RuntimeOffsetId::GameInstance, game_instance),
+                (RuntimeOffsetId::LocalPlayers, local_players),
+                (RuntimeOffsetId::PlayerController, player_controller),
+                (RuntimeOffsetId::PlayerCameraManager, path),
+            ],
+            Self::RootComponent { actor_list, path } => vec![
+                (RuntimeOffsetId::ActorsArray, actor_list),
+                (RuntimeOffsetId::RootComponent, path),
+            ],
+        }
+    }
+
+    pub fn validate_for(
+        &self,
+        target: crate::runtime_selection::RuntimeDiscoveryTargetId,
+        build: &BuildIdentity,
+    ) -> anyhow::Result<()> {
+        use crate::runtime_selection::RuntimeDiscoveryTargetId;
+        match (target, self) {
+            (RuntimeDiscoveryTargetId::ActorList, Self::ActorList { path }) => {
+                path.validate(RuntimeOffsetId::ActorsArray, build)?;
+            }
+            (
+                RuntimeDiscoveryTargetId::PlayerController,
+                Self::PlayerController {
+                    game_instance,
+                    local_players,
+                    player_controller,
+                },
+            ) => {
+                game_instance.validate(RuntimeOffsetId::GameInstance, build)?;
+                local_players.validate(RuntimeOffsetId::LocalPlayers, build)?;
+                player_controller.validate(RuntimeOffsetId::PlayerController, build)?;
+            }
+            (
+                RuntimeDiscoveryTargetId::LocalPawn,
+                Self::LocalPawn {
+                    game_instance,
+                    local_players,
+                    player_controller,
+                    alternatives,
+                },
+            ) => {
+                game_instance.validate(RuntimeOffsetId::GameInstance, build)?;
+                local_players.validate(RuntimeOffsetId::LocalPlayers, build)?;
+                player_controller.validate(RuntimeOffsetId::PlayerController, build)?;
+                if alternatives.len() != 2
+                    || alternatives[0].discovery != RuntimeOffsetId::AcknowledgedPawn
+                    || alternatives[0].consumption_order != 0
+                    || alternatives[1].discovery != RuntimeOffsetId::ControllerPawn
+                    || alternatives[1].consumption_order != 1
+                {
+                    anyhow::bail!(
+                        "Local Pawn target requires ordered, independently accepted AcknowledgedPawn and Controller Pawn alternatives"
+                    );
+                }
+                for alternative in alternatives {
+                    alternative.path.validate(alternative.discovery, build)?;
+                }
+            }
+            (
+                RuntimeDiscoveryTargetId::CameraManager,
+                Self::CameraManager {
+                    game_instance,
+                    local_players,
+                    player_controller,
+                    path,
+                },
+            ) => {
+                game_instance.validate(RuntimeOffsetId::GameInstance, build)?;
+                local_players.validate(RuntimeOffsetId::LocalPlayers, build)?;
+                player_controller.validate(RuntimeOffsetId::PlayerController, build)?;
+                path.validate(RuntimeOffsetId::PlayerCameraManager, build)?;
+            }
+            (RuntimeDiscoveryTargetId::RootComponent, Self::RootComponent { actor_list, path }) => {
+                actor_list.validate(RuntimeOffsetId::ActorsArray, build)?;
+                path.validate(RuntimeOffsetId::RootComponent, build)?;
+            }
+            _ => anyhow::bail!(
+                "Runtime Discovery Target {target:?} contains the wrong target-specific recipe"
+            ),
+        }
+        Ok(())
+    }
 }
 
 impl RuntimePathRecipe {
@@ -845,6 +1041,55 @@ impl RuntimePathRecipe {
                     anyhow::bail!(
                         "PlayerController value does not agree with its LocalPlayer edge"
                     );
+                }
+            }
+            (RuntimeOffsetId::AcknowledgedPawn, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                if !has_edge(
+                    RuntimePathRole::PlayerController,
+                    RuntimePathRole::AcknowledgedPawn,
+                    *offset,
+                    Some(RuntimeTransitionKind::UObject),
+                ) {
+                    anyhow::bail!(
+                        "AcknowledgedPawn value does not agree with its PlayerController edge"
+                    );
+                }
+            }
+            (RuntimeOffsetId::ControllerPawn, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                if !has_edge(
+                    RuntimePathRole::PlayerController,
+                    RuntimePathRole::ControllerPawn,
+                    *offset,
+                    Some(RuntimeTransitionKind::UObject),
+                ) {
+                    anyhow::bail!(
+                        "Controller Pawn value does not agree with its PlayerController edge"
+                    );
+                }
+            }
+            (
+                RuntimeOffsetId::PlayerCameraManager,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::PlayerController,
+                    RuntimePathRole::PlayerCameraManager,
+                    *offset,
+                    Some(RuntimeTransitionKind::UObject),
+                ) {
+                    anyhow::bail!(
+                        "PlayerCameraManager value does not agree with its PlayerController edge"
+                    );
+                }
+            }
+            (RuntimeOffsetId::RootComponent, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                if !has_edge(
+                    RuntimePathRole::Actor,
+                    RuntimePathRole::RootComponent,
+                    *offset,
+                    Some(RuntimeTransitionKind::UObject),
+                ) {
+                    anyhow::bail!("RootComponent value does not agree with its Actor edge");
                 }
             }
             (
@@ -1032,6 +1277,51 @@ impl RuntimePathRecipe {
                     None,
                 )
             }
+            (RuntimeOffsetId::AcknowledgedPawn, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                (
+                    vec![RuntimePathEdge {
+                        source: PlayerController,
+                        destination: AcknowledgedPawn,
+                        location: MemberOffset(*offset),
+                        pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                        transition: UObject,
+                    }],
+                    None,
+                )
+            }
+            (RuntimeOffsetId::ControllerPawn, RuntimeDiscoveryValue::MemberOffset { offset }) => (
+                vec![RuntimePathEdge {
+                    source: PlayerController,
+                    destination: ControllerPawn,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                    transition: UObject,
+                }],
+                None,
+            ),
+            (
+                RuntimeOffsetId::PlayerCameraManager,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => (
+                vec![RuntimePathEdge {
+                    source: PlayerController,
+                    destination: PlayerCameraManager,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                    transition: UObject,
+                }],
+                None,
+            ),
+            (RuntimeOffsetId::RootComponent, RuntimeDiscoveryValue::MemberOffset { offset }) => (
+                vec![RuntimePathEdge {
+                    source: Actor,
+                    destination: RootComponent,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                    transition: UObject,
+                }],
+                None,
+            ),
             (
                 RuntimeOffsetId::ComponentToWorld,
                 RuntimeDiscoveryValue::TransformField {
@@ -1336,6 +1626,29 @@ impl BootstrapDiscoveryRecord {
                         value.secondary_keyed_storage_rva,
                         &record.build,
                     )?;
+                    if !value.routine_storage_aliases.is_empty() {
+                        let mut aliases = value.routine_storage_aliases.clone();
+                        aliases.sort_unstable();
+                        aliases.dedup();
+                        if aliases.first().copied() != Some(value.routine_storage_rva)
+                            || aliases != value.routine_storage_aliases
+                        {
+                            anyhow::bail!(
+                                "decrypt routine storage aliases must be sorted, unique, and begin with the canonical storage"
+                            );
+                        }
+                        for alias in aliases {
+                            validate_rva("decrypt routine storage alias", alias, &record.build)?;
+                        }
+                    }
+                    for [primary, secondary] in &value.keyed_storage_pair_aliases {
+                        validate_rva("decrypt keyed storage-pair alias", *primary, &record.build)?;
+                        validate_rva(
+                            "decrypt secondary keyed storage-pair alias",
+                            *secondary,
+                            &record.build,
+                        )?;
+                    }
                     if value.executable_extent < 16 || value.executable_extent > 0x1000 {
                         anyhow::bail!(
                             "decrypt executable extent {} is outside the bounded routine range",
@@ -1663,6 +1976,10 @@ impl RuntimeDiscoveryRecord {
                 | (
                     RuntimeOffsetId::GameInstance
                     | RuntimeOffsetId::PlayerController
+                    | RuntimeOffsetId::AcknowledgedPawn
+                    | RuntimeOffsetId::ControllerPawn
+                    | RuntimeOffsetId::PlayerCameraManager
+                    | RuntimeOffsetId::RootComponent
                     | RuntimeOffsetId::ComponentVelocity
                     | RuntimeOffsetId::BoneArray
                     | RuntimeOffsetId::TrajectoryGravityZ,
@@ -1853,6 +2170,10 @@ pub struct SdkSnapshot {
     pub bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
     #[serde(default)]
     pub runtime_discoveries: Vec<RuntimeDiscoveryRecord>,
+    #[serde(default)]
+    pub runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest,
+    #[serde(default)]
+    pub runtime_target_outcomes: Vec<crate::runtime_selection::RuntimeTargetOutcomeRecord>,
 }
 
 impl Default for SdkSnapshot {
@@ -1863,6 +2184,8 @@ impl Default for SdkSnapshot {
             packages: BTreeMap::new(),
             bootstrap_discoveries: Vec::new(),
             runtime_discoveries: Vec::new(),
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
         }
     }
 }
@@ -1947,6 +2270,8 @@ impl SdkSnapshot {
             packages: input.packages,
             bootstrap_discoveries: input.bootstrap_discoveries,
             runtime_discoveries: input.runtime_discoveries,
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
         };
         snapshot.normalize_property_types();
         CaptureResult {
@@ -2050,7 +2375,7 @@ impl SdkSnapshot {
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .context("SDK index does not contain a numeric schema_version")?;
-        if matches!(schema_version, 2..=6) {
+        if matches!(schema_version, 2..=7) {
             anyhow::bail!(
                 "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
                 index.display()
@@ -2070,7 +2395,7 @@ impl SdkSnapshot {
     }
 
     pub fn verify(&self) -> anyhow::Result<()> {
-        if matches!(self.schema_version, 2..=6) {
+        if matches!(self.schema_version, 2..=7) {
             anyhow::bail!(
                 "SDK index schema {} contains legacy or post-hoc bootstrap evidence and cannot be promoted; a new live semantic capture is required",
                 self.schema_version
@@ -2132,6 +2457,86 @@ impl SdkSnapshot {
             }
             discovery.validate(&self.provenance)?;
             runtime_ids.insert(discovery.id);
+        }
+        self.runtime_request.validate()?;
+        let mut target_ids = BTreeSet::new();
+        for outcome in &self.runtime_target_outcomes {
+            if !target_ids.insert(outcome.target) {
+                anyhow::bail!(
+                    "SDK index contains duplicate Runtime Discovery Target outcome {:?}",
+                    outcome.target
+                );
+            }
+            outcome.validate(
+                &self.runtime_request,
+                &self.provenance.build,
+                &self.provenance.capture_id,
+                &target_ids,
+            )?;
+            let discovery_is_unique = |id: RuntimeOffsetId| {
+                self.runtime_discoveries
+                    .iter()
+                    .find(|record| record.id == id)
+                    .is_some_and(|record| record.outcome.value().is_some())
+            };
+            if outcome.outcome.value().is_none()
+                && outcome
+                    .target
+                    .required_discoveries()
+                    .iter()
+                    .all(|id| discovery_is_unique(*id))
+            {
+                anyhow::bail!(
+                    "omitted target {:?} has a complete accepted runtime recipe",
+                    outcome.target
+                );
+            }
+            for blocker in &outcome.blocked_by {
+                let unresolved = match blocker {
+                    crate::runtime_selection::RuntimeTargetBlocker::Target(target) => target
+                        .required_discoveries()
+                        .iter()
+                        .any(|id| !discovery_is_unique(*id)),
+                    crate::runtime_selection::RuntimeTargetBlocker::Discovery(id) => {
+                        !discovery_is_unique(*id)
+                    }
+                };
+                if !unresolved {
+                    anyhow::bail!(
+                        "target {:?} cites blocker {blocker:?}, but that prerequisite is accepted",
+                        outcome.target
+                    );
+                }
+            }
+            if let Some(recipe) = outcome.outcome.value() {
+                for (id, target_path) in recipe.discovery_paths() {
+                    let runtime = self
+                        .runtime_discoveries
+                        .iter()
+                        .find(|record| record.id == id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "accepted target {:?} cites missing runtime discovery {id:?}",
+                                outcome.target
+                            )
+                        })?;
+                    if runtime.outcome.value().is_none()
+                        || runtime.path.as_ref() != Some(target_path)
+                    {
+                        anyhow::bail!(
+                            "accepted target {:?} recipe does not exactly match runtime discovery {id:?}",
+                            outcome.target
+                        );
+                    }
+                }
+            }
+        }
+        if !self.runtime_target_outcomes.is_empty()
+            && target_ids != self.runtime_request.selected_targets
+        {
+            anyhow::bail!(
+                "completed SDK index target outcomes do not exactly match the original Runtime Discovery Request"
+            );
         }
         let mut owners = BTreeSet::new();
         for (package_name, package) in &self.packages {
@@ -2396,8 +2801,10 @@ pub(crate) fn test_required_discoveries(
         outcome: DiscoveryOutcome::Unique {
             value: DecryptValue {
                 routine_storage_rva: decrypt_rva,
+                routine_storage_aliases: vec![decrypt_rva],
                 keyed_storage_rva: decrypt_rva,
                 secondary_keyed_storage_rva: decrypt_rva,
+                keyed_storage_pair_aliases: vec![[decrypt_rva, decrypt_rva]],
                 executable_extent: 0x40,
                 supports_primary_keyed: true,
                 supports_secondary_keyed: false,
@@ -2825,6 +3232,89 @@ mod tests {
             .normalized_type;
         assert_eq!(location.boundary, BoundaryKind::InlineStruct);
         assert_eq!(location.target.as_ref().unwrap().owner, "Vector");
+    }
+
+    #[test]
+    fn schema_eight_round_trips_runtime_request_and_target_outcome() {
+        let mut snapshot = fixture();
+        let request = crate::runtime_selection::RuntimeDiscoveryRequest::compile(
+            [crate::runtime_selection::RuntimeDiscoveryTargetId::RootComponent]
+                .into_iter()
+                .collect(),
+            crate::runtime_selection::RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+        let actor_value = RuntimeDiscoveryValue::ActorArrayPath {
+            level_to_container_offset: 0x80,
+            array_field_offset: 0x20,
+            data_member_offset: 0,
+            count_member_offset: 8,
+            capacity_member_offset: 12,
+        };
+        snapshot.runtime_discoveries.push(runtime_record(
+            &snapshot.provenance,
+            RuntimeOffsetId::ActorsArray,
+            DiscoveryOutcome::Unique {
+                value: actor_value.clone(),
+            },
+            CandidateAccounting {
+                examined: 1,
+                viable: 1,
+                accepted: 1,
+            },
+        ));
+        let value = RuntimeDiscoveryValue::MemberOffset { offset: 0x30 };
+        snapshot.runtime_discoveries.push(runtime_record(
+            &snapshot.provenance,
+            RuntimeOffsetId::RootComponent,
+            DiscoveryOutcome::Unique {
+                value: value.clone(),
+            },
+            CandidateAccounting {
+                examined: 1,
+                viable: 1,
+                accepted: 1,
+            },
+        ));
+        snapshot.runtime_request = request;
+        snapshot.runtime_target_outcomes =
+            vec![crate::runtime_selection::RuntimeTargetOutcomeRecord {
+                target: crate::runtime_selection::RuntimeDiscoveryTargetId::RootComponent,
+                outcome: DiscoveryOutcome::Unique {
+                    value: RuntimeTargetRecipe::RootComponent {
+                        actor_list: RuntimePathRecipe::fixture_for(
+                            RuntimeOffsetId::ActorsArray,
+                            &actor_value,
+                        ),
+                        path: RuntimePathRecipe::fixture_for(
+                            RuntimeOffsetId::RootComponent,
+                            &value,
+                        ),
+                    },
+                },
+                build: snapshot.provenance.build.clone(),
+                capture_id: snapshot.provenance.capture_id.clone(),
+                accounting: CandidateAccounting {
+                    examined: 1,
+                    viable: 1,
+                    accepted: 1,
+                },
+                anchors: vec![SemanticAnchor::RuntimeValueInvariant {
+                    description: "bounded exact Actor cohort".into(),
+                }],
+                validations: vec![validation()],
+                dependencies: vec![crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList],
+                blocked_by: vec![],
+            }];
+        snapshot.verify().unwrap();
+        let loaded: SdkSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        loaded.verify().unwrap();
+        assert_eq!(loaded.runtime_request, snapshot.runtime_request);
+        assert_eq!(
+            loaded.runtime_target_outcomes,
+            snapshot.runtime_target_outcomes
+        );
     }
 
     #[test]
