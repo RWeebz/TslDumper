@@ -70,8 +70,11 @@ Offsets from the SDK. A missing runtime record requires a new capture, not an
 offline guess. See ADR 0013 for the SDK-first failure and provenance contract.
 
 Every supported runtime detector is attempted once. Optional failures are
-recorded as typed omissions so `sdk-dump` can preserve a valid SDK; full offset
-generation fails when its selection manifest requires an omitted result.
+recorded as typed omissions so the SDK remains usable. The selected catalog can
+still publish independently valid Property Offset Aliases, while native Runtime
+Offset Aliases and recipes remain absent when their live target is omitted.
+An unresolved reflected selection still fails generation rather than falling
+back to a numeric value.
 
 The read-only `../reference/TslDumper` is a behavioral and output-format oracle.
 Its patterns can inform narrowly authorized current-invocation candidate
@@ -128,20 +131,194 @@ and never accepts a tool-observed address or value as authority.
 
 The self-contained current-schema replay crosses `LiveCapture`, real SDK JSON
 serialization/deserialization, `LiveRuntimeCapture`, and detached generation.
-A fresh semantic-discovery run still requires a reviewed, fully covered
-current-invocation Pattern Catalog and live acceptance evidence. The default
-run instead fails closed unless the attached reconstructed image exactly matches
-the single reviewed build-pinned definition.
+The semantic-discovery production path is now live-accepted for
+`v2607.1.1.103`. On 2026-07-26, a fresh elevated run through the `process`
+Memory Transport produced capture `capture-41116-1785069280837057300` with
+`core_complete` and `runtime_enrichment_complete` both true, all ten reported
+detectors unique, and `RUNTIME_ENRICHMENT = Some(...)`. The latest evidence is
+under `output-runtime-enrichment-live-admin-5/`; the implementation history and
+catalog reconciliation are recorded in
+[`docs/research/dumper-offset-catalog-integration-20260726.md`](docs/research/dumper-offset-catalog-integration-20260726.md).
+
+The default run remains a separate route and fails closed unless the attached
+reconstructed image exactly matches the single reviewed build-pinned
+definition.
 
 ## Commands
 
+The examples below assume Windows PowerShell at the repository root. Start
+`TslGame.exe` first and use an elevated PowerShell when the process-memory
+transport requires administrator access.
+
+To open an elevated PowerShell rooted at the current repository:
+
+```powershell
+Start-Process powershell.exe -Verb RunAs -ArgumentList `
+  '-NoExit', '-Command', "Set-Location -LiteralPath '$($PWD.Path)'"
+```
+
+Build the current source:
+
+```powershell
+cargo build --release
+```
+
+### Generate the original build-pinned SDK
+
+The default route generates only the reviewed exact-build C++ SDK and text
+dumps. It does not generate a semantic SDK index or offsets:
+
+```powershell
+.\target\release\dumper.exe run `
+  --output .\output-pinned-current
+```
+
+The output contains `DUMP/`, `NamesDump.txt`, and `ObjectsDump.txt`. Add
+`--dump-pe` when the reconstructed PE is also required.
+
+### Generate the fixed Core Offset Catalog
+
+Use semantic discovery with `--generate` for the noninteractive production
+pipeline:
+
+```powershell
+.\target\release\dumper.exe run `
+  --memory-transport process `
+  --semantic-discovery `
+  --pattern-catalog .\pattern-catalog.yaml `
+  --generate `
+  --output .\output-full-current
+```
+
+This writes the SDK plus `sdk-index.json`, `offsets.rs`,
+`offsets-provenance.json`, and `offsets-discovery-report.json`.
+`RUNTIME_ENRICHMENT` is `Some(...)` only when its complete live ownership and
+actor branches validate; otherwise it is explicitly `None` while the fixed core
+remains usable.
+
+A zero exit code is not sufficient evidence that the optional enrichment
+completed. Verify the machine-readable result for the chosen output directory:
+
+```powershell
+$output = '.\output-full-current'
+$report = Get-Content -Raw "$output\offsets-discovery-report.json" |
+  ConvertFrom-Json
+$nonUnique = @($report.detectors | Where-Object status -ne 'unique')
+$hasEnrichment = Select-String -Quiet `
+  -Path "$output\offsets.rs" `
+  -Pattern 'RUNTIME_ENRICHMENT.*= Some'
+
+if (-not $report.core_complete -or
+    -not $report.runtime_enrichment_complete -or
+    $nonUnique.Count -ne 0 -or
+    -not $hasEnrichment) {
+  throw 'Dumper completed without the fully accepted runtime enrichment'
+}
+```
+
+Use `--debug-discovery` with `--generate` to add ephemeral per-candidate
+diagnostics. A destination must normally be new or empty. To intentionally
+reuse it, add `--force-output`; only Dumper-managed artifacts are replaced.
+
+### Capture and select offsets in the TUI
+
+Omit `--generate` to enter the live Runtime Discovery selector after the SDK is
+captured and the first process attachment is closed:
+
+```powershell
+.\target\release\dumper.exe run `
+  --memory-transport process `
+  --semantic-discovery `
+  --pattern-catalog .\pattern-catalog.yaml `
+  --selections .\offset-selections-v6.toml `
+  --output .\output-selected-runtime-v2
+```
+
+The schema-6 manifest may be absent on the first run; it is created when the
+TUI saves. Schema 6 persists the ordered output groups as well as selectors and
+Runtime Discovery Targets. A schema-5 manifest can only be opened by the TUI:
+its existing planned symbols enter `Unassigned`, and generation remains blocked
+until that review queue is empty. The repository's `offset-selections.toml` is
+a schema-4 historical reference and cannot be passed to the current workflow.
+
+Useful TUI keys:
+
+- `Tab`: cycle the SDK tree, catalog/layout, and details panes.
+- Arrow keys, `PageUp`/`PageDown`, `Home`/`End`, or the mouse wheel: scroll the
+  focused pane independently.
+- `/`: search.
+- `Enter`: expand/collapse a package, declaration section, or output group;
+  navigate an exact `extends`/`implements` target; or descend into an inline
+  reflected path. `Backspace` leaves an inline path or relationship focus.
+- `a`, `e`, `r`, `d`: add, rename, retarget, or remove a reflected alias.
+- `n`: create a Layout Group. `m` opens the filterable destination picker for a
+  layout item, including `Unassigned`; Enter commits and Escape cancels.
+- `Space`: grab a Layout Group or item. Arrows and `Home`/`End` move it inside
+  its valid scope; Enter or Space commits, and Escape restores the prior order.
+- `o` / `O`: preview the next sort (name, value, Offset Source, or status) and
+  explicitly apply that preview to the selected group. `v` cycles Layout,
+  Targets, and Evidence views.
+- `t`: toggle the selected runtime target or compatibility option.
+- `s`: save only and stop before runtime reattachment.
+- `g`: save, reattach to the same PID, run the selected targets, and generate.
+- `q`: quit; unsaved changes require confirmation.
+
+The selected workflow writes `selected-offsets.rs`,
+`selected-offsets-provenance.json`, and
+`selected-offsets-discovery-report.json`. These are intentionally separate from
+the fixed pipeline's `offsets.rs`. Generated Rust follows the manifest's group
+and item order, labels every group, identifies each item's Offset Source, and
+always includes the accepted `DecryptNameIndex` and `DecryptNameNumber`
+functions from `UObjectLayout` bootstrap evidence.
+
+### Generate offsets from an existing dump
+
+Offline generation requires the machine-readable `sdk-index.json`; the C++
+headers in `DUMP/` are not sufficient. The index must use the current SDK index
+schema (currently schema 10), and its captured Runtime Discovery Request must
+match the schema-6 manifest. Missing or omitted live evidence cannot be repaired
+offline.
+
+Schema 10 stores the aggregate reflection metaclass separately from exact,
+typed `extends`, `implements`, and function-level `overrides` evidence. The SDK
+Declaration Tree groups declarations under `Declared here` or exact
+`Inherited from ...` sections. Schema-9 display-name-only ancestry is rejected
+with guidance to perform a new live semantic capture.
+
+Open the TUI against a compatible existing dump without attaching to the game:
+
+```powershell
+.\target\release\dumper.exe offset-generator `
+  --index .\output-selected-runtime-v2\sdk-index.json `
+  --selections .\offset-selections-v6.toml `
+  --output .\output-selected-runtime-v2\selected-offsets.rs
+```
+
+After reviewing or retargeting selections, press `s` to save or `g` to save and
+generate. In the offline TUI, `s` does not close the application; press `q`
+after saving when no generation is needed.
+
+Generate immediately from an already reviewed, matching manifest:
+
+```powershell
+.\target\release\dumper.exe offset-generator `
+  --index .\output-selected-runtime-v2\sdk-index.json `
+  --selections .\offset-selections-v6.toml `
+  --output .\output-selected-runtime-v2\selected-offsets.rs `
+  --generate
+```
+
+The historical `output-selected-runtime/sdk-index.json` is schema 7 and must
+not be promoted with the current binary. Perform a new live semantic capture
+instead. Likewise, an SDK index captured with a different runtime-target request
+must be recaptured with the intended manifest before noninteractive generation.
+
+### Other commands
+
 ```text
-dumper run
-dumper run --semantic-discovery --pattern-catalog pattern-catalog.yaml
 dumper sdk-dump
 dumper pe-dump
 dumper pattern-catalog init
-dumper offset-generator
 ```
 
 `dumper pe-dump` is the independent research path for reconstructing the current

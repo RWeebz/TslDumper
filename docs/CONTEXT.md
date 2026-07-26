@@ -405,12 +405,57 @@ unrelated user files and never clears the output directory wholesale.
 
 _Avoid_: partial Offset Catalog, best-effort offsets, current offsets.
 
+### External Behavioral Reference
+
+A known-good consumer used to establish expected traversal behavior and capture
+comparison evidence after discovery. Its stored constants, successful reads,
+and failure locations never generate, rank, or select production values.
+
+_Avoid_: diagnostic harness, source of numeric truth.
+
 ### Reflection Walking
 
 Discovery and traversal of the live UE reflection graph after the GObjects Walk.
 The reflection layout needed to read that graph is a bootstrap fact and must be
 proved independently; the resulting declarations are GObjects Reflection
 evidence.
+
+### Generated Type Completeness
+
+The SDK contains every retained aggregate whose reflection metaclass derives
+from `UClass` or `UScriptStruct`, while preserving exact package identity and
+the aggregate's reflection-derived C++ presentation. It does not infer or
+replace obfuscated reflected identifiers with semantic names.
+
+_Avoid_: functional completeness, filter widening, semantic deobfuscation.
+
+### SDK Declaration Tree
+
+A navigational projection of exact SDK packages, aggregates, declarations, and
+their SDK Declaration Relationships. An Inherited Declaration remains bound to
+its exact directly declaring owner; the tree is not Selected Offset Layout or
+publication intent.
+
+_Avoid_: flattened property list, offset tree, generated layout.
+
+### SDK Declaration Relationship
+
+An evidence-backed typed edge between exact SDK declaration identities.
+`extends` identifies an aggregate's immediate super, `implements` identifies a
+captured interface, and `overrides` identifies a function-level relationship
+only when current capture evidence proves it; the reflection metaclass remains
+a separate fact.
+
+_Avoid_: polymorph, super string, inferred inheritance.
+
+### Inherited Declaration
+
+An exact declaration presented while browsing a descendant of its directly
+declaring aggregate. Its inheritance distance and ancestor chain are navigation
+context only; its directly declaring owner remains part of exact Property Offset
+identity and authority.
+
+_Avoid_: inherited offset, child-owned declaration, implicit selector fallback.
 
 ### Property Offset
 
@@ -435,19 +480,46 @@ historical value does not reclassify it as a Property Offset.
 ### Offset Manifest
 
 The version-controlled collection of semantic reflection selectors, Runtime
-Discovery Targets, stable consumer aliases, and explicit compatibility
-options. It may describe what to discover, but it must not contain an accepted
-number, resolved value, AOB, production RVA, profile fallback, or manual
-authority.
+Discovery Targets, stable consumer aliases, explicit compatibility options,
+and the Selected Offset Layout. It may describe what to discover and how to
+present it, but it must not contain an accepted number, resolved value, AOB,
+production RVA, profile fallback, or manual authority.
+
+### Selected Offset Layout
+
+The consumer-authored arrangement of Selected Offset Catalog items into ordered
+named groups with a stable order inside each group. It is presentation intent,
+not discovery authority or provenance, and is never inferred from an SDK owner,
+numeric value, or provenance kind.
+
+_Avoid_: provenance group, automatic category, transient sort order.
+
+### Layout Group
+
+One consumer-named ordered section of the Selected Offset Layout. Every planned
+selected-catalog symbol belongs to exactly one Layout Group; the reserved
+`Unassigned` group is the review work queue and blocks generation while nonempty.
+
+_Avoid_: category, source group, provenance group.
+
+### Offset Source
+
+The allowed authority kind together with the exact declaration path or Runtime
+Semantic Discovery location that produced a Selected Offset Catalog item. It is
+derived from typed provenance and is not a free-form comment or an inference
+from the emitted value.
+
+_Avoid_: source comment, origin guess, external-reference source.
 
 ### Selected Offset Catalog
 
 The transactional consumer artifact produced by the selector workflow from one
 verified SDK index, one Offset Manifest, and the accepted results of its Runtime
 Discovery Request. It may contain Property Offset Aliases plus complete accepted
-Runtime Path Recipes and their Runtime Offset Aliases. It is separate from the
-fixed Core Offset Catalog and cannot add fields to or implicitly replace that
-production contract.
+Runtime Path Recipes and their Runtime Offset Aliases, plus the two accepted
+FName decoder functions derived from `UObjectLayout` bootstrap evidence. It is
+separate from the fixed Core Offset Catalog and cannot add fields to or
+implicitly replace that production contract.
 
 _Avoid_: extended Core Offset Catalog, partial selected offsets.
 

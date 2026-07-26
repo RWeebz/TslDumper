@@ -1034,6 +1034,7 @@ fn select_aggregate_roles(
     memory: &impl crate::memory::MemoryReader,
     objects: &ObjectSnapshot,
     candidates: &BTreeSet<u32>,
+    offset_programs: &[DecodedPropertyOffsetProgram],
 ) -> anyhow::Result<(u32, u32, u32)> {
     let aggregates = cohort(objects, |object| is_aggregate(objects, object));
     if aggregates.len() < 2 {
@@ -1097,6 +1098,14 @@ fn select_aggregate_roles(
         .copied()
         .filter(|offset| offset % 4 == 0 && *offset != super_offset && *offset != alignment_offset)
         .filter(|offset| {
+            let relevant_programs = offset_programs
+                .iter()
+                .filter(|program| program.shape().storage_offsets.contains(offset))
+                .collect::<Vec<_>>();
+            if relevant_programs.is_empty() {
+                return false;
+            }
+
             let mut values = BTreeSet::new();
             let mut sizes_by_owner = BTreeMap::new();
             for aggregate in &aggregates {
@@ -1118,28 +1127,38 @@ fn select_aggregate_roles(
             }
 
             // In the current UObject-backed reflection ABI, the catalog-authorized
-            // PropertiesSize member and legacy UProperty's owner-relative offset occupy
-            // the same displacement. This cross-cohort boundary check prevents
-            // unrelated small counters from impersonating PropertiesSize.
-            let mut field_offsets = BTreeSet::new();
-            let mut invalid_properties = 0usize;
-            for property in &owned_properties {
-                let Some(owner_size) = sizes_by_owner.get(&property.outer_ptr).copied() else {
-                    invalid_properties += 1;
-                    continue;
-                };
-                let Ok(field_offset) = memory.read_u32(property.addr + u64::from(*offset)) else {
-                    invalid_properties += 1;
-                    continue;
-                };
-                if field_offset < owner_size {
-                    field_offsets.insert(field_offset);
-                } else {
-                    invalid_properties += 1;
+            // PropertiesSize and one byte of UProperty's address-selected offset
+            // cipher occupy the same displacement. The byte is process-varying and
+            // is not itself a field offset, so validate the complete instruction-
+            // derived decoder program against owner bounds. Requiring the candidate
+            // to be one of that program's decoded storage displacements keeps an
+            // unrelated aggregate counter from impersonating PropertiesSize.
+            relevant_programs.into_iter().any(|program| {
+                let mut field_offsets = BTreeSet::new();
+                let mut invalid_properties = 0usize;
+                for property in &owned_properties {
+                    let Some(owner_size) = sizes_by_owner.get(&property.outer_ptr).copied() else {
+                        invalid_properties += 1;
+                        continue;
+                    };
+                    let Ok(raw) = memory.read_bytes(property.addr, program.required_read_size())
+                    else {
+                        invalid_properties += 1;
+                        continue;
+                    };
+                    let Ok(field_offset) = program.decode(property.addr, &raw) else {
+                        invalid_properties += 1;
+                        continue;
+                    };
+                    if field_offset < owner_size {
+                        field_offsets.insert(field_offset);
+                    } else {
+                        invalid_properties += 1;
+                    }
                 }
-            }
-            invalid_properties <= semantic_outlier_budget(owned_properties.len())
-                && field_offsets.len() >= 2
+                invalid_properties <= semantic_outlier_budget(owned_properties.len())
+                    && field_offsets.len() >= 2
+            })
         })
         .collect();
     let size_offset = require_one("UStruct.PropertiesSize", size_candidates, candidates.len())?;
@@ -1725,8 +1744,7 @@ fn select_enum_roles(
     // resolve as a valid GNames ID, so it is not an independent role candidate.
     let name_index_offset = 4u32;
     for offset in candidates.iter().copied().filter(|offset| offset % 8 == 0) {
-        let mut nonempty = 0usize;
-        let mut non_none = 0usize;
+        let mut supported = 0usize;
         let mut invalid = 0usize;
         for enumeration in &enums {
             let (Ok(data), Ok(count), Ok(capacity)) = (
@@ -1768,14 +1786,15 @@ fn select_enum_roles(
                 };
                 sample_non_none += usize::from(name != "None");
             }
-            if sample_valid {
-                nonempty += 1;
-                non_none += sample_non_none;
+            if sample_valid && sample_non_none > 0 {
+                supported += 1;
             } else {
                 invalid += 1;
             }
         }
-        if invalid <= semantic_outlier_budget(enums.len()) && nonempty > 0 && non_none > 0 {
+        let outlier_budget = semantic_outlier_budget(enums.len());
+        let required_support = enums.len().saturating_sub(outlier_budget);
+        if invalid <= outlier_budget && supported >= required_support && supported > 0 {
             pairs.insert((offset, name_index_offset));
         }
     }
@@ -2000,7 +2019,7 @@ pub(crate) fn select_from_catalog(
     let facts = decoded_reflection_facts(module, &entries)?;
     let candidates = &facts.offsets;
     let (super_offset, properties_size, min_alignment) =
-        select_aggregate_roles(memory, objects, candidates)?;
+        select_aggregate_roles(memory, objects, candidates, &facts.property_offset_programs)?;
     let (children, field_next) = select_field_links(memory, objects, candidates)?;
     let (type_data, type_data_2) = select_property_type_roles(memory, objects, candidates)?;
     let (array_dim, element_size, property_flags, property_offset, property_offset_program) =
@@ -2466,6 +2485,28 @@ mod tests {
     }
 
     #[test]
+    fn process_varying_property_cipher_byte_does_not_erase_properties_size_role() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+
+        // PropertiesSize and the address-selected property-offset cipher both
+        // involve displacement 0x50 in this ABI. The aggregate size is stable
+        // semantic state, while the isolated cipher byte changes with the live
+        // property encoding. Two valid properties carry 0xFF at that byte even
+        // though their decoded offsets remain inside this 0xF0-byte owner.
+        memory.write_u32(0x6100_0000 + 0x50, 0xF0);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("property cipher bytes must not erase the aggregate PropertiesSize role");
+
+        assert_eq!(selected.value.ustruct_properties_size, 0x50);
+        assert_eq!(selected.value.property_offset_storage, 0x88);
+    }
+
+    #[test]
     fn fname_companion_that_resolves_as_a_name_does_not_create_enum_index_ambiguity() {
         let module = current_build_module();
         let catalog = reflection_catalog(&module);
@@ -2926,6 +2967,59 @@ mod tests {
 
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
             .expect("one enum array outlier must not erase the retained valid evidence");
+        assert_eq!(selected.value.uenum_names, 0x48);
+        assert_eq!(selected.value.uenum_name_index, 4);
+    }
+
+    #[test]
+    fn one_sparse_enum_shaped_array_does_not_impersonate_the_names_role() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        let original = objects
+            .objects
+            .iter()
+            .find(|object| object.name == "Mode")
+            .expect("enum fixture");
+        let mut retained = objects.objects.clone();
+
+        for index in 0..20u64 {
+            let address = 0x6400_1000 + index * 0x1000;
+            let enum_data = 0x7000_1000 + index * 0x100;
+            let extra = ObjectInfo {
+                addr: address,
+                index: retained.len() as i32,
+                class_ptr: original.class_ptr,
+                name: format!("ExtraMode{index}"),
+                outer_ptr: 0,
+                field_next: 0,
+            };
+            memory.write(address, &vec![0u8; 0x200]);
+            memory.write_u64(address + 0x48, enum_data);
+            memory.write_u32(address + 0x50, 1);
+            memory.write_u32(address + 0x54, 1);
+            memory.write_u32(enum_data, 0);
+            memory.write_u32(enum_data + 4, 1);
+            memory.write_u64(enum_data + 8, index + 8);
+            retained.push(extra);
+        }
+
+        // An unrelated adjacent TArray-shaped member happens to contain one
+        // FName-looking entry. The remaining twenty enum instances leave it
+        // empty, while every retained enum closes the real Names role at +0x48.
+        let sparse_data = 0x7100_0000;
+        memory.write_u64(original.addr + 0x58, sparse_data);
+        memory.write_u32(original.addr + 0x60, 1);
+        memory.write_u32(original.addr + 0x64, 1);
+        memory.write_u32(sparse_data, 0);
+        memory.write_u32(sparse_data + 4, 1);
+        memory.write_u64(sparse_data + 8, 99);
+        let objects = ObjectSnapshot::from_objects(retained);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("one sparse array-shaped member cannot close the UEnum Names role");
         assert_eq!(selected.value.uenum_names, 0x48);
         assert_eq!(selected.value.uenum_name_index, 4);
     }

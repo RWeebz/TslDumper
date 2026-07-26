@@ -267,7 +267,7 @@ struct ActorArrayCandidate {
 struct WorldActorTraversalCandidate {
     record: RuntimeDiscoveryRecord,
     actor_addresses: Vec<u64>,
-    level_member: SdkSelector,
+    level_member: Option<SdkSelector>,
     container_array: Option<SdkSelector>,
 }
 
@@ -427,6 +427,20 @@ pub fn discover_actor_array_from_world(
             );
         }
     };
+    let world_settings_classes =
+        match captured_class_addresses(snapshot, objects, "Engine", "WorldSettings") {
+            Ok(classes) => classes,
+            Err(error) => {
+                return unresolved_actor_array_discovery(
+                    snapshot,
+                    DiscoveryOutcome::Unsupported {
+                        diagnostic: format!(
+                            "derive exact captured WorldSettings class identities: {error:#}"
+                        ),
+                    },
+                );
+            }
+        };
     let Some(level_aggregate) = snapshot.aggregate(&AggregateIdentity {
         package: "Engine".into(),
         owner_kind: AggregateKind::Class,
@@ -562,6 +576,11 @@ pub fn discover_actor_array_from_world(
                 container_address,
             );
             examined = examined.saturating_add(record.accounting.examined);
+            let candidate_array = record
+                .path
+                .as_ref()
+                .and_then(|path| path.array.as_ref())
+                .cloned();
             if let DiscoveryOutcome::Unique {
                 value:
                     RuntimeDiscoveryValue::ActorArrayPath {
@@ -570,6 +589,33 @@ pub fn discover_actor_array_from_world(
                     },
             } = &mut record.outcome
             {
+                match primary_level_actor_array(
+                    memory,
+                    decrypt,
+                    PrimaryLevelActorArrayCandidate {
+                        objects,
+                        world_settings_classes: &world_settings_classes,
+                        level_address,
+                        container_address,
+                        array: candidate_array.as_ref(),
+                        actor_addresses: &actor_addresses,
+                    },
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        reject_actor_debug_candidates(
+                            &mut debug_candidates,
+                            "candidate is not the direct primary ULevel actor array headed by exact WorldSettings with every retained Actor directly owned by the current Level",
+                        );
+                        all_debug_candidates.extend(debug_candidates);
+                        continue;
+                    }
+                    Err(error) => {
+                        read_failure = Some(error);
+                        all_debug_candidates.extend(debug_candidates);
+                        break;
+                    }
+                }
                 *level_to_container_offset = selected_container_offset;
                 if let Some(path) = &mut record.path {
                     path.edges.splice(
@@ -597,7 +643,7 @@ pub fn discover_actor_array_from_world(
                 viable.push(WorldActorTraversalCandidate {
                     record,
                     actor_addresses,
-                    level_member: selector_for(level_aggregate, level_member),
+                    level_member: Some(selector_for(level_aggregate, level_member)),
                     container_array: Some(selector_for(container_aggregate, array_property)),
                 });
             }
@@ -606,9 +652,12 @@ pub fn discover_actor_array_from_world(
     }
 
     // A current Level may point to a native heap container that has no
-    // UObject/GObjects identity.  Its Level member remains declaration-backed,
-    // but the pointed-to container is validated through bounded array and
-    // retained non-null Actor semantics instead of class membership.
+    // UObject/GObjects identity. Candidate locations come either from a
+    // declaration-backed pointer-shaped field or from an eight-byte slot that
+    // the complete SDK proves is outside every reflected field. The latter is
+    // Runtime Semantic Discovery: the gap supplies a bounded search location,
+    // not a semantic name or a selected value.
+    let mut native_container_fields = Vec::<(u32, Option<SdkSelector>)>::new();
     for level_member in &level_aggregate.properties {
         if !matches!(
             level_member.normalized_type.boundary,
@@ -620,113 +669,154 @@ pub fn discover_actor_array_from_world(
             continue;
         }
         for storage_offset in (0..level_member.size).step_by(8) {
-            examined = examined.saturating_add(1);
-            let Some(address) = level_address
-                .checked_add(level_member.offset as u64)
-                .and_then(|address| address.checked_add(storage_offset as u64))
-            else {
-                read_failure = Some("Level-to-native-container member address overflowed".into());
-                break;
-            };
-            let raw = match read_exact(memory, address, 8, "Level-to-native-container pointer") {
-                Ok(bytes) => read_u64(&bytes, 0),
-                Err(error) => {
-                    read_failure = Some(error);
-                    break;
-                }
-            };
-            for (level_to_container_recipe, container_address) in pointer_decodings(decrypt, raw) {
-                if !is_canonical_user_address(container_address) {
-                    continue;
-                }
-                let (mut record, actor_addresses, mut debug_candidates) =
-                    discover_actor_array_candidate(
-                        memory,
-                        decrypt,
-                        ActorArrayProbe {
-                            level_address: container_address,
-                            objects,
-                            actor_class_addresses: &actor_classes,
-                            window: CandidateWindow {
-                                start: 0,
-                                end_exclusive: 0x200,
-                                alignment: 8,
-                            },
-                            // A native TArray header is the same 16-byte
-                            // data/count/capacity grammar as a reflected array.
-                            // Do not require an unrelated trailing qword to be
-                            // readable merely because the owner is native.
-                            array_layout_span: 16,
-                            build: snapshot.provenance.build.clone(),
-                            capture_id: snapshot.provenance.capture_id.clone(),
-                        },
-                    );
-                let selected_container_offset = level_member.offset.saturating_add(storage_offset);
-                prepend_actor_path_debug_steps(
-                    &mut debug_candidates,
-                    decrypt,
-                    current_level_offset,
-                    &actor_level_raw_values,
-                    current_level_recipe,
-                    level_address,
-                    selected_container_offset,
-                    raw,
-                    level_to_container_recipe,
-                    container_address,
-                );
-                examined = examined.saturating_add(record.accounting.examined);
-                if let DiscoveryOutcome::Unique {
-                    value:
-                        RuntimeDiscoveryValue::ActorArrayPath {
-                            level_to_container_offset,
-                            ..
-                        },
-                } = &mut record.outcome
-                {
-                    *level_to_container_offset = selected_container_offset;
-                    if let Some(path) = &mut record.path {
-                        path.edges.splice(
-                            0..0,
-                            [
-                                RuntimePathEdge {
-                                    source: RuntimePathRole::World,
-                                    destination: RuntimePathRole::Level,
-                                    location: RuntimePathLocation::MemberOffset(
-                                        current_level_offset,
-                                    ),
-                                    pointer_recipe: current_level_recipe,
-                                    transition: RuntimeTransitionKind::UObject,
-                                },
-                                RuntimePathEdge {
-                                    source: RuntimePathRole::Level,
-                                    destination: RuntimePathRole::NativeActorContainer,
-                                    location: RuntimePathLocation::MemberOffset(
-                                        selected_container_offset,
-                                    ),
-                                    pointer_recipe: level_to_container_recipe,
-                                    transition: RuntimeTransitionKind::NativeContainer,
-                                },
-                            ],
-                        );
-                    }
-                    record.anchors.push(SemanticAnchor::RuntimeOwnershipChain {
-                        description: "GWorld exact World -> normalized reflected ActorLevel -> exact Level -> declaration-backed native heap container -> semantically selected actor-array header".into(),
-                    });
-                    viable.push(WorldActorTraversalCandidate {
-                        record,
-                        actor_addresses,
-                        level_member: selector_for(level_aggregate, level_member),
-                        container_array: None,
-                    });
-                }
-                all_debug_candidates.extend(debug_candidates);
-            }
-            if read_failure.is_some() {
-                break;
-            }
+            native_container_fields.push((
+                level_member.offset.saturating_add(storage_offset),
+                Some(selector_for(level_aggregate, level_member)),
+            ));
         }
-        if read_failure.is_some() {
+    }
+    native_container_fields.extend(
+        unreflected_qword_offsets(level_aggregate)
+            .into_iter()
+            .map(|offset| (offset, None)),
+    );
+    native_container_fields.sort_by_key(|(offset, selector)| (*offset, selector.is_none()));
+    native_container_fields.dedup_by(|left, right| left.0 == right.0);
+
+    for (selected_container_offset, level_member) in native_container_fields {
+        examined = examined.saturating_add(1);
+        let Some(address) = level_address.checked_add(u64::from(selected_container_offset)) else {
+            read_failure = Some("Level-to-native-container member address overflowed".into());
             break;
+        };
+        let raw = match read_exact(memory, address, 8, "Level-to-native-container pointer") {
+            Ok(bytes) => read_u64(&bytes, 0),
+            Err(error) => {
+                read_failure = Some(error);
+                break;
+            }
+        };
+        for (level_to_container_recipe, container_address) in pointer_decodings(decrypt, raw) {
+            if !is_canonical_user_address(container_address) {
+                continue;
+            }
+            let (mut record, actor_addresses, mut debug_candidates) =
+                discover_actor_array_candidate(
+                    memory,
+                    decrypt,
+                    ActorArrayProbe {
+                        level_address: container_address,
+                        objects,
+                        actor_class_addresses: &actor_classes,
+                        window: CandidateWindow {
+                            start: 0,
+                            end_exclusive: 16,
+                            alignment: 8,
+                        },
+                        // A native TArray header is the same 16-byte
+                        // data/count/capacity grammar as a reflected array.
+                        // Do not require an unrelated trailing qword to be
+                        // readable merely because the owner is native.
+                        array_layout_span: 16,
+                        build: snapshot.provenance.build.clone(),
+                        capture_id: snapshot.provenance.capture_id.clone(),
+                    },
+                );
+            prepend_actor_path_debug_steps(
+                &mut debug_candidates,
+                decrypt,
+                current_level_offset,
+                &actor_level_raw_values,
+                current_level_recipe,
+                level_address,
+                selected_container_offset,
+                raw,
+                level_to_container_recipe,
+                container_address,
+            );
+            examined = examined.saturating_add(record.accounting.examined);
+            let candidate_array = record
+                .path
+                .as_ref()
+                .and_then(|path| path.array.as_ref())
+                .cloned();
+            if let DiscoveryOutcome::Unique {
+                value:
+                    RuntimeDiscoveryValue::ActorArrayPath {
+                        level_to_container_offset,
+                        ..
+                    },
+            } = &mut record.outcome
+            {
+                match primary_level_actor_array(
+                    memory,
+                    decrypt,
+                    PrimaryLevelActorArrayCandidate {
+                        objects,
+                        world_settings_classes: &world_settings_classes,
+                        level_address,
+                        container_address,
+                        array: candidate_array.as_ref(),
+                        actor_addresses: &actor_addresses,
+                    },
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        reject_actor_debug_candidates(
+                            &mut debug_candidates,
+                            "candidate is not the direct primary ULevel actor array headed by exact WorldSettings with every retained Actor directly owned by the current Level",
+                        );
+                        all_debug_candidates.extend(debug_candidates);
+                        continue;
+                    }
+                    Err(error) => {
+                        read_failure = Some(error);
+                        all_debug_candidates.extend(debug_candidates);
+                        break;
+                    }
+                }
+                *level_to_container_offset = selected_container_offset;
+                if let Some(path) = &mut record.path {
+                    path.edges.splice(
+                        0..0,
+                        [
+                            RuntimePathEdge {
+                                source: RuntimePathRole::World,
+                                destination: RuntimePathRole::Level,
+                                location: RuntimePathLocation::MemberOffset(current_level_offset),
+                                pointer_recipe: current_level_recipe,
+                                transition: RuntimeTransitionKind::UObject,
+                            },
+                            RuntimePathEdge {
+                                source: RuntimePathRole::Level,
+                                destination: RuntimePathRole::NativeActorContainer,
+                                location: RuntimePathLocation::MemberOffset(
+                                    selected_container_offset,
+                                ),
+                                pointer_recipe: level_to_container_recipe,
+                                transition: RuntimeTransitionKind::NativeContainer,
+                            },
+                        ],
+                    );
+                }
+                let nomination = if level_member.is_some() {
+                    "declaration-backed"
+                } else {
+                    "SDK-gap-nominated unreflected"
+                };
+                record.anchors.push(SemanticAnchor::RuntimeOwnershipChain {
+                    description: format!(
+                        "GWorld exact World -> normalized reflected ActorLevel -> exact Level -> {nomination} native heap container -> semantically selected actor-array header"
+                    ),
+                });
+                viable.push(WorldActorTraversalCandidate {
+                    record,
+                    actor_addresses,
+                    level_member: level_member.clone(),
+                    container_array: None,
+                });
+            }
+            all_debug_candidates.extend(debug_candidates);
         }
     }
 
@@ -746,13 +836,13 @@ pub fn discover_actor_array_from_world(
         let outcome = if viable.is_empty() {
             DiscoveryOutcome::Missing {
                 diagnostic: format!(
-                    "no complete reflected Level UObject-reference -> container TArray<AActor*> path survived across {examined} bounded candidates"
+                    "no complete SDK-bounded Level -> UObject/native container -> TArray<AActor*> path survived across {examined} candidates"
                 ),
             }
         } else {
             DiscoveryOutcome::Ambiguous {
                 diagnostic: format!(
-                    "{} complete reflected Level UObject-reference -> container TArray<AActor*> paths survived",
+                    "{} complete SDK-bounded Level -> UObject/native container -> TArray<AActor*> paths survived",
                     viable.len()
                 ),
             }
@@ -781,9 +871,14 @@ pub fn discover_actor_array_from_world(
         container_array,
     } = viable.pop().expect("one viable Actor-array path");
     record.accounting.examined = examined;
+    let actor_container_nomination = if level_member.is_some() {
+        "declaration-backed actor container"
+    } else {
+        "SDK-gap-nominated unreflected native actor container"
+    };
     record.anchors.push(SemanticAnchor::RuntimeOwnershipChain {
         description: format!(
-            "GWorld exact World -> normalized ActorLevel aliases [{}] -> exact Level -> declaration-backed actor container -> semantically selected TArray<AActor*>",
+            "GWorld exact World -> normalized ActorLevel aliases [{}] -> exact Level -> {actor_container_nomination} -> semantically selected TArray<AActor*>",
             actor_level_aliases
                 .iter()
                 .map(|selector| selector.property.as_str())
@@ -791,6 +886,23 @@ pub fn discover_actor_array_from_world(
                 .join(", ")
         ),
     });
+    record.anchors.push(SemanticAnchor::ExactClassName {
+        full_name: "/Script/Engine.WorldSettings".into(),
+    });
+    record.validations.extend([
+        ValidationEvidence {
+            predicate: ValidationPredicate::ExactClassMembership,
+            sample_count: 1,
+            passed_count: 1,
+            detail: "selected primary ULevel actor array begins with an exact retained Engine.WorldSettings instance".into(),
+        },
+        ValidationEvidence {
+            predicate: ValidationPredicate::OuterChainAcyclic,
+            sample_count: u32::try_from(actor_addresses.len()).unwrap_or(u32::MAX),
+            passed_count: u32::try_from(actor_addresses.len()).unwrap_or(u32::MAX),
+            detail: "every retained Actor selected from the primary array is directly owned by the current exact ULevel".into(),
+        },
+    ]);
     record.dependencies = [DiscoveryReference::Runtime(RuntimeOffsetId::GWorld)]
         .into_iter()
         .chain(
@@ -798,7 +910,11 @@ pub fn discover_actor_array_from_world(
                 .into_iter()
                 .map(DiscoveryReference::ExactDeclaration),
         )
-        .chain([DiscoveryReference::ExactDeclaration(level_member)])
+        .chain(
+            level_member
+                .into_iter()
+                .map(DiscoveryReference::ExactDeclaration),
+        )
         .chain(
             container_array
                 .into_iter()
@@ -820,6 +936,88 @@ pub fn discover_actor_array_from_world(
             all_debug_candidates
         },
     }
+}
+
+struct PrimaryLevelActorArrayCandidate<'a> {
+    objects: &'a ObjectSnapshot,
+    world_settings_classes: &'a BTreeSet<u64>,
+    level_address: u64,
+    container_address: u64,
+    array: Option<&'a RuntimeArrayGeometry>,
+    actor_addresses: &'a [u64],
+}
+
+fn primary_level_actor_array(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    candidate: PrimaryLevelActorArrayCandidate<'_>,
+) -> Result<bool, String> {
+    if candidate.actor_addresses.is_empty()
+        || candidate.actor_addresses.iter().any(|address| {
+            candidate
+                .objects
+                .get(*address)
+                .is_none_or(|object| object.outer_ptr != candidate.level_address)
+        })
+    {
+        return Ok(false);
+    }
+    let Some(array) = candidate.array else {
+        return Ok(false);
+    };
+    let header_address = candidate
+        .container_address
+        .checked_add(u64::from(array.field_offset))
+        .ok_or_else(|| "primary actor-array header address overflowed".to_owned())?;
+    let data_storage = header_address
+        .checked_add(u64::from(array.data_member_offset))
+        .ok_or_else(|| "primary actor-array data storage address overflowed".to_owned())?;
+    let raw_data = read_u64(
+        &read_exact(memory, data_storage, 8, "primary actor-array data pointer")?,
+        0,
+    );
+    let data = decode_pointer(array.data_recipe, decrypt, raw_data);
+    if !is_canonical_user_address(data) {
+        return Ok(false);
+    }
+    let raw_head = read_u64(
+        &read_exact(memory, data, 8, "primary actor-array element zero")?,
+        0,
+    );
+    let head = decode_pointer(array.element_recipe, decrypt, raw_head);
+    Ok(
+        is_exact_instance(candidate.objects, head, candidate.world_settings_classes)
+            && candidate
+                .objects
+                .get(head)
+                .is_some_and(|object| object.outer_ptr == candidate.level_address),
+    )
+}
+
+fn unreflected_qword_offsets(aggregate: &crate::sdk_snapshot::SdkAggregate) -> Vec<u32> {
+    if aggregate.size < 8 || aggregate.size > MAX_RUNTIME_AGGREGATE_SIZE {
+        return Vec::new();
+    }
+    let occupied = aggregate
+        .properties
+        .iter()
+        .filter_map(|property| {
+            let end = property.offset.checked_add(property.size)?;
+            (property.size > 0 && property.offset < aggregate.size)
+                .then_some((property.offset, end.min(aggregate.size)))
+        })
+        .collect::<Vec<_>>();
+    let first = align_up(aggregate.super_size.min(aggregate.size), 8);
+    let last_start_exclusive = aggregate.size.saturating_sub(8).saturating_add(1);
+    (first..last_start_exclusive)
+        .step_by(8)
+        .filter(|offset| {
+            let end = offset.saturating_add(8);
+            occupied.iter().all(|(occupied_start, occupied_end)| {
+                end <= *occupied_start || *offset >= *occupied_end
+            })
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2266,8 +2464,9 @@ pub fn discover_world_ownership_from_world(
     let nominations = [
         (
             "GameInstance",
-            nominate_exact_ownership_member(
+            nominate_ownership_member(
                 snapshot,
+                "World",
                 "World",
                 &["OwningGameInstance", "GameInstance"],
                 BoundaryKind::UObjectReference,
@@ -2277,8 +2476,9 @@ pub fn discover_world_ownership_from_world(
         ),
         (
             "LocalPlayers",
-            nominate_exact_ownership_member(
+            nominate_ownership_member(
                 snapshot,
+                "GameInstance",
                 "GameInstance",
                 &["LocalPlayers"],
                 BoundaryKind::Array,
@@ -2288,9 +2488,10 @@ pub fn discover_world_ownership_from_world(
         ),
         (
             "PlayerController",
-            nominate_exact_ownership_member(
+            nominate_ownership_member(
                 snapshot,
                 "LocalPlayer",
+                "Player",
                 &["PlayerController"],
                 BoundaryKind::UObjectReference,
                 "PlayerController",
@@ -2349,26 +2550,41 @@ pub fn discover_world_ownership_from_world(
         }
     }
 
-    let mut discovery = discover_world_ownership(
+    let probe = WorldOwnershipProbe {
+        world_address,
+        objects,
+        world_class_addresses: &resolved_classes["World"],
+        game_instance_class_addresses: &resolved_classes["GameInstance"],
+        local_player_class_addresses: &resolved_classes["LocalPlayer"],
+        player_controller_class_addresses: &resolved_classes["PlayerController"],
+        world_window: nominated["GameInstance"].windows[0],
+        game_instance_window: nominated["LocalPlayers"].windows[0],
+        local_player_window: nominated["PlayerController"].windows[0],
+        array_layout_span: 32,
+        build: snapshot.provenance.build.clone(),
+        capture_id: snapshot.provenance.capture_id.clone(),
+    };
+    let mut discovery = discover_world_ownership_in_windows(
         memory,
         decrypt,
-        WorldOwnershipProbe {
-            world_address,
-            objects,
-            world_class_addresses: &resolved_classes["World"],
-            game_instance_class_addresses: &resolved_classes["GameInstance"],
-            local_player_class_addresses: &resolved_classes["LocalPlayer"],
-            player_controller_class_addresses: &resolved_classes["PlayerController"],
-            world_window: nominated["GameInstance"].0,
-            game_instance_window: nominated["LocalPlayers"].0,
-            local_player_window: nominated["PlayerController"].0,
-            array_layout_span: 32,
-            build: snapshot.provenance.build.clone(),
-            capture_id: snapshot.provenance.capture_id.clone(),
-        },
+        probe,
+        &nominated["GameInstance"].windows,
+        &nominated["LocalPlayers"].windows,
+        &nominated["PlayerController"].windows,
     );
+    let gap_roles = ["GameInstance", "LocalPlayers", "PlayerController"]
+        .into_iter()
+        .filter(|role| nominated[*role].sdk_gap)
+        .collect::<Vec<_>>();
     let ownership_anchor = SemanticAnchor::RuntimeOwnershipChain {
-        description: "selected GWorld exact World instance -> exact referenced GameInstance instance -> bounded LocalPlayers TArray element zero -> exact LocalPlayer instance -> exact PlayerController-derived instance; later elements are ignored and every selected object has an independently acyclic outer chain".into(),
+        description: format!(
+            "selected GWorld exact World instance -> exact referenced GameInstance instance -> bounded LocalPlayers TArray element zero -> exact LocalPlayer instance -> exact PlayerController-derived instance; later elements are ignored and every selected object has an independently acyclic outer chain; SDK-gap-nominated unreflected roles: {}",
+            if gap_roles.is_empty() {
+                "none".into()
+            } else {
+                gap_roles.join(", ")
+            }
+        ),
     };
     for record in [
         &mut discovery.game_instance,
@@ -2381,7 +2597,7 @@ pub fn discover_world_ownership_from_world(
         .into_iter()
         .chain(
             nominated["GameInstance"]
-                .1
+                .selectors
                 .iter()
                 .cloned()
                 .map(|selector| exact_declaration_dependency(snapshot, selector)),
@@ -2394,7 +2610,7 @@ pub fn discover_world_ownership_from_world(
     .into_iter()
     .chain(
         nominated["LocalPlayers"]
-            .1
+            .selectors
             .iter()
             .cloned()
             .map(|selector| exact_declaration_dependency(snapshot, selector)),
@@ -2408,7 +2624,7 @@ pub fn discover_world_ownership_from_world(
     .into_iter()
     .chain(
         nominated["PlayerController"]
-            .1
+            .selectors
             .iter()
             .cloned()
             .map(|selector| exact_declaration_dependency(snapshot, selector)),
@@ -2761,6 +2977,104 @@ pub fn discover_selected_pointer_member(
     }
 }
 
+struct OwnershipMemberNomination {
+    windows: Vec<CandidateWindow>,
+    selectors: Vec<SdkSelector>,
+    sdk_gap: bool,
+}
+
+fn nominate_ownership_member(
+    snapshot: &SdkSnapshot,
+    declaration_owner: &str,
+    gap_owner: &str,
+    property_names: &[&str],
+    expected_boundary: BoundaryKind,
+    expected_target: &str,
+    minimum_size: u32,
+) -> Result<OwnershipMemberNomination, String> {
+    let declaration_count = property_names
+        .iter()
+        .map(|property| {
+            snapshot
+                .exact_matches(&SdkSelector {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: declaration_owner.into(),
+                    property: (*property).into(),
+                })
+                .len()
+        })
+        .sum::<usize>();
+    if declaration_count > 0 {
+        let (window, selectors) = nominate_exact_ownership_member(
+            snapshot,
+            declaration_owner,
+            property_names,
+            expected_boundary,
+            expected_target,
+            minimum_size,
+        )?;
+        return Ok(OwnershipMemberNomination {
+            windows: vec![window],
+            selectors,
+            sdk_gap: false,
+        });
+    }
+
+    let aggregate = snapshot
+        .aggregate(&AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: gap_owner.into(),
+        })
+        .ok_or_else(|| {
+            format!(
+                "ownership role Engine.{declaration_owner} requires an exact declaration named {} or the exact Engine.{gap_owner} aggregate for bounded SDK-gap nomination",
+                property_names.join(" or ")
+            )
+        })?;
+    let windows = contiguous_qword_windows(&unreflected_qword_offsets(aggregate));
+    if windows.is_empty() {
+        return Err(format!(
+            "ownership role Engine.{declaration_owner} has no exact declaration named {} and Engine.{gap_owner} has no bounded unreflected qword gaps",
+            property_names.join(" or ")
+        ));
+    }
+    Ok(OwnershipMemberNomination {
+        windows,
+        selectors: Vec::new(),
+        sdk_gap: true,
+    })
+}
+
+fn contiguous_qword_windows(offsets: &[u32]) -> Vec<CandidateWindow> {
+    let mut windows = Vec::new();
+    let Some(&first) = offsets.first() else {
+        return windows;
+    };
+    let mut start = first;
+    let mut previous = first;
+    for &offset in &offsets[1..] {
+        if offset == previous.saturating_add(8) {
+            previous = offset;
+            continue;
+        }
+        windows.push(CandidateWindow {
+            start,
+            end_exclusive: previous.saturating_add(8),
+            alignment: 8,
+        });
+        start = offset;
+        previous = offset;
+    }
+    windows.push(CandidateWindow {
+        start,
+        end_exclusive: previous.saturating_add(8),
+        alignment: 8,
+    });
+    windows
+}
+
 fn nominate_exact_ownership_member(
     snapshot: &SdkSnapshot,
     owner: &str,
@@ -2843,13 +3157,36 @@ pub fn discover_world_ownership(
     decrypt: &impl PointerDecrypt,
     probe: WorldOwnershipProbe<'_>,
 ) -> WorldOwnershipDiscovery {
-    let windows_supported = [
-        probe.world_window,
-        probe.game_instance_window,
-        probe.local_player_window,
-    ]
-    .into_iter()
-    .all(supported_pointer_window);
+    let world_windows = [probe.world_window];
+    let game_instance_windows = [probe.game_instance_window];
+    let local_player_windows = [probe.local_player_window];
+    discover_world_ownership_in_windows(
+        memory,
+        decrypt,
+        probe,
+        &world_windows,
+        &game_instance_windows,
+        &local_player_windows,
+    )
+}
+
+fn discover_world_ownership_in_windows(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    probe: WorldOwnershipProbe<'_>,
+    world_windows: &[CandidateWindow],
+    game_instance_windows: &[CandidateWindow],
+    local_player_windows: &[CandidateWindow],
+) -> WorldOwnershipDiscovery {
+    let windows_supported = !world_windows.is_empty()
+        && !game_instance_windows.is_empty()
+        && !local_player_windows.is_empty()
+        && world_windows
+            .iter()
+            .chain(game_instance_windows)
+            .chain(local_player_windows)
+            .copied()
+            .all(supported_pointer_window);
     let class_sets_supported = !probe.world_class_addresses.is_empty()
         && !probe.game_instance_class_addresses.is_empty()
         && !probe.local_player_class_addresses.is_empty()
@@ -2903,262 +3240,316 @@ pub fn discover_world_ownership(
     let mut candidates = BTreeSet::new();
     let mut debug_candidates = Vec::new();
     let mut read_failure = None;
-    let world_bytes = match read_member_window(
-        memory,
-        probe.world_address,
-        probe.world_window,
-        "World directly declared member window",
-    ) {
-        Ok(bytes) => bytes,
-        Err(diagnostic) => {
-            return ownership_discovery(
-                &probe,
-                DiscoveryOutcome::ReadFailed { diagnostic },
-                Vec::new(),
-                0,
-                Vec::new(),
-            );
+    let mut world_window_bytes = Vec::new();
+    for &window in world_windows {
+        match read_member_window(memory, probe.world_address, window, "World member window") {
+            Ok(bytes) => world_window_bytes.push((window, bytes)),
+            Err(diagnostic) => {
+                return ownership_discovery(
+                    &probe,
+                    DiscoveryOutcome::ReadFailed { diagnostic },
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                );
+            }
         }
-    };
-    let mut game_instance_windows = BTreeMap::<u64, Vec<u8>>::new();
-    let mut local_player_windows = BTreeMap::<u64, Vec<u8>>::new();
+    }
+    let mut game_instance_window_bytes = BTreeMap::<(u64, u32, u32), Vec<u8>>::new();
+    let mut local_player_window_bytes = BTreeMap::<(u64, u32, u32), Vec<u8>>::new();
 
-    'world_fields: for game_instance_offset in pointer_offsets(probe.world_window) {
-        let raw_game_instance = read_u64(
-            &world_bytes,
-            (game_instance_offset - probe.world_window.start) as usize,
-        );
-        for (game_instance_recipe, game_instance_address) in
-            pointer_decodings(decrypt, raw_game_instance)
-        {
-            if !is_exact_instance(
-                probe.objects,
-                game_instance_address,
-                probe.game_instance_class_addresses,
-            ) || !retained_outer_chain_is_acyclic(probe.objects, game_instance_address)
+    'world_fields: for (world_window, world_bytes) in &world_window_bytes {
+        for game_instance_offset in pointer_offsets(*world_window) {
+            let raw_game_instance = read_u64(
+                world_bytes,
+                (game_instance_offset - world_window.start) as usize,
+            );
+            for (game_instance_recipe, game_instance_address) in
+                pointer_decodings(decrypt, raw_game_instance)
             {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                game_instance_windows.entry(game_instance_address)
-            {
-                let bytes = match read_member_window(
-                    memory,
+                if !is_exact_instance(
+                    probe.objects,
                     game_instance_address,
-                    probe.game_instance_window,
-                    "GameInstance directly declared member window",
-                ) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        read_failure = Some(error);
-                        break 'world_fields;
-                    }
-                };
-                entry.insert(bytes);
-            }
-            let game_instance_bytes = &game_instance_windows[&game_instance_address];
-
-            for local_players_field_offset in pointer_offsets(probe.game_instance_window) {
-                let field_base =
-                    (local_players_field_offset - probe.game_instance_window.start) as usize;
-                for (data_member_offset, count_member_offset, capacity_member_offset) in
-                    array_layout_candidates(probe.array_layout_span)
+                    probe.game_instance_class_addresses,
+                ) || !retained_outer_chain_is_acyclic(probe.objects, game_instance_address)
                 {
-                    let layout_end = data_member_offset
-                        .saturating_add(8)
-                        .max(count_member_offset.saturating_add(4))
-                        .max(capacity_member_offset.saturating_add(4));
-                    let Some(field_end) = local_players_field_offset.checked_add(layout_end) else {
-                        continue;
-                    };
-                    if field_end > probe.game_instance_window.end_exclusive {
-                        continue;
-                    }
-                    let raw_data = read_u64(
-                        game_instance_bytes,
-                        field_base + data_member_offset as usize,
+                    continue;
+                }
+                for &game_instance_window in game_instance_windows {
+                    let game_instance_key = (
+                        game_instance_address,
+                        game_instance_window.start,
+                        game_instance_window.end_exclusive,
                     );
-                    let count = read_u32(
-                        game_instance_bytes,
-                        field_base + count_member_offset as usize,
-                    );
-                    let capacity = read_u32(
-                        game_instance_bytes,
-                        field_base + capacity_member_offset as usize,
-                    );
-                    for (data_recipe, data) in pointer_decodings(decrypt, raw_data) {
-                        if !is_canonical_user_address(data)
-                            || count == 0
-                            || count > capacity
-                            || capacity > MAX_RUNTIME_ARRAY_ELEMENTS
-                        {
-                            continue;
-                        }
-                        // The production ownership contract consumes only
-                        // LocalPlayers[0]. Later elements never rank, rescue,
-                        // or make the selected index-zero chain ambiguous.
-                        let byte_count = 8usize;
-                        let elements = match read_candidate_exact(
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        game_instance_window_bytes.entry(game_instance_key)
+                    {
+                        let bytes = match read_member_window(
                             memory,
-                            data,
-                            byte_count,
-                            &format!(
-                                "LocalPlayers elements for GameInstance field 0x{local_players_field_offset:X}"
-                            ),
+                            game_instance_address,
+                            game_instance_window,
+                            "GameInstance member window",
                         ) {
-                            Ok(Some(bytes)) => bytes,
-                            Ok(None) => continue,
+                            Ok(bytes) => bytes,
                             Err(error) => {
                                 read_failure = Some(error);
                                 break 'world_fields;
                             }
                         };
-                        let raw_local_players = vec![u64::from_le_bytes(
-                            elements[..8].try_into().expect("exact first qword"),
-                        )];
-                        for (element_recipe, local_player_addresses) in
-                            pointer_cohort_decodings(decrypt, &raw_local_players)
+                        entry.insert(bytes);
+                    }
+                    let game_instance_bytes = &game_instance_window_bytes[&game_instance_key];
+
+                    for local_players_field_offset in pointer_offsets(game_instance_window) {
+                        let field_base =
+                            (local_players_field_offset - game_instance_window.start) as usize;
+                        for (data_member_offset, count_member_offset, capacity_member_offset) in
+                            array_layout_candidates(probe.array_layout_span)
                         {
-                            if !local_player_addresses.iter().all(|address| {
-                                is_exact_instance(
-                                    probe.objects,
-                                    *address,
-                                    probe.local_player_class_addresses,
-                                ) && retained_outer_chain_is_acyclic(probe.objects, *address)
-                            }) {
+                            let layout_end = data_member_offset
+                                .saturating_add(8)
+                                .max(count_member_offset.saturating_add(4))
+                                .max(capacity_member_offset.saturating_add(4));
+                            let Some(field_end) =
+                                local_players_field_offset.checked_add(layout_end)
+                            else {
+                                continue;
+                            };
+                            if field_end > game_instance_window.end_exclusive {
                                 continue;
                             }
-                            for &local_player_address in &local_player_addresses {
-                                if let std::collections::btree_map::Entry::Vacant(entry) =
-                                    local_player_windows.entry(local_player_address)
+                            let raw_data = read_u64(
+                                game_instance_bytes,
+                                field_base + data_member_offset as usize,
+                            );
+                            let count = read_u32(
+                                game_instance_bytes,
+                                field_base + count_member_offset as usize,
+                            );
+                            let capacity = read_u32(
+                                game_instance_bytes,
+                                field_base + capacity_member_offset as usize,
+                            );
+                            for (data_recipe, data) in pointer_decodings(decrypt, raw_data) {
+                                if !is_canonical_user_address(data)
+                                    || count == 0
+                                    || count > capacity
+                                    || capacity > MAX_RUNTIME_ARRAY_ELEMENTS
                                 {
-                                    let bytes = match read_member_window(
-                                        memory,
-                                        local_player_address,
-                                        probe.local_player_window,
-                                        "LocalPlayer directly declared member window",
-                                    ) {
-                                        Ok(bytes) => bytes,
-                                        Err(error) => {
-                                            read_failure = Some(error);
-                                            break 'world_fields;
-                                        }
-                                    };
-                                    entry.insert(bytes);
+                                    continue;
                                 }
-                            }
-
-                            for player_controller_offset in
-                                pointer_offsets(probe.local_player_window)
-                            {
-                                let raw_controllers = local_player_addresses
-                                    .iter()
-                                    .map(|local_player_address| {
-                                        let bytes = &local_player_windows[local_player_address];
-                                        read_u64(
-                                            bytes,
-                                            (player_controller_offset
-                                                - probe.local_player_window.start)
-                                                as usize,
-                                        )
-                                    })
-                                    .collect::<Vec<_>>();
-                                for (player_controller_recipe, player_controller_addresses) in
-                                    pointer_cohort_decodings(decrypt, &raw_controllers)
+                                // The production ownership contract consumes only
+                                // LocalPlayers[0]. Later elements never rank, rescue,
+                                // or make the selected index-zero chain ambiguous.
+                                let byte_count = 8usize;
+                                let elements = match read_candidate_exact(
+                                    memory,
+                                    data,
+                                    byte_count,
+                                    &format!(
+                                        "LocalPlayers elements for GameInstance field 0x{local_players_field_offset:X}"
+                                    ),
+                                ) {
+                                    Ok(Some(bytes)) => bytes,
+                                    Ok(None) => continue,
+                                    Err(error) => {
+                                        read_failure = Some(error);
+                                        break 'world_fields;
+                                    }
+                                };
+                                let raw_local_players = vec![u64::from_le_bytes(
+                                    elements[..8].try_into().expect("exact first qword"),
+                                )];
+                                for (element_recipe, local_player_addresses) in
+                                    pointer_cohort_decodings(decrypt, &raw_local_players)
                                 {
-                                    let candidate_index = examined;
-                                    examined = examined.saturating_add(1);
-                                    let accepted_terminal =
-                                        player_controller_addresses.iter().all(|address| {
-                                            is_exact_instance(
-                                                probe.objects,
-                                                *address,
-                                                probe.player_controller_class_addresses,
-                                            ) && retained_outer_chain_is_acyclic(
-                                                probe.objects,
-                                                *address,
-                                            )
-                                        });
-                                    let rejection_predicates = if accepted_terminal {
-                                        Vec::new()
-                                    } else {
-                                        vec!["decoded PlayerController values do not all close through exact retained class identity and acyclic outer chains".into()]
-                                    };
-                                    debug_candidates.push(DiscoveryDebugCandidate {
-                                        discovery: DiscoveryReference::Runtime(
-                                            RuntimeOffsetId::GameInstance,
-                                        ),
-                                        candidate_index,
-                                        storage_rva: None,
-                                        steps: vec![
-                                            DiscoveryDebugPointerStep {
-                                                label: "UWorld::GameInstance".into(),
-                                                member_offset: Some(game_instance_offset),
-                                                raw_values: vec![raw_game_instance],
-                                                raw_decoded_values: vec![raw_game_instance],
-                                                xe_decoded_values: vec![
-                                                    decrypt.decrypt_ptr(raw_game_instance),
-                                                ],
-                                                selected_recipe: Some(game_instance_recipe),
-                                                selected_values: vec![game_instance_address],
-                                            },
-                                            DiscoveryDebugPointerStep {
-                                                label: "GameInstance::LocalPlayers data".into(),
-                                                member_offset: Some(local_players_field_offset),
-                                                raw_values: vec![raw_data],
-                                                raw_decoded_values: vec![raw_data],
-                                                xe_decoded_values: vec![
-                                                    decrypt.decrypt_ptr(raw_data),
-                                                ],
-                                                selected_recipe: Some(data_recipe),
-                                                selected_values: vec![data],
-                                            },
-                                            DiscoveryDebugPointerStep {
-                                                label: "LocalPlayers[0]".into(),
-                                                member_offset: None,
-                                                raw_values: raw_local_players.clone(),
-                                                raw_decoded_values: raw_local_players.clone(),
-                                                xe_decoded_values: raw_local_players
+                                    if !local_player_addresses.iter().all(|address| {
+                                        is_exact_instance(
+                                            probe.objects,
+                                            *address,
+                                            probe.local_player_class_addresses,
+                                        ) && retained_outer_chain_is_acyclic(
+                                            probe.objects,
+                                            *address,
+                                        )
+                                    }) {
+                                        continue;
+                                    }
+                                    for &local_player_window in local_player_windows {
+                                        for &local_player_address in &local_player_addresses {
+                                            let local_player_key = (
+                                                local_player_address,
+                                                local_player_window.start,
+                                                local_player_window.end_exclusive,
+                                            );
+                                            if let std::collections::btree_map::Entry::Vacant(
+                                                entry,
+                                            ) = local_player_window_bytes.entry(local_player_key)
+                                            {
+                                                let bytes = match read_member_window(
+                                                    memory,
+                                                    local_player_address,
+                                                    local_player_window,
+                                                    "LocalPlayer member window",
+                                                ) {
+                                                    Ok(bytes) => bytes,
+                                                    Err(error) => {
+                                                        read_failure = Some(error);
+                                                        break 'world_fields;
+                                                    }
+                                                };
+                                                entry.insert(bytes);
+                                            }
+                                        }
+
+                                        for player_controller_offset in
+                                            pointer_offsets(local_player_window)
+                                        {
+                                            let raw_controllers = local_player_addresses
+                                                .iter()
+                                                .map(|local_player_address| {
+                                                    let bytes = &local_player_window_bytes[&(
+                                                        *local_player_address,
+                                                        local_player_window.start,
+                                                        local_player_window.end_exclusive,
+                                                    )];
+                                                    read_u64(
+                                                        bytes,
+                                                        (player_controller_offset
+                                                            - local_player_window.start)
+                                                            as usize,
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>();
+                                            for (
+                                                player_controller_recipe,
+                                                player_controller_addresses,
+                                            ) in
+                                                pointer_cohort_decodings(decrypt, &raw_controllers)
+                                            {
+                                                let candidate_index = examined;
+                                                examined = examined.saturating_add(1);
+                                                let accepted_terminal = player_controller_addresses
                                                     .iter()
-                                                    .map(|value| decrypt.decrypt_ptr(*value))
-                                                    .collect(),
-                                                selected_recipe: Some(element_recipe),
-                                                selected_values: local_player_addresses.clone(),
-                                            },
-                                            DiscoveryDebugPointerStep {
-                                                label: "LocalPlayer::PlayerController".into(),
-                                                member_offset: Some(player_controller_offset),
-                                                raw_values: raw_controllers.clone(),
-                                                raw_decoded_values: raw_controllers.clone(),
-                                                xe_decoded_values: raw_controllers
-                                                    .iter()
-                                                    .map(|value| decrypt.decrypt_ptr(*value))
-                                                    .collect(),
-                                                selected_recipe: Some(player_controller_recipe),
-                                                selected_values: player_controller_addresses
-                                                    .clone(),
-                                            },
-                                        ],
-                                        accepted: false,
-                                        rejection_predicates,
-                                    });
-                                    if accepted_terminal {
-                                        candidates.insert(OwnershipChainCandidate {
-                                            game_instance_offset,
-                                            game_instance_recipe,
-                                            game_instance_address,
-                                            local_players_field_offset,
-                                            data_member_offset,
-                                            data_recipe,
-                                            count_member_offset,
-                                            capacity_member_offset,
-                                            element_recipe,
-                                            local_player_addresses: local_player_addresses.clone(),
-                                            player_controller_offset,
-                                            player_controller_recipe,
-                                            player_controller_addresses,
-                                            local_player_count: count,
-                                        });
+                                                    .all(|address| {
+                                                        is_exact_instance(
+                                                            probe.objects,
+                                                            *address,
+                                                            probe.player_controller_class_addresses,
+                                                        ) && retained_outer_chain_is_acyclic(
+                                                            probe.objects,
+                                                            *address,
+                                                        )
+                                                    });
+                                                let rejection_predicates = if accepted_terminal {
+                                                    Vec::new()
+                                                } else {
+                                                    vec!["decoded PlayerController values do not all close through exact retained class identity and acyclic outer chains".into()]
+                                                };
+                                                debug_candidates.push(DiscoveryDebugCandidate {
+                                                    discovery: DiscoveryReference::Runtime(
+                                                        RuntimeOffsetId::GameInstance,
+                                                    ),
+                                                    candidate_index,
+                                                    storage_rva: None,
+                                                    steps: vec![
+                                                        DiscoveryDebugPointerStep {
+                                                            label: "UWorld::GameInstance".into(),
+                                                            member_offset: Some(
+                                                                game_instance_offset,
+                                                            ),
+                                                            raw_values: vec![raw_game_instance],
+                                                            raw_decoded_values: vec![
+                                                                raw_game_instance,
+                                                            ],
+                                                            xe_decoded_values: vec![
+                                                                decrypt
+                                                                    .decrypt_ptr(raw_game_instance),
+                                                            ],
+                                                            selected_recipe: Some(
+                                                                game_instance_recipe,
+                                                            ),
+                                                            selected_values: vec![
+                                                                game_instance_address,
+                                                            ],
+                                                        },
+                                                        DiscoveryDebugPointerStep {
+                                                            label:
+                                                                "GameInstance::LocalPlayers data"
+                                                                    .into(),
+                                                            member_offset: Some(
+                                                                local_players_field_offset,
+                                                            ),
+                                                            raw_values: vec![raw_data],
+                                                            raw_decoded_values: vec![raw_data],
+                                                            xe_decoded_values: vec![
+                                                                decrypt.decrypt_ptr(raw_data),
+                                                            ],
+                                                            selected_recipe: Some(data_recipe),
+                                                            selected_values: vec![data],
+                                                        },
+                                                        DiscoveryDebugPointerStep {
+                                                            label: "LocalPlayers[0]".into(),
+                                                            member_offset: None,
+                                                            raw_values: raw_local_players.clone(),
+                                                            raw_decoded_values: raw_local_players
+                                                                .clone(),
+                                                            xe_decoded_values: raw_local_players
+                                                                .iter()
+                                                                .map(|value| {
+                                                                    decrypt.decrypt_ptr(*value)
+                                                                })
+                                                                .collect(),
+                                                            selected_recipe: Some(element_recipe),
+                                                            selected_values: local_player_addresses
+                                                                .clone(),
+                                                        },
+                                                        DiscoveryDebugPointerStep {
+                                                            label: "LocalPlayer::PlayerController"
+                                                                .into(),
+                                                            member_offset: Some(
+                                                                player_controller_offset,
+                                                            ),
+                                                            raw_values: raw_controllers.clone(),
+                                                            raw_decoded_values: raw_controllers
+                                                                .clone(),
+                                                            xe_decoded_values: raw_controllers
+                                                                .iter()
+                                                                .map(|value| {
+                                                                    decrypt.decrypt_ptr(*value)
+                                                                })
+                                                                .collect(),
+                                                            selected_recipe: Some(
+                                                                player_controller_recipe,
+                                                            ),
+                                                            selected_values:
+                                                                player_controller_addresses.clone(),
+                                                        },
+                                                    ],
+                                                    accepted: false,
+                                                    rejection_predicates,
+                                                });
+                                                if accepted_terminal {
+                                                    candidates.insert(OwnershipChainCandidate {
+                                                        game_instance_offset,
+                                                        game_instance_recipe,
+                                                        game_instance_address,
+                                                        local_players_field_offset,
+                                                        data_member_offset,
+                                                        data_recipe,
+                                                        count_member_offset,
+                                                        capacity_member_offset,
+                                                        element_recipe,
+                                                        local_player_addresses:
+                                                            local_player_addresses.clone(),
+                                                        player_controller_offset,
+                                                        player_controller_recipe,
+                                                        player_controller_addresses,
+                                                        local_player_count: count,
+                                                    });
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3659,7 +4050,7 @@ pub fn captured_class_addresses(
                 );
             }
             if candidate.package == base.package && candidate.name == base.name {
-                identities.insert(format!("/Script/{}.{}", aggregate.package, aggregate.name));
+                identities.insert(captured_class_full_name(aggregate));
                 break;
             }
             let Some(super_cpp) = candidate.super_cpp_name.as_deref() else {
@@ -3686,6 +4077,14 @@ pub fn captured_class_addresses(
         );
     }
     Ok(addresses)
+}
+
+fn captured_class_full_name(aggregate: &crate::sdk_snapshot::SdkAggregate) -> String {
+    if aggregate.package.starts_with('/') {
+        format!("{}.{}", aggregate.package, aggregate.name)
+    } else {
+        format!("/Script/{}.{}", aggregate.package, aggregate.name)
+    }
 }
 
 pub fn captured_instance_addresses(
@@ -4413,6 +4812,7 @@ mod tests {
     ) -> SdkAggregate {
         SdkAggregate {
             kind: AggregateKind::Class,
+            metaclass: "Class".into(),
             package: "Engine".into(),
             name: name.into(),
             cpp_name: cpp_name.into(),
@@ -4471,6 +4871,7 @@ mod tests {
         let mut snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -4834,6 +5235,7 @@ mod tests {
         local_players_offset: u32,
         player_controller_offset: u32,
     ) -> OwnershipFixture {
+        let engine_package = object(0x1_0000, 0, "/Script/Engine");
         let world_class = 0x1_1000;
         let game_instance_class = 0x1_2000;
         let local_player_class = 0x1_3000;
@@ -4844,10 +5246,16 @@ mod tests {
         let controllers = [0x2_4000, 0x2_5000];
         let array_data = 0x3_0000;
         let objects = ObjectSnapshot::from_objects(vec![
-            object(world_class, 0, "World"),
-            object(game_instance_class, 0, "GameInstance"),
-            object(local_player_class, 0, "LocalPlayer"),
-            object(player_controller_class, 0, "PlayerController"),
+            engine_package.clone(),
+            object_with_outer(world_class, 0, "World", engine_package.addr),
+            object_with_outer(game_instance_class, 0, "GameInstance", engine_package.addr),
+            object_with_outer(local_player_class, 0, "LocalPlayer", engine_package.addr),
+            object_with_outer(
+                player_controller_class,
+                0,
+                "PlayerController",
+                engine_package.addr,
+            ),
             object(world, world_class, "FixtureWorld"),
             object_with_outer(
                 game_instance,
@@ -4911,6 +5319,53 @@ mod tests {
             game_instance,
             local_players,
             array_data,
+        }
+    }
+
+    fn ownership_snapshot_without_reflected_members() -> SdkSnapshot {
+        let (build, capture_id) = provenance();
+        SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate("World", "UWorld", None, 0x20, 0x80, Vec::new()),
+                        aggregate(
+                            "GameInstance",
+                            "UGameInstance",
+                            None,
+                            0x20,
+                            0x80,
+                            Vec::new(),
+                        ),
+                        aggregate("Player", "UPlayer", None, 0x20, 0x50, Vec::new()),
+                        aggregate(
+                            "LocalPlayer",
+                            "ULocalPlayer",
+                            Some("UPlayer"),
+                            0x50,
+                            0x80,
+                            Vec::new(),
+                        ),
+                        aggregate(
+                            "PlayerController",
+                            "APlayerController",
+                            None,
+                            0x20,
+                            0x80,
+                            Vec::new(),
+                        ),
+                    ],
+                    ..SdkPackage::default()
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
         }
     }
 
@@ -5264,6 +5719,10 @@ mod tests {
             outer_ptr: package.addr,
             ..object(0x1_4000, 0, "FixtureActor")
         };
+        let world_settings_class = ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(0x1_5000, 0, "WorldSettings")
+        };
         let world = object(0x2_0000, world_class.addr, "FixtureWorld");
         let level = object(0x2_1000, level_class.addr, "FixtureLevel");
         let actor_a = object(0x2_2000, derived_actor_class.addr, "ActorA");
@@ -5274,6 +5733,7 @@ mod tests {
             level_class,
             actor_class,
             derived_actor_class,
+            world_settings_class,
             world.clone(),
             level.clone(),
             actor_a.clone(),
@@ -5283,6 +5743,7 @@ mod tests {
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -5297,6 +5758,14 @@ mod tests {
                         ),
                         aggregate("Level", "ULevel", None, 0x20, 0xA0, Vec::new()),
                         aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                        aggregate(
+                            "WorldSettings",
+                            "AWorldSettings",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
                         aggregate(
                             "FixtureActor",
                             "AFixtureActor",
@@ -5342,6 +5811,7 @@ mod tests {
     #[test]
     fn actor_container_path_uses_reflection_and_returns_the_selected_actor_cohort() {
         let package = object(0x1_0000, 0, "/Script/Engine");
+        let asset_package = object(0x1_0100, 0, "/Game/FixtureActor");
         let class_object = |addr, name| ObjectInfo {
             outer_ptr: package.addr,
             ..object(addr, 0, name)
@@ -5349,8 +5819,12 @@ mod tests {
         let world_class = class_object(0x1_1000, "World");
         let level_class = class_object(0x1_2000, "Level");
         let actor_class = class_object(0x1_3000, "Actor");
-        let derived_actor_class = class_object(0x1_4000, "FixtureActor");
+        let derived_actor_class = ObjectInfo {
+            outer_ptr: asset_package.addr,
+            ..object(0x1_4000, 0, "FixtureActor_C")
+        };
         let cluster_class = class_object(0x1_5000, "ActorCluster");
+        let world_settings_class = class_object(0x1_6000, "WorldSettings");
         let world = object(0x2_0000, world_class.addr, "FixtureWorld");
         let level = object(0x2_1000, level_class.addr, "FixtureLevel");
         let other_level = object(0x2_1100, level_class.addr, "OtherFixtureLevel");
@@ -5358,15 +5832,22 @@ mod tests {
             outer_ptr: level.addr,
             ..object(0x2_1800, cluster_class.addr, "RuntimeActorCluster")
         };
-        let actor_a = object(0x2_2000, derived_actor_class.addr, "ActorA");
-        let actor_b = object(0x2_3000, derived_actor_class.addr, "ActorB");
+        let actor_a = object_with_outer(
+            0x2_2000,
+            world_settings_class.addr,
+            "WorldSettings",
+            level.addr,
+        );
+        let actor_b = object_with_outer(0x2_3000, derived_actor_class.addr, "ActorB", level.addr);
         let objects = ObjectSnapshot::from_objects(vec![
             package,
+            asset_package,
             world_class,
             level_class,
             actor_class,
             derived_actor_class,
             cluster_class,
+            world_settings_class,
             world.clone(),
             level.clone(),
             other_level.clone(),
@@ -5380,68 +5861,89 @@ mod tests {
             owner: owner.into(),
         };
         let (build, capture_id) = provenance();
+        let mut generated_actor = aggregate(
+            "FixtureActor_C",
+            "AFixtureActor_C",
+            Some("AActor"),
+            0x80,
+            0x90,
+            Vec::new(),
+        );
+        generated_actor.package = "/Game/FixtureActor".into();
+        generated_actor.metaclass = "BlueprintGeneratedClass".into();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance { build, capture_id },
-            packages: BTreeMap::from([(
-                "Engine".into(),
-                SdkPackage {
-                    classes: vec![
-                        aggregate(
-                            "World",
-                            "UWorld",
-                            None,
-                            0x20,
-                            0x80,
-                            vec![
-                                property("CurrentLevel", 0x28),
-                                property("PersistentLevel", 0x28),
-                            ],
-                        ),
-                        aggregate(
-                            "Level",
-                            "ULevel",
-                            None,
-                            0x20,
-                            0x80,
-                            vec![typed_property(
-                                "RuntimeBucket",
-                                "UActorCluster*",
-                                0x40,
-                                8,
-                                BoundaryKind::UObjectReference,
-                                Some(identity("ActorCluster")),
-                            )],
-                        ),
-                        aggregate(
-                            "ActorCluster",
-                            "UActorCluster",
-                            None,
-                            0x20,
-                            0x60,
-                            vec![typed_property(
-                                "LiveEntries",
-                                "TArray<AActor*>",
-                                0x18,
-                                16,
-                                BoundaryKind::Array,
-                                Some(identity("Actor")),
-                            )],
-                        ),
-                        aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
-                        aggregate(
-                            "FixtureActor",
-                            "AFixtureActor",
-                            Some("AActor"),
-                            0x80,
-                            0x90,
-                            Vec::new(),
-                        ),
-                    ],
-                    structs: Vec::new(),
-                    enums: Vec::new(),
-                },
-            )]),
+            declaration_relationships: Vec::new(),
+            packages: BTreeMap::from([
+                (
+                    "Engine".into(),
+                    SdkPackage {
+                        classes: vec![
+                            aggregate(
+                                "World",
+                                "UWorld",
+                                None,
+                                0x20,
+                                0x80,
+                                vec![
+                                    property("CurrentLevel", 0x28),
+                                    property("PersistentLevel", 0x28),
+                                ],
+                            ),
+                            aggregate(
+                                "Level",
+                                "ULevel",
+                                None,
+                                0x20,
+                                0x80,
+                                vec![typed_property(
+                                    "RuntimeBucket",
+                                    "UActorCluster*",
+                                    0x40,
+                                    8,
+                                    BoundaryKind::UObjectReference,
+                                    Some(identity("ActorCluster")),
+                                )],
+                            ),
+                            aggregate(
+                                "ActorCluster",
+                                "UActorCluster",
+                                None,
+                                0x20,
+                                0x60,
+                                vec![typed_property(
+                                    "LiveEntries",
+                                    "TArray<AActor*>",
+                                    0x18,
+                                    16,
+                                    BoundaryKind::Array,
+                                    Some(identity("Actor")),
+                                )],
+                            ),
+                            aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                            aggregate(
+                                "WorldSettings",
+                                "AWorldSettings",
+                                Some("AActor"),
+                                0x80,
+                                0x90,
+                                Vec::new(),
+                            ),
+                        ],
+                        structs: Vec::new(),
+                        enums: Vec::new(),
+                    },
+                ),
+                (
+                    "/Game/FixtureActor".into(),
+                    SdkPackage {
+                        classes: vec![generated_actor],
+                        structs: Vec::new(),
+                        enums: Vec::new(),
+                    },
+                ),
+            ]),
             bootstrap_discoveries: Vec::new(),
             runtime_discoveries: Vec::new(),
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
@@ -5559,16 +6061,23 @@ mod tests {
         let level_class = class_object(0x1_2000, "Level");
         let actor_class = class_object(0x1_3000, "Actor");
         let derived_actor_class = class_object(0x1_4000, "FixtureActor");
+        let world_settings_class = class_object(0x1_5000, "WorldSettings");
         let world = object(0x2_0000, world_class.addr, "FixtureWorld");
         let level = object(0x2_1000, level_class.addr, "FixtureLevel");
-        let actor_a = object(0x2_2000, derived_actor_class.addr, "ActorA");
-        let actor_b = object(0x2_3000, derived_actor_class.addr, "ActorB");
+        let actor_a = object_with_outer(
+            0x2_2000,
+            world_settings_class.addr,
+            "WorldSettings",
+            level.addr,
+        );
+        let actor_b = object_with_outer(0x2_3000, derived_actor_class.addr, "ActorB", level.addr);
         let objects = ObjectSnapshot::from_objects(vec![
             package,
             world_class,
             level_class,
             actor_class,
             derived_actor_class,
+            world_settings_class,
             world.clone(),
             level.clone(),
             actor_a.clone(),
@@ -5578,6 +6087,7 @@ mod tests {
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -5607,6 +6117,14 @@ mod tests {
                         ),
                         aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
                         aggregate(
+                            "WorldSettings",
+                            "AWorldSettings",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                        aggregate(
                             "FixtureActor",
                             "AFixtureActor",
                             Some("AActor"),
@@ -5630,10 +6148,10 @@ mod tests {
         memory.write_u64(world.addr + 0x28, level.addr);
         memory.write(level.addr + 0x20, &[0; 0x60]);
         memory.write_u64(level.addr + 0x40, native_container);
-        memory.write(native_container + 0x20, &[0; 24]);
-        memory.write_u64(native_container + 0x20, 0x4_0000);
-        memory.write_u32(native_container + 0x28, 2);
-        memory.write_u32(native_container + 0x2c, 2);
+        memory.write(native_container, &[0; 16]);
+        memory.write_u64(native_container, 0x4_0000);
+        memory.write_u32(native_container + 8, 2);
+        memory.write_u32(native_container + 0xc, 2);
         memory.write_u64(0x4_0000, actor_a.addr);
         memory.write_u64(0x4_0008, actor_b.addr);
 
@@ -5649,7 +6167,7 @@ mod tests {
             discovery.record.outcome.value(),
             Some(&RuntimeDiscoveryValue::ActorArrayPath {
                 level_to_container_offset: 0x40,
-                array_field_offset: 0x20,
+                array_field_offset: 0,
                 data_member_offset: 0,
                 count_member_offset: 8,
                 capacity_member_offset: 12,
@@ -5667,6 +6185,269 @@ mod tests {
             RuntimeArrayOwner::NativeContainer
         );
         assert_eq!(discovery.record.dependencies.len(), 3);
+    }
+
+    #[test]
+    fn actor_container_path_discovers_a_relocated_unreferenced_field_inside_an_sdk_gap() {
+        let package = object(0x1_0000, 0, "/Script/Engine");
+        let class_object = |addr, name| ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(addr, 0, name)
+        };
+        let world_class = class_object(0x1_1000, "World");
+        let level_class = class_object(0x1_2000, "Level");
+        let actor_class = class_object(0x1_3000, "Actor");
+        let derived_actor_class = class_object(0x1_4000, "FixtureActor");
+        let world_settings_class = class_object(0x1_5000, "WorldSettings");
+        let world = object(0x2_0000, world_class.addr, "FixtureWorld");
+        let level = object(0x2_1000, level_class.addr, "FixtureLevel");
+        let actor_a = object_with_outer(
+            0x2_2000,
+            world_settings_class.addr,
+            "WorldSettings",
+            level.addr,
+        );
+        let actor_b = object_with_outer(0x2_3000, derived_actor_class.addr, "ActorB", level.addr);
+        let objects = ObjectSnapshot::from_objects(vec![
+            package,
+            world_class,
+            level_class,
+            actor_class,
+            derived_actor_class,
+            world_settings_class,
+            world.clone(),
+            level.clone(),
+            actor_a.clone(),
+            actor_b.clone(),
+        ]);
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate(
+                            "World",
+                            "UWorld",
+                            None,
+                            0x20,
+                            0x80,
+                            vec![property("CurrentLevel", 0x28)],
+                        ),
+                        aggregate(
+                            "Level",
+                            "ULevel",
+                            None,
+                            0x20,
+                            0x220,
+                            vec![
+                                typed_property(
+                                    "BeforeGap",
+                                    "uint64_t",
+                                    0x158,
+                                    8,
+                                    BoundaryKind::Scalar,
+                                    None,
+                                ),
+                                typed_property(
+                                    "AfterGap",
+                                    "uint32_t",
+                                    0x1A8,
+                                    4,
+                                    BoundaryKind::Scalar,
+                                    None,
+                                ),
+                            ],
+                        ),
+                        aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                        aggregate(
+                            "WorldSettings",
+                            "AWorldSettings",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                        aggregate(
+                            "FixtureActor",
+                            "AFixtureActor",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                    ],
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
+        };
+        let native_container = 0x3_8000;
+        let actor_data = 0x4_0000;
+        for relocated_field_offset in [0x160, 0x190] {
+            let mut memory = FakeMemory::new();
+            memory.write_u64(world.addr + 0x28, level.addr);
+            memory.write(level.addr + 0x20, &[0; 0x200]);
+            memory.write_u64(
+                level.addr + u64::from(relocated_field_offset),
+                native_container,
+            );
+            memory.write(native_container, &[0; 16]);
+            memory.write_u64(native_container, actor_data);
+            memory.write_u32(native_container + 8, 2);
+            memory.write_u32(native_container + 12, 2);
+            memory.write_u64(actor_data, actor_a.addr);
+            memory.write_u64(actor_data + 8, actor_b.addr);
+
+            let discovery = discover_actor_array_from_world(
+                &memory,
+                &IdentityDecrypt,
+                &objects,
+                &snapshot,
+                world.addr,
+            );
+
+            assert_eq!(
+                discovery.record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                    level_to_container_offset: relocated_field_offset,
+                    array_field_offset: 0,
+                    data_member_offset: 0,
+                    count_member_offset: 8,
+                    capacity_member_offset: 12,
+                })
+            );
+            assert_eq!(discovery.actor_addresses, vec![actor_a.addr, actor_b.addr]);
+            assert_eq!(
+                discovery.record.path.as_ref().unwrap().edges[1].transition,
+                RuntimeTransitionKind::NativeContainer
+            );
+            assert!(discovery.record.dependencies.iter().all(|dependency| {
+                !matches!(
+                    &dependency.discovery,
+                    DiscoveryReference::ExactDeclaration(selector) if selector.owner == "Level"
+                )
+            }));
+            assert!(discovery.record.anchors.iter().any(|anchor| {
+                matches!(
+                    anchor,
+                    SemanticAnchor::RuntimeOwnershipChain { description }
+                        if description.contains("SDK-gap-nominated unreflected native actor container")
+                )
+            }));
+        }
+
+        // A pointer to bytes before the primary header must not become an
+        // alias merely because a broad interior scan eventually reaches the
+        // same array. Only the field pointing directly to the primary header
+        // is authoritative.
+        let adjacent = 0x3_A000;
+        let mut memory = FakeMemory::new();
+        memory.write_u64(world.addr + 0x28, level.addr);
+        memory.write(level.addr + 0x20, &[0; 0x200]);
+        memory.write_u64(level.addr + 0x68, adjacent);
+        memory.write_u64(level.addr + 0x160, adjacent + 0x20);
+        memory.write(adjacent, &[0; 0x30]);
+        memory.write_u64(adjacent + 0x20, actor_data);
+        memory.write_u32(adjacent + 0x28, 2);
+        memory.write_u32(adjacent + 0x2C, 2);
+        memory.write_u64(actor_data, actor_a.addr);
+        memory.write_u64(actor_data + 8, actor_b.addr);
+
+        let direct_primary = discover_actor_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+        );
+        assert_eq!(
+            direct_primary.record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0x160,
+                array_field_offset: 0,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+
+        // A separate exact Actor collection is still not the primary ULevel
+        // actor list when element zero is not the exact WorldSettings owned by
+        // this Level.
+        let decoy_container = 0x3_B000;
+        let decoy_data = 0x4_1000;
+        let mut memory = FakeMemory::new();
+        memory.write_u64(world.addr + 0x28, level.addr);
+        memory.write(level.addr + 0x20, &[0; 0x200]);
+        memory.write_u64(level.addr + 0x160, native_container);
+        memory.write_u64(level.addr + 0x190, decoy_container);
+        memory.write(native_container, &[0; 16]);
+        memory.write_u64(native_container, actor_data);
+        memory.write_u32(native_container + 8, 2);
+        memory.write_u32(native_container + 12, 2);
+        memory.write(decoy_container, &[0; 16]);
+        memory.write_u64(decoy_container, decoy_data);
+        memory.write_u32(decoy_container + 8, 1);
+        memory.write_u32(decoy_container + 12, 1);
+        memory.write_u64(actor_data, actor_a.addr);
+        memory.write_u64(actor_data + 8, actor_b.addr);
+        memory.write_u64(decoy_data, actor_b.addr);
+
+        let primary_over_decoy = discover_actor_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+        );
+        assert_eq!(
+            primary_over_decoy.record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0x160,
+                array_field_offset: 0,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+
+        let second_container = 0x3_9000;
+        let mut memory = FakeMemory::new();
+        memory.write_u64(world.addr + 0x28, level.addr);
+        memory.write(level.addr + 0x20, &[0; 0x200]);
+        memory.write_u64(level.addr + 0x160, native_container);
+        memory.write_u64(level.addr + 0x190, second_container);
+        for container in [native_container, second_container] {
+            memory.write(container, &[0; 16]);
+            memory.write_u64(container, actor_data);
+            memory.write_u32(container + 8, 2);
+            memory.write_u32(container + 12, 2);
+        }
+        memory.write_u64(actor_data, actor_a.addr);
+        memory.write_u64(actor_data + 8, actor_b.addr);
+
+        let ambiguous = discover_actor_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+        );
+        assert!(matches!(
+            ambiguous.record.outcome,
+            DiscoveryOutcome::Ambiguous { .. }
+        ));
+        assert_eq!(ambiguous.record.accounting.viable, 2);
+        assert_eq!(ambiguous.record.accounting.accepted, 0);
+        assert!(ambiguous.actor_addresses.is_empty());
     }
 
     #[test]
@@ -5769,6 +6550,130 @@ mod tests {
             player_controller_record.outcome.value(),
             Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x58 })
         );
+    }
+
+    #[test]
+    fn ownership_chain_discovers_complete_path_from_sdk_proved_unreferenced_gaps() {
+        let fixture = ownership_fixture(0x38, 0x50, 0x38);
+        let snapshot = ownership_snapshot_without_reflected_members();
+
+        let discovery = discover_world_ownership_from_world(
+            &fixture.memory,
+            &IdentityDecrypt,
+            &fixture.objects,
+            &snapshot,
+            fixture.world,
+        );
+
+        let (game_instance, local_players, player_controller) = discovery.records();
+        assert_eq!(
+            game_instance.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x38 })
+        );
+        assert_eq!(
+            local_players.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x50,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(
+            player_controller.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x38 })
+        );
+        for record in discovery.into_records() {
+            assert!(record.dependencies.iter().all(|dependency| !matches!(
+                dependency.discovery,
+                DiscoveryReference::ExactDeclaration(_)
+            )));
+            assert!(record.anchors.iter().any(|anchor| matches!(
+                anchor,
+                SemanticAnchor::RuntimeOwnershipChain { description }
+                    if description.contains("GameInstance, LocalPlayers, PlayerController")
+            )));
+        }
+    }
+
+    #[test]
+    fn ownership_chain_follows_relocated_sdk_gap_members() {
+        let fixture = ownership_fixture(0x60, 0x28, 0x30);
+        let snapshot = ownership_snapshot_without_reflected_members();
+
+        let discovery = discover_world_ownership_from_world(
+            &fixture.memory,
+            &IdentityDecrypt,
+            &fixture.objects,
+            &snapshot,
+            fixture.world,
+        );
+
+        let (game_instance, local_players, player_controller) = discovery.records();
+        assert_eq!(
+            game_instance.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x60 })
+        );
+        assert_eq!(
+            local_players.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x28,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(
+            player_controller.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x30 })
+        );
+    }
+
+    #[test]
+    fn ownership_chain_ignores_wrong_class_decoys_inside_sdk_gaps() {
+        let mut fixture = ownership_fixture(0x38, 0x50, 0x38);
+        fixture
+            .memory
+            .write_u64(fixture.world + 0x60, fixture.local_players[0]);
+        let snapshot = ownership_snapshot_without_reflected_members();
+
+        let discovery = discover_world_ownership_from_world(
+            &fixture.memory,
+            &IdentityDecrypt,
+            &fixture.objects,
+            &snapshot,
+            fixture.world,
+        );
+
+        assert!(
+            discovery
+                .into_records()
+                .into_iter()
+                .all(|record| matches!(record.outcome, DiscoveryOutcome::Unique { .. }))
+        );
+    }
+
+    #[test]
+    fn ownership_chain_omits_sdk_gap_values_when_two_complete_paths_survive() {
+        let mut fixture = ownership_fixture(0x38, 0x50, 0x38);
+        fixture
+            .memory
+            .write_u64(fixture.world + 0x60, fixture.game_instance);
+        let snapshot = ownership_snapshot_without_reflected_members();
+
+        let discovery = discover_world_ownership_from_world(
+            &fixture.memory,
+            &IdentityDecrypt,
+            &fixture.objects,
+            &snapshot,
+            fixture.world,
+        );
+
+        for record in discovery.into_records() {
+            assert!(matches!(record.outcome, DiscoveryOutcome::Ambiguous { .. }));
+            assert_eq!(record.accounting.viable, 2);
+            assert_eq!(record.accounting.accepted, 0);
+        }
     }
 
     #[test]
@@ -6531,6 +7436,7 @@ mod tests {
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6569,6 +7475,69 @@ mod tests {
     }
 
     #[test]
+    fn captured_class_addresses_include_generated_asset_package_subclasses() {
+        let engine_package = object(0x1_0000, 0, "/Script/Engine");
+        let asset_package = object(0x1_0100, 0, "/Game/Blueprints/Lobby/BP_LobbyCharacterPivot");
+        let actor_class = ObjectInfo {
+            outer_ptr: engine_package.addr,
+            ..object(0x1_1000, 0, "Actor")
+        };
+        let generated_class = ObjectInfo {
+            outer_ptr: asset_package.addr,
+            ..object(0x1_2000, 0, "BP_LobbyCharacterPivot_C")
+        };
+        let objects = ObjectSnapshot::from_objects(vec![
+            engine_package,
+            asset_package,
+            actor_class.clone(),
+            generated_class.clone(),
+        ]);
+        let mut generated = aggregate(
+            "BP_LobbyCharacterPivot_C",
+            "ABP_LobbyCharacterPivot_C",
+            Some("AActor"),
+            0x80,
+            0x90,
+            Vec::new(),
+        );
+        generated.package = "/Game/Blueprints/Lobby/BP_LobbyCharacterPivot".into();
+        generated.metaclass = "BlueprintGeneratedClass".into();
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
+            packages: BTreeMap::from([
+                (
+                    "Engine".into(),
+                    SdkPackage {
+                        classes: vec![aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new())],
+                        structs: Vec::new(),
+                        enums: Vec::new(),
+                    },
+                ),
+                (
+                    "/Game/Blueprints/Lobby/BP_LobbyCharacterPivot".into(),
+                    SdkPackage {
+                        classes: vec![generated],
+                        structs: Vec::new(),
+                        enums: Vec::new(),
+                    },
+                ),
+            ]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
+        };
+
+        assert_eq!(
+            captured_class_addresses(&snapshot, &objects, "Engine", "Actor").unwrap(),
+            BTreeSet::from([actor_class.addr, generated_class.addr])
+        );
+    }
+
+    #[test]
     fn duplicate_captured_class_identity_is_not_selected_by_object_order() {
         let package = object(0x1_0000, 0, "/Script/Engine");
         let actor_a = ObjectInfo {
@@ -6584,6 +7553,7 @@ mod tests {
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6641,6 +7611,7 @@ mod tests {
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6785,6 +7756,7 @@ mod tests {
         ));
         assert_eq!(discovery.record.accounting.viable, 2);
         snapshot.runtime_discoveries.push(discovery.record);
+        snapshot.populate_test_declaration_relationships();
         snapshot.verify().unwrap();
     }
 
@@ -6827,6 +7799,7 @@ mod tests {
             let snapshot = SdkSnapshot {
                 schema_version: SDK_INDEX_SCHEMA_VERSION,
                 provenance: SdkProvenance { build, capture_id },
+                declaration_relationships: Vec::new(),
                 packages: BTreeMap::from([(
                     "Engine".into(),
                     SdkPackage {

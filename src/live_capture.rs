@@ -1628,6 +1628,7 @@ mod tests {
             "Rotation",
             "Translation",
             "Scale3D",
+            "WorldSettings",
         ];
         let name_ids = names
             .iter()
@@ -1902,6 +1903,20 @@ mod tests {
                 outer: Some("transform_struct"),
                 number: 0,
             },
+            ReplayObject {
+                id: "world_settings_class",
+                class: "meta_class",
+                name: "WorldSettings",
+                outer: Some("engine_package"),
+                number: 0,
+            },
+            ReplayObject {
+                id: "world_settings",
+                class: "world_settings_class",
+                name: "WorldSettings",
+                outer: Some("level"),
+                number: 0,
+            },
         ];
         let addresses = objects
             .iter()
@@ -1973,6 +1988,13 @@ mod tests {
         for aggregate in aggregates {
             set_aggregate(&mut memory, addresses[aggregate], 0xC0, 8, 0);
         }
+        set_aggregate(
+            &mut memory,
+            addresses["world_settings_class"],
+            0xC0,
+            8,
+            addresses["actor_class"],
+        );
         set_aggregate(&mut memory, addresses["vector_struct"], 12, 4, 0);
         set_aggregate(&mut memory, addresses["quat_struct"], 16, 4, 0);
         set_aggregate(&mut memory, addresses["transform_struct"], 44, 4, 0);
@@ -2056,9 +2078,9 @@ mod tests {
         memory.write_u64(actor_container, actor_elements);
         memory.write_u32(actor_container + 8, 3);
         memory.write_u32(actor_container + 12, 3);
-        memory.write_u64(actor_elements, addresses["actor_one"]);
-        memory.write_u64(actor_elements + 8, addresses["actor_two"]);
-        memory.write_u64(actor_elements + 16, addresses["actor_one"]);
+        memory.write_u64(actor_elements, addresses["world_settings"]);
+        memory.write_u64(actor_elements + 8, addresses["actor_one"]);
+        memory.write_u64(actor_elements + 16, addresses["actor_two"]);
         memory.write_u64(addresses["game_instance"] + 0xA0, local_player_elements);
         memory.write_u32(addresses["game_instance"] + 0xA8, 2);
         memory.write_u32(addresses["game_instance"] + 0xAC, 2);
@@ -2493,75 +2515,60 @@ mod tests {
             )
         }));
         assert_eq!(result.summary.names_reported, 64);
-        assert_eq!(result.summary.objects_reported, 37);
+        assert_eq!(result.summary.objects_reported, 39);
         assert!(replay.memory.registry_reads.load(Ordering::Relaxed) > 0);
         assert_eq!(result.summary.reflection_omissions, 0);
-        let identity = |owner: &str| crate::sdk_snapshot::AggregateIdentity {
-            package: "Engine".into(),
-            owner_kind: crate::sdk_snapshot::AggregateKind::Class,
-            owner: owner.into(),
-        };
-        let property = |name: &str, cpp_type: &str, offset: u32, size: u32, boundary, target| {
-            crate::sdk_snapshot::SdkProperty {
-                name: name.into(),
-                cpp_type: cpp_type.into(),
-                offset,
-                element_size: size,
-                array_dim: 1,
-                size,
-                flags: 0,
-                bool_mask: None,
-                normalized_type: crate::sdk_snapshot::NormalizedType { boundary, target },
-            }
-        };
         let engine = result
             .capture
             .snapshot
             .packages
             .get_mut("Engine")
             .expect("Engine replay package");
-        engine
+        // The replay deliberately leaves all three ownership roles
+        // unreflected. UPlayer exists in the complete SDK hierarchy even
+        // though the bounded GObjects sample contains only its LocalPlayer
+        // subclass, matching the live nomination shape.
+        let local_player_index = engine
             .classes
-            .iter_mut()
-            .find(|aggregate| aggregate.name == "World")
-            .unwrap()
-            .properties
-            .push(property(
-                "OwningGameInstance",
-                "UGameInstance*",
-                0xB0,
-                8,
-                crate::sdk_snapshot::BoundaryKind::UObjectReference,
-                Some(identity("GameInstance")),
-            ));
-        engine
-            .classes
-            .iter_mut()
-            .find(|aggregate| aggregate.name == "GameInstance")
-            .unwrap()
-            .properties
-            .push(property(
-                "LocalPlayers",
-                "TArray<ULocalPlayer*>",
-                0xA0,
-                16,
-                crate::sdk_snapshot::BoundaryKind::Array,
-                Some(identity("LocalPlayer")),
-            ));
-        engine
-            .classes
-            .iter_mut()
-            .find(|aggregate| aggregate.name == "LocalPlayer")
-            .unwrap()
-            .properties
-            .push(property(
-                "PlayerController",
-                "APlayerController*",
-                0xA0,
-                8,
-                crate::sdk_snapshot::BoundaryKind::UObjectReference,
-                Some(identity("PlayerController")),
-            ));
+            .iter()
+            .position(|aggregate| aggregate.name == "LocalPlayer")
+            .unwrap();
+        let mut player = engine.classes[local_player_index].clone();
+        player.name = "Player".into();
+        player.cpp_name = "UPlayer".into();
+        player.super_cpp_name = None;
+        player.super_size = 8;
+        player.properties.clear();
+        player.functions.clear();
+        engine.classes[local_player_index].super_cpp_name = Some("UPlayer".into());
+        engine.classes[local_player_index].super_size = player.size;
+        engine.classes.push(player);
+        result
+            .capture
+            .snapshot
+            .populate_test_declaration_relationships();
+        let local_player = crate::sdk_snapshot::SdkDeclarationIdentity::Aggregate(
+            crate::sdk_snapshot::AggregateIdentity {
+                package: "Engine".into(),
+                owner_kind: crate::sdk_snapshot::AggregateKind::Class,
+                owner: "LocalPlayer".into(),
+            },
+        );
+        result.capture.snapshot.replace_relationships(
+            &local_player,
+            crate::sdk_snapshot::SdkDeclarationRelationshipKind::Extends,
+            vec![crate::sdk_snapshot::SdkDeclarationRelationship::resolved(
+                crate::sdk_snapshot::SdkDeclarationRelationshipKind::Extends,
+                local_player.clone(),
+                crate::sdk_snapshot::SdkDeclarationIdentity::Aggregate(
+                    crate::sdk_snapshot::AggregateIdentity {
+                        package: "Engine".into(),
+                        owner_kind: crate::sdk_snapshot::AggregateKind::Class,
+                        owner: "Player".into(),
+                    },
+                ),
+            )],
+        );
         result.capture.snapshot.verify().unwrap();
         let root = std::env::temp_dir().join(format!(
             "dumper_full_semantic_replay_{}_{}",
@@ -3070,7 +3077,7 @@ mod tests {
         .capture()
         .expect("runtime-equivalent GObjects key recipes must collapse before tuple uniqueness");
 
-        assert_eq!(result.summary.objects_reported, 37);
+        assert_eq!(result.summary.objects_reported, 39);
     }
 
     #[test]
@@ -3114,7 +3121,7 @@ mod tests {
         .capture()
         .expect("readable native pointers must not impersonate Class or Outer roles");
 
-        assert_eq!(result.summary.objects_reported, 37);
+        assert_eq!(result.summary.objects_reported, 39);
     }
 
     #[test]
@@ -3149,7 +3156,7 @@ mod tests {
         .capture()
         .expect("an instruction-derived zero-only FName number must remain viable");
 
-        assert_eq!(result.summary.objects_reported, 37);
+        assert_eq!(result.summary.objects_reported, 39);
     }
 
     #[test]

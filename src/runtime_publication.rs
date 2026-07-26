@@ -2242,6 +2242,7 @@ mod tests {
         SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             provenance,
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::new(),
             bootstrap_discoveries,
             runtime_discoveries,

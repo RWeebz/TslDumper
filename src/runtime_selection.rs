@@ -58,6 +58,16 @@ impl RuntimeDiscoveryTargetId {
         }
     }
 
+    pub fn recipe_symbol(self) -> &'static str {
+        match self {
+            Self::ActorList => "ACTOR_LIST_RECIPE",
+            Self::PlayerController => "PLAYER_CONTROLLER_RECIPE",
+            Self::LocalPawn => "LOCAL_PAWN_RECIPE",
+            Self::CameraManager => "CAMERA_MANAGER_RECIPE",
+            Self::RootComponent => "ROOT_COMPONENT_RECIPE",
+        }
+    }
+
     pub fn required_discoveries(self) -> &'static [RuntimeOffsetId] {
         match self {
             Self::ActorList => &[RuntimeOffsetId::ActorsArray],

@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Schema 8 persists the normalized Runtime Discovery Request and independent
-/// per-target outcomes in addition to schema 7's detached path recipes.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 8;
+/// Schema 10 preserves exact, typed SDK Declaration Relationships in addition
+/// to schema 9's reflection metaclass identity.
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2046,6 +2046,179 @@ pub struct AggregateIdentity {
     pub owner: String,
 }
 
+impl std::fmt::Display for AggregateIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} {}::{}",
+            self.owner_kind, self.package, self.owner
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkFunctionIdentity {
+    pub owner: AggregateIdentity,
+    pub name: String,
+}
+
+impl std::fmt::Display for SdkFunctionIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}::{}", self.owner, self.name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(
+    tag = "declaration_kind",
+    content = "identity",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum SdkDeclarationIdentity {
+    Aggregate(AggregateIdentity),
+    Function(SdkFunctionIdentity),
+}
+
+impl std::fmt::Display for SdkDeclarationIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Aggregate(identity) => identity.fmt(formatter),
+            Self::Function(identity) => identity.fmt(formatter),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdkDeclarationRelationshipKind {
+    Extends,
+    Implements,
+    Overrides,
+}
+
+impl std::fmt::Display for SdkDeclarationRelationshipKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Extends => "extends",
+            Self::Implements => "implements",
+            Self::Overrides => "overrides",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SdkDeclarationRelationshipOutcome {
+    Resolved {
+        target: SdkDeclarationIdentity,
+    },
+    Absent,
+    Missing {
+        diagnostic: String,
+    },
+    Ambiguous {
+        candidates: Vec<SdkDeclarationIdentity>,
+        diagnostic: String,
+    },
+    Unsupported {
+        diagnostic: String,
+    },
+    Cyclic {
+        chain: Vec<SdkDeclarationIdentity>,
+        diagnostic: String,
+    },
+}
+
+impl SdkDeclarationRelationshipOutcome {
+    pub fn status_name(&self) -> &'static str {
+        match self {
+            Self::Resolved { .. } => "resolved",
+            Self::Absent => "absent",
+            Self::Missing { .. } => "missing",
+            Self::Ambiguous { .. } => "ambiguous",
+            Self::Unsupported { .. } => "unsupported",
+            Self::Cyclic { .. } => "cyclic",
+        }
+    }
+
+    pub fn resolved_target(&self) -> Option<&SdkDeclarationIdentity> {
+        match self {
+            Self::Resolved { target } => Some(target),
+            _ => None,
+        }
+    }
+
+    pub fn diagnostic(&self) -> Option<&str> {
+        match self {
+            Self::Missing { diagnostic }
+            | Self::Ambiguous { diagnostic, .. }
+            | Self::Unsupported { diagnostic }
+            | Self::Cyclic { diagnostic, .. } => Some(diagnostic),
+            Self::Resolved { .. } | Self::Absent => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkDeclarationRelationship {
+    pub kind: SdkDeclarationRelationshipKind,
+    pub source: SdkDeclarationIdentity,
+    pub outcome: SdkDeclarationRelationshipOutcome,
+}
+
+impl SdkDeclarationRelationship {
+    pub fn resolved(
+        kind: SdkDeclarationRelationshipKind,
+        source: SdkDeclarationIdentity,
+        target: SdkDeclarationIdentity,
+    ) -> Self {
+        Self {
+            kind,
+            source,
+            outcome: SdkDeclarationRelationshipOutcome::Resolved { target },
+        }
+    }
+
+    pub fn absent(kind: SdkDeclarationRelationshipKind, source: SdkDeclarationIdentity) -> Self {
+        Self {
+            kind,
+            source,
+            outcome: SdkDeclarationRelationshipOutcome::Absent,
+        }
+    }
+
+    pub fn missing(
+        kind: SdkDeclarationRelationshipKind,
+        source: SdkDeclarationIdentity,
+        diagnostic: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            source,
+            outcome: SdkDeclarationRelationshipOutcome::Missing {
+                diagnostic: diagnostic.into(),
+            },
+        }
+    }
+
+    pub fn unsupported(
+        kind: SdkDeclarationRelationshipKind,
+        source: SdkDeclarationIdentity,
+        diagnostic: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            source,
+            outcome: SdkDeclarationRelationshipOutcome::Unsupported {
+                diagnostic: diagnostic.into(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedType {
     pub boundary: BoundaryKind,
@@ -2083,6 +2256,9 @@ pub struct SdkFunction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdkAggregate {
     pub kind: AggregateKind,
+    /// Immediate reflection metaclass label, such as `Class`,
+    /// `AnimBlueprintGeneratedClass`, or `UserDefinedStruct`.
+    pub metaclass: String,
     pub package: String,
     /// Reflection identity without a generated C++ prefix.
     pub name: String,
@@ -2118,6 +2294,52 @@ pub struct SdkPackage {
     pub classes: Vec<SdkAggregate>,
     pub structs: Vec<SdkAggregate>,
     pub enums: Vec<SdkEnum>,
+}
+
+fn default_declaration_relationships(
+    packages: &BTreeMap<String, SdkPackage>,
+) -> Vec<SdkDeclarationRelationship> {
+    let mut relationships = Vec::new();
+    for aggregate in packages
+        .values()
+        .flat_map(|package| package.classes.iter().chain(package.structs.iter()))
+    {
+        let aggregate_source = SdkDeclarationIdentity::Aggregate(aggregate.identity());
+        relationships.push(if aggregate.super_cpp_name.is_none() {
+            SdkDeclarationRelationship::absent(
+                SdkDeclarationRelationshipKind::Extends,
+                aggregate_source.clone(),
+            )
+        } else {
+            SdkDeclarationRelationship::missing(
+                SdkDeclarationRelationshipKind::Extends,
+                aggregate_source.clone(),
+                "non-null immediate super lacks an exact package/kind/reflection-name identity; perform a new live semantic capture",
+            )
+        });
+        relationships.push(match aggregate.kind {
+            AggregateKind::Struct => SdkDeclarationRelationship::absent(
+                SdkDeclarationRelationshipKind::Implements,
+                aggregate_source,
+            ),
+            AggregateKind::Class => SdkDeclarationRelationship::unsupported(
+                SdkDeclarationRelationshipKind::Implements,
+                aggregate_source,
+                "the active capture authority did not supply admissible UClass interface evidence",
+            ),
+        });
+        for function in &aggregate.functions {
+            relationships.push(SdkDeclarationRelationship::unsupported(
+                SdkDeclarationRelationshipKind::Overrides,
+                SdkDeclarationIdentity::Function(SdkFunctionIdentity {
+                    owner: aggregate.identity(),
+                    name: function.name.clone(),
+                }),
+                "the active capture did not supply an exact function-level super relationship",
+            ));
+        }
+    }
+    relationships
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2166,6 +2388,7 @@ pub struct SdkSnapshot {
     pub schema_version: u32,
     pub provenance: SdkProvenance,
     pub packages: BTreeMap<String, SdkPackage>,
+    pub declaration_relationships: Vec<SdkDeclarationRelationship>,
     #[serde(default)]
     pub bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
     #[serde(default)]
@@ -2182,6 +2405,7 @@ impl Default for SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: SdkProvenance::default(),
             packages: BTreeMap::new(),
+            declaration_relationships: Vec::new(),
             bootstrap_discoveries: Vec::new(),
             runtime_discoveries: Vec::new(),
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
@@ -2222,8 +2446,14 @@ pub struct SdkSelector {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedProperty<'a> {
-    pub aggregate: &'a SdkAggregate,
     pub property: &'a SdkProperty,
+}
+
+#[derive(Debug, Clone)]
+pub struct SdkDeclarationSection<'a> {
+    pub aggregate: &'a SdkAggregate,
+    pub inheritance_distance: usize,
+    pub ancestor_chain: Vec<AggregateIdentity>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2264,10 +2494,12 @@ impl SdkSnapshot {
         }
         input.registries.names.sort_by_key(|entry| entry.index);
         input.registries.objects.sort_by_key(|entry| entry.index);
+        let declaration_relationships = default_declaration_relationships(&input.packages);
         let mut snapshot = Self {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             provenance: input.provenance,
             packages: input.packages,
+            declaration_relationships,
             bootstrap_discoveries: input.bootstrap_discoveries,
             runtime_discoveries: input.runtime_discoveries,
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
@@ -2328,37 +2560,288 @@ impl SdkSnapshot {
                     .properties
                     .iter()
                     .filter(|property| property.name == selector.property)
-                    .map(move |property| ResolvedProperty {
-                        aggregate,
-                        property,
-                    })
+                    .map(|property| ResolvedProperty { property })
             })
             .collect()
     }
 
-    pub fn inherited_properties(&self, identity: &AggregateIdentity) -> Vec<ResolvedProperty<'_>> {
-        let mut output = Vec::new();
-        let mut current = self.aggregate(identity);
+    pub fn declaration_sections(
+        &self,
+        identity: &AggregateIdentity,
+    ) -> Vec<SdkDeclarationSection<'_>> {
+        let mut sections = Vec::new();
+        let mut current = identity.clone();
+        let mut chain = Vec::new();
         let mut seen = BTreeSet::new();
-        while let Some(aggregate) = current {
-            if !seen.insert(aggregate.identity()) {
+        while seen.insert(current.clone()) {
+            let Some(aggregate) = self.aggregate(&current) else {
                 break;
-            }
-            output.extend(
-                aggregate
-                    .properties
-                    .iter()
-                    .map(|property| ResolvedProperty {
-                        aggregate,
-                        property,
-                    }),
-            );
-            current = aggregate.super_cpp_name.as_deref().and_then(|super_cpp| {
-                self.aggregates()
-                    .find(|candidate| candidate.cpp_name == super_cpp)
+            };
+            chain.push(current.clone());
+            sections.push(SdkDeclarationSection {
+                aggregate,
+                inheritance_distance: chain.len() - 1,
+                ancestor_chain: chain.clone(),
             });
+            let Some(super_identity) = self.resolved_immediate_super(&current) else {
+                break;
+            };
+            current = super_identity.clone();
         }
-        output
+        sections
+    }
+
+    pub fn relationships(
+        &self,
+        source: &SdkDeclarationIdentity,
+        kind: SdkDeclarationRelationshipKind,
+    ) -> Vec<&SdkDeclarationRelationship> {
+        self.declaration_relationships
+            .iter()
+            .filter(|relationship| relationship.source == *source && relationship.kind == kind)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn replace_relationships(
+        &mut self,
+        source: &SdkDeclarationIdentity,
+        kind: SdkDeclarationRelationshipKind,
+        replacements: Vec<SdkDeclarationRelationship>,
+    ) {
+        self.declaration_relationships
+            .retain(|relationship| relationship.source != *source || relationship.kind != kind);
+        self.declaration_relationships.extend(replacements);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn populate_test_declaration_relationships(&mut self) {
+        self.declaration_relationships = default_declaration_relationships(&self.packages);
+    }
+
+    pub fn resolved_immediate_super(
+        &self,
+        identity: &AggregateIdentity,
+    ) -> Option<&AggregateIdentity> {
+        let source = SdkDeclarationIdentity::Aggregate(identity.clone());
+        let relationship = self
+            .relationships(&source, SdkDeclarationRelationshipKind::Extends)
+            .into_iter()
+            .next()?;
+        match relationship.outcome.resolved_target()? {
+            SdkDeclarationIdentity::Aggregate(target) => Some(target),
+            SdkDeclarationIdentity::Function(_) => None,
+        }
+    }
+
+    pub(crate) fn finalize_captured_declaration_relationships(&mut self) -> anyhow::Result<()> {
+        let declarations = self.declaration_identities()?;
+        for relationship in &mut self.declaration_relationships {
+            let unresolved = match &relationship.outcome {
+                SdkDeclarationRelationshipOutcome::Resolved { target }
+                    if !declarations.contains(target) =>
+                {
+                    Some(target.clone())
+                }
+                _ => None,
+            };
+            if let Some(target) = unresolved {
+                relationship.outcome = SdkDeclarationRelationshipOutcome::Missing {
+                    diagnostic: format!(
+                        "captured exact endpoint {target} was omitted from the verified SDK declaration set"
+                    ),
+                };
+            }
+        }
+
+        for kind in [
+            SdkDeclarationRelationshipKind::Extends,
+            SdkDeclarationRelationshipKind::Overrides,
+        ] {
+            let edges = self
+                .declaration_relationships
+                .iter()
+                .filter(|relationship| relationship.kind == kind)
+                .filter_map(|relationship| {
+                    relationship
+                        .outcome
+                        .resolved_target()
+                        .cloned()
+                        .map(|target| (relationship.source.clone(), target))
+                })
+                .collect::<BTreeMap<_, _>>();
+            let mut cyclic = BTreeMap::<SdkDeclarationIdentity, Vec<SdkDeclarationIdentity>>::new();
+            for start in edges.keys() {
+                let mut path = Vec::<SdkDeclarationIdentity>::new();
+                let mut positions = BTreeMap::<SdkDeclarationIdentity, usize>::new();
+                let mut current = start.clone();
+                while let Some(next) = edges.get(&current) {
+                    if let Some(position) = positions.get(&current).copied() {
+                        let chain = path[position..].to_vec();
+                        for member in &chain {
+                            cyclic.insert(member.clone(), chain.clone());
+                        }
+                        break;
+                    }
+                    positions.insert(current.clone(), path.len());
+                    path.push(current);
+                    current = next.clone();
+                }
+            }
+            for relationship in &mut self.declaration_relationships {
+                if relationship.kind == kind
+                    && let Some(chain) = cyclic.get(&relationship.source)
+                {
+                    relationship.outcome = SdkDeclarationRelationshipOutcome::Cyclic {
+                        chain: chain.clone(),
+                        diagnostic: format!(
+                            "captured {kind} relationship contains an exact declaration cycle"
+                        ),
+                    };
+                }
+            }
+        }
+        self.verify_declaration_relationships()
+    }
+
+    fn declaration_identities(&self) -> anyhow::Result<BTreeSet<SdkDeclarationIdentity>> {
+        let mut declarations = BTreeSet::new();
+        for aggregate in self.aggregates() {
+            let identity = aggregate.identity();
+            if !declarations.insert(SdkDeclarationIdentity::Aggregate(identity.clone())) {
+                anyhow::bail!("SDK index contains duplicate owner identity {identity}");
+            }
+            for function in &aggregate.functions {
+                let identity = SdkFunctionIdentity {
+                    owner: identity.clone(),
+                    name: function.name.clone(),
+                };
+                if !declarations.insert(SdkDeclarationIdentity::Function(identity.clone())) {
+                    anyhow::bail!("SDK index contains duplicate function identity {identity}");
+                }
+            }
+        }
+        Ok(declarations)
+    }
+
+    fn verify_declaration_relationships(&self) -> anyhow::Result<()> {
+        let declarations = self.declaration_identities()?;
+        let mut grouped = BTreeMap::<
+            (SdkDeclarationIdentity, SdkDeclarationRelationshipKind),
+            Vec<&SdkDeclarationRelationship>,
+        >::new();
+        for relationship in &self.declaration_relationships {
+            if !declarations.contains(&relationship.source) {
+                anyhow::bail!(
+                    "SDK Declaration Relationship has unknown source {}",
+                    relationship.source
+                );
+            }
+            validate_relationship_identity_kind(relationship.kind, &relationship.source, true)?;
+            validate_relationship_outcome(relationship, &declarations)?;
+            grouped
+                .entry((relationship.source.clone(), relationship.kind))
+                .or_default()
+                .push(relationship);
+        }
+
+        for declaration in &declarations {
+            let required = match declaration {
+                SdkDeclarationIdentity::Aggregate(_) => [
+                    SdkDeclarationRelationshipKind::Extends,
+                    SdkDeclarationRelationshipKind::Implements,
+                ]
+                .as_slice(),
+                SdkDeclarationIdentity::Function(_) => {
+                    [SdkDeclarationRelationshipKind::Overrides].as_slice()
+                }
+            };
+            for kind in required {
+                let records = grouped
+                    .get(&(declaration.clone(), *kind))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if records.is_empty() {
+                    anyhow::bail!(
+                        "SDK index is missing the {kind} relationship state for {declaration}; perform a new live semantic capture"
+                    );
+                }
+                if records.len() > 1
+                    && (*kind != SdkDeclarationRelationshipKind::Implements
+                        || records.iter().any(|record| {
+                            !matches!(
+                                record.outcome,
+                                SdkDeclarationRelationshipOutcome::Resolved { .. }
+                            )
+                        }))
+                {
+                    anyhow::bail!(
+                        "SDK index contains incompatible duplicate {kind} relationship states for {declaration}"
+                    );
+                }
+                if records.len() > 1 {
+                    let targets = records
+                        .iter()
+                        .filter_map(|record| record.outcome.resolved_target())
+                        .collect::<BTreeSet<_>>();
+                    if targets.len() != records.len() {
+                        anyhow::bail!(
+                            "SDK index contains duplicate {kind} targets for {declaration}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for aggregate in self.aggregates() {
+            let start = aggregate.identity();
+            let source = SdkDeclarationIdentity::Aggregate(start.clone());
+            if let Some(relationship) = grouped
+                .get(&(source, SdkDeclarationRelationshipKind::Extends))
+                .and_then(|records| records.first())
+            {
+                match &relationship.outcome {
+                    SdkDeclarationRelationshipOutcome::Resolved {
+                        target: SdkDeclarationIdentity::Aggregate(target),
+                    } => {
+                        let target = self
+                            .aggregate(target)
+                            .expect("relationship endpoint validation requires exact aggregate");
+                        if aggregate.super_cpp_name.as_deref() != Some(target.cpp_name.as_str()) {
+                            anyhow::bail!(
+                                "aggregate {start} display super {:?} is not bound to exact extends target {} ({})",
+                                aggregate.super_cpp_name,
+                                target.identity(),
+                                target.cpp_name
+                            );
+                        }
+                    }
+                    SdkDeclarationRelationshipOutcome::Absent
+                        if aggregate.super_cpp_name.is_some() =>
+                    {
+                        anyhow::bail!(
+                            "aggregate {start} records a null root super but retains display super {:?}",
+                            aggregate.super_cpp_name
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let mut current = start.clone();
+            let mut seen = BTreeSet::new();
+            loop {
+                if !seen.insert(current.clone()) {
+                    anyhow::bail!(
+                        "resolved extends relationships contain a cycle at {current}; capture must store a typed cyclic outcome instead"
+                    );
+                }
+                let Some(next) = self.resolved_immediate_super(&current).cloned() else {
+                    break;
+                };
+                current = next;
+            }
+        }
+        Ok(())
     }
 
     pub fn write_index(&self, path: &Path) -> anyhow::Result<()> {
@@ -2375,9 +2858,9 @@ impl SdkSnapshot {
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .context("SDK index does not contain a numeric schema_version")?;
-        if matches!(schema_version, 2..=7) {
+        if matches!(schema_version, 2..=9) {
             anyhow::bail!(
-                "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
+                "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence, lacks required reflection metaclass identities, or lacks exact SDK declaration relationships; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
                 index.display()
             );
         }
@@ -2388,16 +2871,21 @@ impl SdkSnapshot {
                 SDK_INDEX_SCHEMA_VERSION
             );
         }
-        let snapshot: Self = serde_json::from_slice(&contents)
+        let mut snapshot: Self = serde_json::from_slice(&contents)
             .with_context(|| format!("parse SDK index {}", index.display()))?;
+        // Normalized boundaries and targets are derived from the captured C++
+        // declarations and aggregate identities. Re-derive them on load so a
+        // current-schema index captured by an older normalizer gains fixes
+        // without importing any post-capture numeric or pointer-recipe input.
+        snapshot.normalize_property_types();
         snapshot.verify()?;
         Ok(snapshot)
     }
 
     pub fn verify(&self) -> anyhow::Result<()> {
-        if matches!(self.schema_version, 2..=7) {
+        if matches!(self.schema_version, 2..=9) {
             anyhow::bail!(
-                "SDK index schema {} contains legacy or post-hoc bootstrap evidence and cannot be promoted; a new live semantic capture is required",
+                "SDK index schema {} contains legacy or post-hoc bootstrap evidence, lacks required reflection metaclass identities, or lacks exact SDK declaration relationships and cannot be promoted; a new live semantic capture is required",
                 self.schema_version
             );
         }
@@ -2408,6 +2896,7 @@ impl SdkSnapshot {
                 SDK_INDEX_SCHEMA_VERSION
             );
         }
+        self.verify_declaration_relationships()?;
         self.provenance.build.validate()?;
         self.provenance.capture_id.validate()?;
         let mut bootstrap_ids = BTreeSet::new();
@@ -2547,6 +3036,9 @@ impl SdkSnapshot {
                 if aggregate.package != *package_name {
                     anyhow::bail!("SDK index aggregate package does not match its package key");
                 }
+                if aggregate.metaclass.trim().is_empty() {
+                    anyhow::bail!("SDK index aggregate contains an empty reflection metaclass");
+                }
                 let identity = aggregate.identity();
                 if !owners.insert(identity.clone()) {
                     anyhow::bail!("SDK index contains duplicate owner identity {identity:?}");
@@ -2599,6 +3091,96 @@ impl SdkSnapshot {
     }
 }
 
+fn validate_relationship_identity_kind(
+    kind: SdkDeclarationRelationshipKind,
+    identity: &SdkDeclarationIdentity,
+    source: bool,
+) -> anyhow::Result<()> {
+    let compatible = matches!(
+        (kind, identity),
+        (
+            SdkDeclarationRelationshipKind::Extends | SdkDeclarationRelationshipKind::Implements,
+            SdkDeclarationIdentity::Aggregate(_)
+        ) | (
+            SdkDeclarationRelationshipKind::Overrides,
+            SdkDeclarationIdentity::Function(_)
+        )
+    );
+    if !compatible {
+        anyhow::bail!(
+            "{kind} relationship has an incompatible {} identity {identity}",
+            if source { "source" } else { "endpoint" }
+        );
+    }
+    Ok(())
+}
+
+fn validate_relationship_outcome(
+    relationship: &SdkDeclarationRelationship,
+    declarations: &BTreeSet<SdkDeclarationIdentity>,
+) -> anyhow::Result<()> {
+    let validate_endpoint = |endpoint: &SdkDeclarationIdentity| -> anyhow::Result<()> {
+        validate_relationship_identity_kind(relationship.kind, endpoint, false)?;
+        if !declarations.contains(endpoint) {
+            anyhow::bail!(
+                "{} relationship from {} has unknown exact endpoint {endpoint}",
+                relationship.kind,
+                relationship.source
+            );
+        }
+        Ok(())
+    };
+    let validate_diagnostic = |diagnostic: &str| -> anyhow::Result<()> {
+        if diagnostic.trim().is_empty() {
+            anyhow::bail!(
+                "{} relationship {} outcome requires an actionable diagnostic",
+                relationship.kind,
+                relationship.outcome.status_name()
+            );
+        }
+        Ok(())
+    };
+    match &relationship.outcome {
+        SdkDeclarationRelationshipOutcome::Resolved { target } => validate_endpoint(target)?,
+        SdkDeclarationRelationshipOutcome::Absent => {}
+        SdkDeclarationRelationshipOutcome::Missing { diagnostic }
+        | SdkDeclarationRelationshipOutcome::Unsupported { diagnostic } => {
+            validate_diagnostic(diagnostic)?;
+        }
+        SdkDeclarationRelationshipOutcome::Ambiguous {
+            candidates,
+            diagnostic,
+        } => {
+            validate_diagnostic(diagnostic)?;
+            let unique = candidates.iter().collect::<BTreeSet<_>>();
+            if candidates.len() < 2 || unique.len() != candidates.len() {
+                anyhow::bail!(
+                    "ambiguous {} relationship from {} requires at least two distinct exact candidates",
+                    relationship.kind,
+                    relationship.source
+                );
+            }
+            for candidate in candidates {
+                validate_endpoint(candidate)?;
+            }
+        }
+        SdkDeclarationRelationshipOutcome::Cyclic { chain, diagnostic } => {
+            validate_diagnostic(diagnostic)?;
+            if chain.len() < 2 || !chain.contains(&relationship.source) {
+                anyhow::bail!(
+                    "cyclic {} relationship from {} requires a closed exact chain containing its source",
+                    relationship.kind,
+                    relationship.source
+                );
+            }
+            for declaration in chain {
+                validate_endpoint(declaration)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn normalize_type(
     property: &SdkProperty,
     by_cpp_name: &BTreeMap<String, Vec<AggregateIdentity>>,
@@ -2641,17 +3223,40 @@ fn normalize_type(
             target: None,
         };
     }
-    if cpp_type.starts_with("TWeakObjectPtr<")
-        || cpp_type.starts_with("TLazyObjectPtr<")
-        || cpp_type.starts_with("TSoftObjectPtr<")
-        || cpp_type.starts_with("TSoftClassPtr<")
-        || cpp_type.starts_with("TSubclassOf<")
-        || cpp_type.starts_with("TScriptInterface<")
-        || cpp_type.starts_with("TEncryptedObjectPtr<")
-    {
+    if let Some(wrapped_cpp_type) = [
+        "TWeakObjectPtr<",
+        "TLazyObjectPtr<",
+        "TSoftObjectPtr<",
+        "TSoftClassPtr<",
+        "TSubclassOf<",
+        "TScriptInterface<",
+        "TEncryptedObjectPtr<",
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        cpp_type
+            .strip_prefix(prefix)
+            .and_then(|value| value.strip_suffix('>'))
+            .map(str::trim)
+    }) {
+        let wrapped_leaf = wrapped_cpp_type
+            .trim_end_matches('*')
+            .trim()
+            .strip_prefix("struct ")
+            .or_else(|| {
+                wrapped_cpp_type
+                    .trim_end_matches('*')
+                    .trim()
+                    .strip_prefix("class ")
+            })
+            .unwrap_or_else(|| wrapped_cpp_type.trim_end_matches('*').trim());
+        let target = by_cpp_name
+            .get(wrapped_leaf)
+            .filter(|targets| targets.len() == 1)
+            .map(|targets| targets[0].clone());
         return NormalizedType {
             boundary: BoundaryKind::UObjectReference,
-            target: None,
+            target,
         };
     }
     let leaf = cpp_type
@@ -3135,6 +3740,7 @@ mod tests {
     fn fixture() -> SdkSnapshot {
         let vector = SdkAggregate {
             kind: AggregateKind::Struct,
+            metaclass: "ScriptStruct".into(),
             package: "Core".into(),
             name: "Vector".into(),
             cpp_name: "FVector".into(),
@@ -3147,6 +3753,7 @@ mod tests {
         };
         let actor = SdkAggregate {
             kind: AggregateKind::Class,
+            metaclass: "Class".into(),
             package: "Engine".into(),
             name: "Actor".into(),
             cpp_name: "AActor".into(),
@@ -3235,7 +3842,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_eight_round_trips_runtime_request_and_target_outcome() {
+    fn schema_ten_round_trips_metaclasses_runtime_request_and_target_outcome() {
         let mut snapshot = fixture();
         let request = crate::runtime_selection::RuntimeDiscoveryRequest::compile(
             [crate::runtime_selection::RuntimeDiscoveryTargetId::RootComponent]
@@ -3315,6 +3922,234 @@ mod tests {
             loaded.runtime_target_outcomes,
             snapshot.runtime_target_outcomes
         );
+        assert_eq!(loaded.packages["Engine"].classes[0].metaclass, "Class");
+    }
+
+    #[test]
+    fn schema_ten_round_trips_exact_declaration_relationships() {
+        let mut snapshot = fixture();
+        let function = |name: &str| SdkFunction {
+            name: name.into(),
+            flags: 0,
+            params: vec![],
+        };
+        let aggregate = |package: &str, name: &str, cpp_name: &str| SdkAggregate {
+            kind: AggregateKind::Class,
+            metaclass: "Class".into(),
+            package: package.into(),
+            name: name.into(),
+            cpp_name: cpp_name.into(),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x40,
+            alignment: 8,
+            properties: vec![],
+            functions: vec![function("Tick")],
+        };
+        snapshot
+            .packages
+            .get_mut("Engine")
+            .unwrap()
+            .classes
+            .push(aggregate("Engine", "BaseActor", "ABaseActor"));
+        snapshot.packages.insert(
+            "First".into(),
+            SdkPackage {
+                classes: vec![aggregate("First", "Duplicate", "UDuplicate")],
+                ..SdkPackage::default()
+            },
+        );
+        snapshot.packages.insert(
+            "Second".into(),
+            SdkPackage {
+                classes: vec![aggregate("Second", "Duplicate", "UDuplicate")],
+                ..SdkPackage::default()
+            },
+        );
+        let actor_aggregate = &mut snapshot.packages.get_mut("Engine").unwrap().classes[0];
+        actor_aggregate.super_cpp_name = Some("ABaseActor".into());
+        actor_aggregate.functions.push(function("Tick"));
+
+        snapshot.declaration_relationships = default_declaration_relationships(&snapshot.packages);
+        let actor = AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Actor".into(),
+        };
+        let base = AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "BaseActor".into(),
+        };
+        let first = AggregateIdentity {
+            package: "First".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Duplicate".into(),
+        };
+        let second = AggregateIdentity {
+            package: "Second".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Duplicate".into(),
+        };
+        snapshot.replace_relationships(
+            &SdkDeclarationIdentity::Aggregate(actor.clone()),
+            SdkDeclarationRelationshipKind::Extends,
+            vec![SdkDeclarationRelationship::resolved(
+                SdkDeclarationRelationshipKind::Extends,
+                SdkDeclarationIdentity::Aggregate(actor.clone()),
+                SdkDeclarationIdentity::Aggregate(base.clone()),
+            )],
+        );
+        snapshot.replace_relationships(
+            &SdkDeclarationIdentity::Aggregate(actor.clone()),
+            SdkDeclarationRelationshipKind::Implements,
+            vec![
+                SdkDeclarationRelationship::resolved(
+                    SdkDeclarationRelationshipKind::Implements,
+                    SdkDeclarationIdentity::Aggregate(actor.clone()),
+                    SdkDeclarationIdentity::Aggregate(first.clone()),
+                ),
+                SdkDeclarationRelationship::resolved(
+                    SdkDeclarationRelationshipKind::Implements,
+                    SdkDeclarationIdentity::Aggregate(actor.clone()),
+                    SdkDeclarationIdentity::Aggregate(second.clone()),
+                ),
+            ],
+        );
+        let tick = SdkDeclarationIdentity::Function(SdkFunctionIdentity {
+            owner: actor,
+            name: "Tick".into(),
+        });
+        snapshot.replace_relationships(
+            &tick,
+            SdkDeclarationRelationshipKind::Overrides,
+            vec![SdkDeclarationRelationship::resolved(
+                SdkDeclarationRelationshipKind::Overrides,
+                tick.clone(),
+                SdkDeclarationIdentity::Function(SdkFunctionIdentity {
+                    owner: base,
+                    name: "Tick".into(),
+                }),
+            )],
+        );
+
+        snapshot.verify().unwrap();
+        let loaded: SdkSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        loaded.verify().unwrap();
+        assert_eq!(
+            loaded.declaration_relationships,
+            snapshot.declaration_relationships
+        );
+        let implemented = loaded.relationships(
+            &SdkDeclarationIdentity::Aggregate(AggregateIdentity {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "Actor".into(),
+            }),
+            SdkDeclarationRelationshipKind::Implements,
+        );
+        assert_eq!(implemented.len(), 2);
+        assert_ne!(first.package, second.package);
+    }
+
+    #[test]
+    fn schema_nine_load_requires_recapture_for_exact_relationship_identities() {
+        let path = write_temp("schema9", br#"{"schema_version":9}"#);
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 9"));
+        assert!(error.contains("exact SDK declaration relationships"));
+        assert!(error.contains("new live semantic capture"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn relationship_failure_states_round_trip_without_selecting_an_endpoint() {
+        let mut snapshot = fixture();
+        let class = |name: &str| SdkAggregate {
+            kind: AggregateKind::Class,
+            metaclass: "Class".into(),
+            package: "Engine".into(),
+            name: name.into(),
+            cpp_name: format!("U{name}"),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x40,
+            alignment: 8,
+            properties: vec![],
+            functions: vec![],
+        };
+        snapshot
+            .packages
+            .get_mut("Engine")
+            .unwrap()
+            .classes
+            .extend([class("Broken"), class("CycleA"), class("CycleB")]);
+        snapshot.populate_test_declaration_relationships();
+        let identity = |owner: &str| {
+            SdkDeclarationIdentity::Aggregate(AggregateIdentity {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: owner.into(),
+            })
+        };
+        let broken = identity("Broken");
+        let actor = identity("Actor");
+        snapshot.replace_relationships(
+            &broken,
+            SdkDeclarationRelationshipKind::Extends,
+            vec![SdkDeclarationRelationship::missing(
+                SdkDeclarationRelationshipKind::Extends,
+                broken.clone(),
+                "non-null immediate super could not be resolved exactly",
+            )],
+        );
+        snapshot.replace_relationships(
+            &actor,
+            SdkDeclarationRelationshipKind::Implements,
+            vec![SdkDeclarationRelationship {
+                kind: SdkDeclarationRelationshipKind::Implements,
+                source: actor.clone(),
+                outcome: SdkDeclarationRelationshipOutcome::Ambiguous {
+                    candidates: vec![broken.clone(), identity("CycleA")],
+                    diagnostic: "two exact interface endpoints remain viable".into(),
+                },
+            }],
+        );
+        let cycle = vec![identity("CycleA"), identity("CycleB")];
+        for source in &cycle {
+            snapshot.replace_relationships(
+                source,
+                SdkDeclarationRelationshipKind::Extends,
+                vec![SdkDeclarationRelationship {
+                    kind: SdkDeclarationRelationshipKind::Extends,
+                    source: source.clone(),
+                    outcome: SdkDeclarationRelationshipOutcome::Cyclic {
+                        chain: cycle.clone(),
+                        diagnostic: "captured ancestry is cyclic".into(),
+                    },
+                }],
+            );
+        }
+
+        snapshot.verify().unwrap();
+        let loaded: SdkSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        loaded.verify().unwrap();
+        for status in ["missing", "ambiguous", "unsupported", "cyclic"] {
+            assert!(loaded.declaration_relationships.iter().any(|relationship| {
+                relationship.outcome.status_name() == status
+                    && relationship.outcome.resolved_target().is_none()
+            }));
+        }
+
+        let relationship =
+            loaded.relationships(&actor, SdkDeclarationRelationshipKind::Implements)[0];
+        let SdkDeclarationRelationshipOutcome::Ambiguous { candidates, .. } = &relationship.outcome
+        else {
+            panic!("expected ambiguous relationship");
+        };
+        assert_eq!(candidates.len(), 2);
     }
 
     #[test]
@@ -3331,6 +4166,16 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .insert("unknown".into(), serde_json::json!(1));
+        assert!(serde_json::from_value::<SdkSnapshot>(value).is_err());
+
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value["declaration_relationships"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "fabricated_target".into(),
+                serde_json::json!("first display match"),
+            );
         assert!(serde_json::from_value::<SdkSnapshot>(value).is_err());
     }
 
@@ -3358,6 +4203,15 @@ mod tests {
         let path = write_temp("schema5", br#"{"schema_version":5}"#);
         let error = SdkSnapshot::load(&path).unwrap_err().to_string();
         assert!(error.contains("schema 5"));
+        assert!(error.contains("new live semantic capture"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn schema_eight_load_requires_recapture_for_reflection_metaclasses() {
+        let path = write_temp("schema8", br#"{"schema_version":8}"#);
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 8"));
         assert!(error.contains("new live semantic capture"));
         let _ = std::fs::remove_file(path);
     }
@@ -3577,6 +4431,136 @@ mod tests {
         assert!(!json.contains("\"names\""));
         assert!(!json.contains("\"objects\""));
         assert_eq!(capture.registries.names.len(), 1);
+    }
+
+    #[test]
+    fn capture_normalizes_encrypted_object_wrapper_to_its_exact_sdk_target() {
+        let aggregate = |name: &str, cpp_name: &str, properties| SdkAggregate {
+            kind: AggregateKind::Class,
+            metaclass: "Class".into(),
+            package: "Engine".into(),
+            name: name.into(),
+            cpp_name: cpp_name.into(),
+            super_cpp_name: None,
+            super_size: 0x30,
+            size: 0x100,
+            alignment: 8,
+            properties,
+            functions: Vec::new(),
+        };
+        let current_level = SdkProperty {
+            name: "CurrentLevel".into(),
+            cpp_type: "TEncryptedObjectPtr<ULevel>".into(),
+            offset: 0x70,
+            element_size: 16,
+            array_dim: 1,
+            size: 16,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType::default(),
+        };
+        let capture = SdkSnapshot::capture(CaptureInput {
+            provenance: provenance(),
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate("World", "UWorld", vec![current_level]),
+                        aggregate("Level", "ULevel", Vec::new()),
+                    ],
+                    ..SdkPackage::default()
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+            registries: CapturedRegistries::default(),
+        });
+
+        let resolved = capture
+            .snapshot
+            .exact_matches(&SdkSelector {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "World".into(),
+                property: "CurrentLevel".into(),
+            })
+            .pop()
+            .unwrap();
+        assert_eq!(
+            resolved.property.normalized_type,
+            NormalizedType {
+                boundary: BoundaryKind::UObjectReference,
+                target: Some(AggregateIdentity {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "Level".into(),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn current_schema_load_rederives_normalized_targets_from_captured_cpp_types() {
+        let mut snapshot = fixture();
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        engine.classes.extend([
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                metaclass: "Class".into(),
+                package: "Engine".into(),
+                name: "World".into(),
+                cpp_name: "UWorld".into(),
+                super_cpp_name: None,
+                super_size: 0x30,
+                size: 0x100,
+                alignment: 8,
+                properties: vec![SdkProperty {
+                    name: "CurrentLevel".into(),
+                    cpp_type: "TEncryptedObjectPtr<ULevel>".into(),
+                    offset: 0x70,
+                    element_size: 16,
+                    array_dim: 1,
+                    size: 16,
+                    flags: 0,
+                    bool_mask: None,
+                    normalized_type: NormalizedType {
+                        boundary: BoundaryKind::UObjectReference,
+                        target: None,
+                    },
+                }],
+                functions: Vec::new(),
+            },
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                metaclass: "Class".into(),
+                package: "Engine".into(),
+                name: "Level".into(),
+                cpp_name: "ULevel".into(),
+                super_cpp_name: None,
+                super_size: 0x30,
+                size: 0x80,
+                alignment: 8,
+                properties: Vec::new(),
+                functions: Vec::new(),
+            },
+        ]);
+        snapshot.populate_test_declaration_relationships();
+        let path = write_temp(
+            "rederive_normalized_target",
+            &serde_json::to_vec(&snapshot).unwrap(),
+        );
+
+        let loaded = SdkSnapshot::load(&path).unwrap();
+        let normalized = &loaded.exact_matches(&SdkSelector {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "World".into(),
+            property: "CurrentLevel".into(),
+        })[0]
+            .property
+            .normalized_type;
+        assert_eq!(normalized.target.as_ref().unwrap().owner, "Level");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

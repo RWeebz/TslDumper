@@ -30,6 +30,7 @@ mod sdk_dump;
 mod sdk_dump_replay;
 mod sdk_runtime;
 mod sdk_snapshot;
+mod selected_layout;
 mod selected_publication;
 mod sha256;
 mod tui;
@@ -517,23 +518,32 @@ fn run_selected_semantic_workflow(
         CapturePublication::Direct,
         capture_profile::CaptureRequest::sdk_only(),
         |snapshot| {
-            let manifest = offset_generator::load_or_new_manifest(&selections_path).context(
-                "load the Runtime Discovery selector manifest after preserving SDK outputs",
-            )?;
             if !interactive_terminal() {
                 if !manifest_existed {
                     anyhow::bail!(
-                        "Runtime Discovery Target review requires a terminal or an existing schema-5 manifest; SDK and base index were preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
+                        "Runtime Discovery Target review requires a terminal or an existing schema-6 manifest; SDK and base index were preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
                         pattern_catalog.display(),
                         selections_path.display(),
                         output.display()
                     );
                 }
+                let manifest = offset_generator::load_or_new_manifest(&selections_path).context(
+                    "load the reviewed Runtime Discovery selector manifest after preserving SDK outputs",
+                )?;
                 return Ok(DetachedRuntimeDecision::Continue(
                     manifest.runtime_request()?,
                 ));
             }
-            match tui::run_runtime_selection(snapshot.clone(), manifest, selections_path.clone())? {
+            let review = offset_generator::load_or_new_manifest_for_review(&selections_path)
+                .context(
+                    "load the Runtime Discovery selector manifest for interactive layout review after preserving SDK outputs",
+                )?;
+            match tui::run_runtime_selection(
+                snapshot.clone(),
+                review.manifest,
+                selections_path.clone(),
+                review.migrated_from_schema,
+            )? {
                 tui::RuntimeSelectionAction::SaveOnly(request) => {
                     Ok(DetachedRuntimeDecision::SaveOnly(request))
                 }
@@ -606,8 +616,8 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
     let selections = workspace_write_path(&args.selections)?;
     let output = workspace_write_path(&args.output)?;
     let index = SdkSnapshot::load(&args.index)?;
-    let manifest = offset_generator::load_or_new_manifest(&selections)?;
     if args.generate {
+        let manifest = offset_generator::load_or_new_manifest(&selections)?;
         let (provenance_path, report_path) =
             selected_publication::generate_artifacts(&index, &manifest, &output)?;
         tracing::info!(
@@ -626,7 +636,14 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
             output.display()
         );
     }
-    tui::run(index, manifest, selections, output)
+    let review = offset_generator::load_or_new_manifest_for_review(&selections)?;
+    tui::run(
+        index,
+        review.manifest,
+        selections,
+        output,
+        review.migrated_from_schema,
+    )
 }
 
 fn capture_and_emit(

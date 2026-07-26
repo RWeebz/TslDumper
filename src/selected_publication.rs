@@ -5,7 +5,8 @@
 //! aliases exist only when their complete selected target recipe was accepted.
 
 use crate::offset_generator::{
-    ReflectionSelector, SelectionManifest, classify_manifest, validate_manifest,
+    GeneratedDecoderFunction, ReflectionSelector, SelectionManifest, classify_manifest,
+    resolve_fname_decoders, validate_generated_decoder_function, validate_manifest_for_generation,
 };
 use crate::runtime_publication::{HexU32, HexU64, PublishedBuildIdentity};
 use crate::runtime_selection::{
@@ -17,13 +18,14 @@ use crate::sdk_snapshot::{
     RuntimeTargetRecipe, RuntimeTransitionKind, SdkSelector, SdkSnapshot, SemanticAnchor,
     ValidationEvidence,
 };
+use crate::selected_layout::SelectedOffsetLayout;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 5;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 6;
 pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +36,7 @@ pub struct SelectedOffsetCatalog {
     pub capture_id: CaptureId,
     pub request: RuntimeDiscoveryRequest,
     pub availability: Vec<SelectedTargetAvailability>,
+    pub layout: SelectedOffsetLayout,
     pub items: Vec<SelectedCatalogItem>,
 }
 
@@ -57,12 +60,16 @@ pub enum SelectedCatalogItem {
         target: RuntimeDiscoveryTargetId,
         recipe: PublishedTargetRecipe,
     },
+    Decoder {
+        function: GeneratedDecoderFunction,
+    },
 }
 
 impl SelectedCatalogItem {
     fn name(&self) -> &str {
         match self {
             Self::Alias { name, .. } | Self::Recipe { name, .. } => name,
+            Self::Decoder { function } => &function.name,
         }
     }
 }
@@ -302,7 +309,7 @@ pub fn generate_artifacts(
     rust_path: &Path,
 ) -> anyhow::Result<(PathBuf, PathBuf)> {
     snapshot.verify()?;
-    validate_manifest(manifest)?;
+    validate_manifest_for_generation(manifest)?;
     if manifest.runtime_request()? != snapshot.runtime_request {
         anyhow::bail!(
             "Offset Manifest Runtime Discovery Request does not match the enriched SDK index; run or resume a matching live semantic capture"
@@ -405,7 +412,7 @@ pub fn resolve_catalog(
     manifest: &SelectionManifest,
 ) -> anyhow::Result<SelectedOffsetCatalog> {
     snapshot.verify()?;
-    validate_manifest(manifest)?;
+    validate_manifest_for_generation(manifest)?;
     let request = manifest.runtime_request()?;
     if snapshot.runtime_request != request {
         anyhow::bail!(
@@ -424,6 +431,9 @@ pub fn resolve_catalog(
     }
 
     let mut items = BTreeMap::<String, SelectedCatalogItem>::new();
+    for function in resolve_fname_decoders(snapshot)? {
+        insert_item(&mut items, SelectedCatalogItem::Decoder { function })?;
+    }
     let resolutions = classify_manifest(snapshot, manifest);
     for (selection, resolution) in manifest.reflection.iter().zip(resolutions) {
         if !resolution.can_generate() {
@@ -490,13 +500,20 @@ pub fn resolve_catalog(
                 .map_or(DiscoveryStatus::Missing, |outcome| outcome.outcome.status()),
         })
         .collect();
+    let planned = manifest.planned_output_symbols()?;
+    let items = manifest.layout.order_items(
+        &planned,
+        items.into_values().collect(),
+        SelectedCatalogItem::name,
+    )?;
     let catalog = SelectedOffsetCatalog {
         schema_version: SELECTED_PROVENANCE_SCHEMA_VERSION,
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
         request,
         availability,
-        items: items.into_values().collect(),
+        layout: manifest.layout.clone(),
+        items,
     };
     validate_catalog(&catalog)?;
     Ok(catalog)
@@ -540,7 +557,7 @@ fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyho
         .with_context(|| format!("{label} has no numeric schema_version"))?;
     if version != u64::from(expected) {
         anyhow::bail!(
-            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-8 SDK index and reviewed schema-5 manifest"
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-10 SDK index and reviewed schema-6 manifest"
         );
     }
     Ok(())
@@ -709,6 +726,9 @@ fn add_canonical_property_aliases(
             None,
             false,
         )?;
+        if !items.contains_key("LOCAL_PAWN") {
+            add_canonical_alias_from_property_alias(items, "LOCAL_PAWN", "ACKNOWLEDGED_PAWN")?;
+        }
         add_canonical_alias(
             snapshot,
             items,
@@ -745,6 +765,31 @@ fn add_canonical_property_aliases(
         )?;
     }
     Ok(())
+}
+
+fn add_canonical_alias_from_property_alias(
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+    canonical_name: &str,
+    selected_name: &str,
+) -> anyhow::Result<()> {
+    let Some(SelectedCatalogItem::Alias {
+        value,
+        authority: authority @ SelectedAliasAuthority::PropertyOffsetAlias { .. },
+        ..
+    }) = items.get(selected_name)
+    else {
+        return Ok(());
+    };
+    let value = *value;
+    let authority = authority.clone();
+    insert_item(
+        items,
+        SelectedCatalogItem::Alias {
+            name: canonical_name.into(),
+            value,
+            authority,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -956,6 +1001,20 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     if catalog.schema_version != SELECTED_PROVENANCE_SCHEMA_VERSION {
         anyhow::bail!("selected catalog schema version is invalid");
     }
+    let planned = catalog
+        .layout
+        .groups
+        .iter()
+        .flat_map(|group| group.items.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    catalog.layout.validate_plan(&planned)?;
+    let ordered =
+        catalog
+            .layout
+            .order_items(&planned, catalog.items.clone(), SelectedCatalogItem::name)?;
+    if ordered != catalog.items {
+        anyhow::bail!("selected catalog items do not follow the persisted layout order");
+    }
     catalog.request.validate()?;
     let availability = catalog
         .availability
@@ -971,6 +1030,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     }
     let mut names = BTreeSet::new();
     let mut recipes = BTreeMap::<RuntimeDiscoveryTargetId, &PublishedTargetRecipe>::new();
+    let mut decoders = BTreeMap::new();
     for item in &catalog.items {
         if !names.insert(item.name()) {
             anyhow::bail!("selected catalog contains duplicate item {}", item.name());
@@ -1033,6 +1093,20 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
                 ..
             } => {}
+            SelectedCatalogItem::Decoder { function } => {
+                validate_generated_decoder_function(function)?;
+                if decoders.insert(function.input_role, function).is_some() {
+                    anyhow::bail!("selected catalog contains a duplicate FName decoder role");
+                }
+            }
+        }
+    }
+    for role in [
+        crate::offset_generator::FNameDecoderRole::Index,
+        crate::offset_generator::FNameDecoderRole::Number,
+    ] {
+        if !decoders.contains_key(&role) {
+            anyhow::bail!("selected catalog is missing the FName {role:?} decoder");
         }
     }
     for availability in &catalog.availability {
@@ -1223,13 +1297,7 @@ fn validate_published_path(
 }
 
 fn recipe_name(target: RuntimeDiscoveryTargetId) -> &'static str {
-    match target {
-        RuntimeDiscoveryTargetId::ActorList => "ACTOR_LIST_RECIPE",
-        RuntimeDiscoveryTargetId::PlayerController => "PLAYER_CONTROLLER_RECIPE",
-        RuntimeDiscoveryTargetId::LocalPawn => "LOCAL_PAWN_RECIPE",
-        RuntimeDiscoveryTargetId::CameraManager => "CAMERA_MANAGER_RECIPE",
-        RuntimeDiscoveryTargetId::RootComponent => "ROOT_COMPONENT_RECIPE",
-    }
+    target.recipe_symbol()
 }
 
 pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
@@ -1261,43 +1329,136 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct TargetRecipe { pub target: RuntimeTarget, pub paths: &'static [DiscoveryPath], pub alternative_order: &'static [RuntimeDiscovery] }\n\n",
     );
-    for item in &catalog.items {
-        match item {
-            SelectedCatalogItem::Alias { name, value, .. } => {
-                writeln!(output, "pub const {name}: u64 = 0x{:X};", value.0)?;
-            }
-            SelectedCatalogItem::Recipe {
-                name,
-                target,
-                recipe,
-            } => {
-                let paths = published_discovery_paths(recipe);
-                let rendered = paths
-                    .iter()
-                    .map(|(discovery, path)| {
-                        format!(
-                            "DiscoveryPath {{ discovery: RuntimeDiscovery::{discovery:?}, path: {} }}",
-                            render_path(path)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let order = match recipe {
-                    PublishedTargetRecipe::LocalPawn { alternatives, .. } => alternatives
+    let groups = catalog
+        .layout
+        .group_available_items(catalog.items.iter().collect(), |item| item.name())?;
+    for group in groups {
+        if group.items.is_empty() {
+            continue;
+        }
+        writeln!(output, "// [{}]", group.name)?;
+        for item in group.items {
+            match item {
+                SelectedCatalogItem::Alias {
+                    name,
+                    value,
+                    authority,
+                } => {
+                    writeln!(
+                        output,
+                        "pub const {name}: u64 = 0x{:X}; // {}",
+                        value.0,
+                        alias_source_comment(authority)
+                    )?;
+                }
+                SelectedCatalogItem::Recipe {
+                    name,
+                    target,
+                    recipe,
+                } => {
+                    let paths = published_discovery_paths(recipe);
+                    let rendered = paths
                         .iter()
-                        .map(|alternative| format!("RuntimeDiscovery::{:?}", alternative.discovery))
+                        .map(|(discovery, path)| {
+                            format!(
+                                "DiscoveryPath {{ discovery: RuntimeDiscovery::{discovery:?}, path: {} }}",
+                                render_path(path)
+                            )
+                        })
                         .collect::<Vec<_>>()
-                        .join(", "),
-                    _ => String::new(),
-                };
-                writeln!(
-                    output,
-                    "pub const {name}: TargetRecipe = TargetRecipe {{ target: RuntimeTarget::{target:?}, paths: &[{rendered}], alternative_order: &[{order}] }};"
-                )?;
+                        .join(", ");
+                    let order = match recipe {
+                        PublishedTargetRecipe::LocalPawn { alternatives, .. } => alternatives
+                            .iter()
+                            .map(|alternative| {
+                                format!("RuntimeDiscovery::{:?}", alternative.discovery)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        _ => String::new(),
+                    };
+                    writeln!(
+                        output,
+                        "// Runtime semantic discovery: {target:?} target recipe"
+                    )?;
+                    writeln!(
+                        output,
+                        "pub const {name}: TargetRecipe = TargetRecipe {{ target: RuntimeTarget::{target:?}, paths: &[{rendered}], alternative_order: &[{order}] }};"
+                    )?;
+                }
+                SelectedCatalogItem::Decoder { function } => {
+                    writeln!(
+                        output,
+                        "// Bootstrap semantic discovery: {:?} {:?} decoder; input member 0x{:X}.",
+                        function.provenance.id, function.input_role, function.input_offset
+                    )?;
+                    writeln!(output, "#[allow(non_snake_case)]")?;
+                    writeln!(output, "pub fn {}(raw: u32) -> u32 {{", function.name)?;
+                    writeln!(
+                        output,
+                        "    let value = raw ^ 0x{:08X};",
+                        function.program.xor_key
+                    )?;
+                    writeln!(
+                        output,
+                        "    let mixed = value.rotate_right({}) ^ ((value.wrapping_shl({}) & 0x{:08X}) | (value.wrapping_shr({}) & 0x{:08X}));",
+                        function.program.rotate_right,
+                        function.program.shift_left,
+                        function.program.left_mask,
+                        function.program.shift_right,
+                        function.program.right_mask,
+                    )?;
+                    writeln!(output, "    mixed ^ 0x{:08X}", function.program.final_xor)?;
+                    writeln!(output, "}}")?;
+                }
             }
         }
+        writeln!(output)?;
     }
     Ok(output.into_bytes())
+}
+
+fn alias_source_comment(authority: &SelectedAliasAuthority) -> String {
+    match authority {
+        SelectedAliasAuthority::PropertyOffsetAlias {
+            path,
+            component_offsets,
+            deprecated,
+            ..
+        } => {
+            let path = path
+                .iter()
+                .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let components = (component_offsets.len() > 1).then(|| {
+                format!(
+                    " [{}]",
+                    component_offsets
+                        .iter()
+                        .map(|offset| format!("0x{:X}", offset.0))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                )
+            });
+            format!(
+                "GObjects reflection: {path}{}{}",
+                components.unwrap_or_default(),
+                if *deprecated {
+                    " (deprecated compatibility alias)"
+                } else {
+                    ""
+                }
+            )
+        }
+        SelectedAliasAuthority::RuntimeOffsetAlias {
+            target,
+            discovery,
+            edge_index,
+        } => {
+            format!("Runtime semantic discovery: {target:?}/{discovery:?} recipe edge {edge_index}")
+        }
+    }
 }
 
 fn published_recipe_matches_target(
@@ -1563,6 +1724,7 @@ mod tests {
         };
         let aggregate = |name: &str, properties| SdkAggregate {
             kind: AggregateKind::Class,
+            metaclass: "Class".into(),
             package: "Engine".into(),
             name: name.into(),
             cpp_name: format!("U{name}"),
@@ -1573,9 +1735,10 @@ mod tests {
             properties,
             functions: vec![],
         };
-        let snapshot = SdkSnapshot {
+        let mut snapshot = SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             provenance,
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -1591,12 +1754,43 @@ mod tests {
             runtime_request: request.clone(),
             runtime_target_outcomes: vec![target_outcome],
         };
-        let manifest = SelectionManifest {
+        snapshot.populate_test_declaration_relationships();
+        let mut manifest = SelectionManifest {
             runtime_targets: request.selected_targets.clone(),
             compatibility: request.compatibility,
             ..SelectionManifest::default()
         };
+        complete_layout(&mut manifest);
         (snapshot, manifest)
+    }
+
+    fn complete_layout(manifest: &mut SelectionManifest) {
+        manifest.reconcile_layout().unwrap();
+        if !manifest
+            .layout
+            .groups
+            .iter()
+            .any(|group| group.name == "Selected Offsets")
+        {
+            manifest
+                .layout
+                .add_group("Selected Offsets".into())
+                .unwrap();
+        }
+        let unassigned = manifest
+            .layout
+            .groups
+            .iter()
+            .find(|group| group.name == crate::selected_layout::UNASSIGNED_GROUP)
+            .unwrap()
+            .items
+            .clone();
+        for item in unassigned {
+            manifest
+                .layout
+                .assign_to_group(&item, "Selected Offsets")
+                .unwrap();
+        }
     }
 
     #[test]
@@ -1612,6 +1806,8 @@ mod tests {
         assert!(names.contains("ACTOR_CONTAINER"));
         assert!(names.contains("ACTORS_ARRAY"));
         assert!(names.contains("ACTOR_LIST_RECIPE"));
+        assert!(names.contains("DecryptNameIndex"));
+        assert!(names.contains("DecryptNameNumber"));
         let json = serde_json::to_vec_pretty(&catalog).unwrap();
         let json_text = String::from_utf8(json.clone()).unwrap();
         assert!(json_text.contains("\"0x30\""));
@@ -1636,6 +1832,11 @@ mod tests {
         let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
         assert!(rust.contains("pub const ACTOR_CONTAINER: u64"));
         assert!(rust.contains("pub const ACTOR_LIST_RECIPE: TargetRecipe"));
+        assert!(rust.contains("pub fn DecryptNameIndex(raw: u32) -> u32"));
+        assert!(rust.contains("pub fn DecryptNameNumber(raw: u32) -> u32"));
+        assert!(rust.contains("// [Name Decoders]"));
+        assert!(rust.contains("// Bootstrap semantic discovery: UObjectLayout Index decoder"));
+        assert!(rust.contains("// GObjects reflection: Engine::World::CurrentLevel"));
         let root = std::env::temp_dir().join(format!(
             "selected_catalog_compile_{}_{}",
             std::process::id(),
@@ -1773,6 +1974,7 @@ mod tests {
         engine.classes.extend([
             SdkAggregate {
                 kind: AggregateKind::Class,
+                metaclass: "Class".into(),
                 package: "Engine".into(),
                 name: "GameInstance".into(),
                 cpp_name: "UGameInstance".into(),
@@ -1791,6 +1993,7 @@ mod tests {
             },
             SdkAggregate {
                 kind: AggregateKind::Class,
+                metaclass: "Class".into(),
                 package: "Engine".into(),
                 name: "LocalPlayer".into(),
                 cpp_name: "ULocalPlayer".into(),
@@ -1809,6 +2012,7 @@ mod tests {
             },
             SdkAggregate {
                 kind: AggregateKind::Class,
+                metaclass: "Class".into(),
                 package: "Engine".into(),
                 name: "PlayerController".into(),
                 cpp_name: "APlayerController".into(),
@@ -1867,6 +2071,8 @@ mod tests {
             blocked_by: vec![],
         }];
         manifest.runtime_targets = request.selected_targets.clone();
+        complete_layout(&mut manifest);
+        snapshot.populate_test_declaration_relationships();
         let without_compat = resolve_catalog(&snapshot, &manifest).unwrap();
         assert!(
             without_compat
@@ -1883,6 +2089,7 @@ mod tests {
 
         manifest.compatibility.local_player_alias = true;
         snapshot.runtime_request = manifest.runtime_request().unwrap();
+        complete_layout(&mut manifest);
         let with_compat = resolve_catalog(&snapshot, &manifest).unwrap();
         let aliases = with_compat
             .items
@@ -1906,6 +2113,115 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn local_pawn_canonical_alias_reuses_explicit_acknowledged_pawn_property_authority() {
+        let (mut snapshot, mut manifest) = fixture();
+        let pawn_identity = AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Pawn".into(),
+        };
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        engine.classes.extend([
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                metaclass: "Class".into(),
+                package: "Engine".into(),
+                name: "PlayerController".into(),
+                cpp_name: "APlayerController".into(),
+                super_cpp_name: None,
+                super_size: 0,
+                size: 0x600,
+                alignment: 8,
+                properties: vec![SdkProperty {
+                    name: "_f354dd8dab".into(),
+                    cpp_type: "TEncryptedObjectPtr<APawn>".into(),
+                    offset: 0x4C8,
+                    element_size: 16,
+                    array_dim: 1,
+                    size: 16,
+                    flags: 0,
+                    bool_mask: None,
+                    normalized_type: NormalizedType {
+                        boundary: BoundaryKind::UObjectReference,
+                        target: Some(pawn_identity.clone()),
+                    },
+                }],
+                functions: Vec::new(),
+            },
+            SdkAggregate {
+                kind: AggregateKind::Class,
+                metaclass: "Class".into(),
+                package: "Engine".into(),
+                name: "Pawn".into(),
+                cpp_name: "APawn".into(),
+                super_cpp_name: None,
+                super_size: 0,
+                size: 0x100,
+                alignment: 8,
+                properties: Vec::new(),
+                functions: Vec::new(),
+            },
+        ]);
+        manifest
+            .reflection
+            .push(crate::offset_generator::ReflectionSelection {
+                name: "ACKNOWLEDGED_PAWN".into(),
+                selector: crate::offset_generator::ReflectionSelector::ExactPath {
+                    path: vec![SdkSelector {
+                        package: "Engine".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "PlayerController".into(),
+                        property: "_f354dd8dab".into(),
+                    }],
+                },
+            });
+        let request = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::LocalPawn].into_iter().collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+        snapshot.runtime_request = request.clone();
+        snapshot.runtime_target_outcomes = vec![RuntimeTargetOutcomeRecord {
+            target: RuntimeDiscoveryTargetId::LocalPawn,
+            outcome: DiscoveryOutcome::Unsupported {
+                diagnostic: "Local Pawn live terminal recipe was unavailable".into(),
+            },
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined: 0,
+                viable: 0,
+                accepted: 0,
+            },
+            anchors: Vec::new(),
+            validations: Vec::new(),
+            dependencies: vec![RuntimeDiscoveryTargetId::PlayerController],
+            blocked_by: Vec::new(),
+        }];
+        manifest.runtime_targets = request.selected_targets;
+        complete_layout(&mut manifest);
+
+        snapshot.populate_test_declaration_relationships();
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let aliases = catalog
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SelectedCatalogItem::Alias {
+                    name,
+                    value,
+                    authority,
+                } if matches!(name.as_str(), "ACKNOWLEDGED_PAWN" | "LOCAL_PAWN") => {
+                    Some((name.as_str(), (*value, authority)))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(aliases["LOCAL_PAWN"].0, HexU64(0x4C8));
+        assert_eq!(aliases["LOCAL_PAWN"], aliases["ACKNOWLEDGED_PAWN"]);
     }
 
     #[test]
@@ -1950,6 +2266,7 @@ mod tests {
         engine.classes.extend([
             SdkAggregate {
                 kind: AggregateKind::Class,
+                metaclass: "Class".into(),
                 package: "Engine".into(),
                 name: "Actor".into(),
                 cpp_name: "AActor".into(),
@@ -1962,6 +2279,7 @@ mod tests {
             },
             SdkAggregate {
                 kind: AggregateKind::Class,
+                metaclass: "Class".into(),
                 package: "Engine".into(),
                 name: "SceneComponent".into(),
                 cpp_name: "USceneComponent".into(),
@@ -2039,7 +2357,9 @@ mod tests {
             blocked_by: vec![],
         }];
         manifest.runtime_targets = request.selected_targets;
+        complete_layout(&mut manifest);
 
+        snapshot.populate_test_declaration_relationships();
         let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
         let actor_alias = catalog
             .items

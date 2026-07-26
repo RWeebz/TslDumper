@@ -5,13 +5,14 @@ use crate::sdk_snapshot::{
     RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot,
     SemanticAnchor, ValidationEvidence, WordDecoder32,
 };
+use crate::selected_layout::{DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, SelectedOffsetLayout};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 5;
+pub const SELECTION_SCHEMA_VERSION: u32 = 6;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
 const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
@@ -56,6 +57,7 @@ pub struct SelectionManifest {
     #[serde(default)]
     pub runtime_targets: BTreeSet<crate::runtime_selection::RuntimeDiscoveryTargetId>,
     pub compatibility: crate::runtime_selection::RuntimeCompatibilityOptions,
+    pub layout: SelectedOffsetLayout,
 }
 
 impl Default for SelectionManifest {
@@ -66,6 +68,7 @@ impl Default for SelectionManifest {
             reflection: Vec::new(),
             runtime_targets: BTreeSet::new(),
             compatibility: crate::runtime_selection::RuntimeCompatibilityOptions::default(),
+            layout: SelectedOffsetLayout::default(),
         }
     }
 }
@@ -79,6 +82,54 @@ impl SelectionManifest {
             self.compatibility,
         )
     }
+
+    pub fn planned_output_symbols(&self) -> anyhow::Result<BTreeSet<String>> {
+        let request = self.runtime_request()?;
+        let mut output = [DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        output.extend(self.reflection.iter().map(|entry| entry.name.clone()));
+        for target in &request.expanded_targets {
+            output.extend(
+                target
+                    .canonical_aliases()
+                    .iter()
+                    .map(|name| (*name).to_owned()),
+            );
+        }
+        for target in &request.selected_targets {
+            output.insert(target.recipe_symbol().into());
+        }
+        if request.compatibility.local_player_alias {
+            output.insert("LOCAL_PLAYER".into());
+        }
+        Ok(output)
+    }
+
+    pub fn reconcile_layout(&mut self) -> anyhow::Result<()> {
+        let planned = self.planned_output_symbols()?;
+        self.layout.reconcile(&planned);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestReviewLoad {
+    pub manifest: SelectionManifest,
+    pub migrated_from_schema: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaFiveSelectionManifest {
+    schema_version: u32,
+    profile: OutputProfile,
+    #[serde(default)]
+    reflection: Vec<ReflectionSelection>,
+    #[serde(default)]
+    runtime_targets: BTreeSet<crate::runtime_selection::RuntimeDiscoveryTargetId>,
+    compatibility: crate::runtime_selection::RuntimeCompatibilityOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +259,7 @@ pub struct GeneratedConstant {
     pub provenance: GeneratedProvenance,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FNameDecoderRole {
     Index,
@@ -216,12 +267,73 @@ pub enum FNameDecoderRole {
 }
 
 impl FNameDecoderRole {
-    fn function_name(self) -> &'static str {
+    pub(crate) fn function_name(self) -> &'static str {
         match self {
             Self::Index => "DecryptNameIndex",
             Self::Number => "DecryptNameNumber",
         }
     }
+}
+
+pub(crate) fn resolve_fname_decoders(
+    index: &SdkSnapshot,
+) -> anyhow::Result<Vec<GeneratedDecoderFunction>> {
+    let record = index
+        .bootstrap_discoveries
+        .iter()
+        .find(|record| record.id() == BootstrapDiscoveryId::UObjectLayout)
+        .context(
+            "required UObject-layout bootstrap evidence is missing; run a new live semantic capture",
+        )?;
+    let BootstrapDiscoveryRecord::UObjectLayout(evidence) = record else {
+        unreachable!("bootstrap ID and variant must agree")
+    };
+    let value = require_unique(&evidence.outcome, "UObject layout bootstrap")?;
+    let mut functions = BTreeMap::new();
+    add_decoder_function(
+        &mut functions,
+        FNameDecoderRole::Index,
+        value.name_index_offset,
+        value.name_index_decoder,
+        evidence,
+    )?;
+    add_decoder_function(
+        &mut functions,
+        FNameDecoderRole::Number,
+        value.name_number_offset,
+        value.name_number_decoder,
+        evidence,
+    )?;
+    Ok(functions.into_values().collect())
+}
+
+pub(crate) fn validate_generated_decoder_function(
+    function: &GeneratedDecoderFunction,
+) -> anyhow::Result<()> {
+    if function.name != function.input_role.function_name() {
+        anyhow::bail!(
+            "generated decoder function '{}' has an incompatible FName input role",
+            function.name
+        );
+    }
+    validate_decoder_program(function.program, function.input_role)?;
+    if function.provenance.id != BootstrapDiscoveryId::UObjectLayout
+        || function.provenance.input_role != function.input_role
+        || function.provenance.input_offset != function.input_offset
+        || function.provenance.program != function.program
+    {
+        anyhow::bail!(
+            "generated decoder function '{}' does not have complete matching UObject-layout provenance",
+            function.name
+        );
+    }
+    if function.provenance.anchors.is_empty() || function.provenance.validations.is_empty() {
+        anyhow::bail!(
+            "generated decoder function '{}' has incomplete semantic provenance",
+            function.name
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,19 +397,61 @@ pub enum GeneratedProvenance {
 pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("read selection manifest {}", path.display()))?;
-    if toml::from_str::<toml::Value>(&contents)
+    let schema_version = toml::from_str::<toml::Value>(&contents)
         .ok()
         .and_then(|value| value.get("schema_version")?.as_integer())
-        == Some(4)
-    {
+        .and_then(|value| u32::try_from(value).ok());
+    if schema_version == Some(4) {
         anyhow::bail!(
-            "selection manifest schema 4 predates Runtime Discovery Targets; review and save a schema-5 manifest instead of silently inserting an empty runtime request"
+            "selection manifest schema 4 predates Runtime Discovery Targets and the Selected Offset Layout; rebuild and save a schema-6 manifest instead of silently inserting publication intent"
+        );
+    }
+    if schema_version == Some(5) {
+        anyhow::bail!(
+            "selection manifest schema 5 has no Selected Offset Layout; open it in the interactive TUI for explicit schema-6 grouping review"
         );
     }
     let manifest: SelectionManifest = toml::from_str(&contents)
         .with_context(|| format!("parse selection manifest {}", path.display()))?;
     validate_manifest(&manifest)?;
     Ok(manifest)
+}
+
+pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestReviewLoad> {
+    if !path.exists() {
+        return Ok(ManifestReviewLoad {
+            manifest: SelectionManifest::default(),
+            migrated_from_schema: None,
+        });
+    }
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("read selection manifest {}", path.display()))?;
+    let schema_version = toml::from_str::<toml::Value>(&contents)
+        .ok()
+        .and_then(|value| value.get("schema_version")?.as_integer())
+        .and_then(|value| u32::try_from(value).ok());
+    if schema_version != Some(5) {
+        return Ok(ManifestReviewLoad {
+            manifest: load_manifest(path)?,
+            migrated_from_schema: None,
+        });
+    }
+    let legacy: SchemaFiveSelectionManifest = toml::from_str(&contents)
+        .with_context(|| format!("parse schema-5 selection manifest {}", path.display()))?;
+    let mut manifest = SelectionManifest {
+        schema_version: SELECTION_SCHEMA_VERSION,
+        profile: legacy.profile,
+        reflection: legacy.reflection,
+        runtime_targets: legacy.runtime_targets,
+        compatibility: legacy.compatibility,
+        layout: SelectedOffsetLayout::default(),
+    };
+    manifest.reconcile_layout()?;
+    validate_manifest(&manifest)?;
+    Ok(ManifestReviewLoad {
+        manifest,
+        migrated_from_schema: Some(5),
+    })
 }
 
 pub fn load_or_new_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
@@ -344,7 +498,17 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
         }
     }
     manifest.runtime_request()?.validate()?;
+    manifest
+        .layout
+        .validate_plan_for_save(&manifest.planned_output_symbols()?)?;
     Ok(())
+}
+
+pub fn validate_manifest_for_generation(manifest: &SelectionManifest) -> anyhow::Result<()> {
+    validate_manifest(manifest)?;
+    manifest
+        .layout
+        .validate_plan(&manifest.planned_output_symbols()?)
 }
 
 fn validate_exact_path(name: &str, path: &[SdkSelector]) -> anyhow::Result<()> {
@@ -541,7 +705,7 @@ pub fn resolve_catalog(
     manifest: &SelectionManifest,
 ) -> anyhow::Result<GeneratedOffsetCatalog> {
     index.verify()?;
-    validate_manifest(manifest)?;
+    validate_manifest_for_generation(manifest)?;
     let requirements = ProfileRequirements::for_profile(manifest.profile);
     requirements.require_accepted(index)?;
 
@@ -1353,6 +1517,11 @@ mod tests {
     ) -> SdkAggregate {
         SdkAggregate {
             kind,
+            metaclass: match kind {
+                AggregateKind::Class => "Class",
+                AggregateKind::Struct => "ScriptStruct",
+            }
+            .into(),
             package: package.into(),
             name: name.into(),
             cpp_name: name.into(),
@@ -1380,9 +1549,10 @@ mod tests {
                 0x3000,
                 0x4000,
             );
-        SdkSnapshot {
+        let mut snapshot = SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             provenance,
+            declaration_relationships: Vec::new(),
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -1421,7 +1591,9 @@ mod tests {
             runtime_discoveries,
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
-        }
+        };
+        snapshot.populate_test_declaration_relationships();
+        snapshot
     }
 
     fn step(package: &str, kind: AggregateKind, owner: &str, property: &str) -> SdkSelector {
@@ -1440,9 +1612,34 @@ mod tests {
         }
     }
 
+    fn reviewed_manifest(mut manifest: SelectionManifest) -> SelectionManifest {
+        manifest.reconcile_layout().unwrap();
+        let unassigned = manifest
+            .layout
+            .groups
+            .iter()
+            .find(|group| group.name == crate::selected_layout::UNASSIGNED_GROUP)
+            .unwrap()
+            .items
+            .clone();
+        if !unassigned.is_empty() {
+            manifest
+                .layout
+                .add_group("Selected Offsets".into())
+                .unwrap();
+            for item in unassigned {
+                manifest
+                    .layout
+                    .assign_to_group(&item, "Selected Offsets")
+                    .unwrap();
+            }
+        }
+        manifest
+    }
+
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 5);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 6);
         for legacy in [
             "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
             "last_generated_sdk={game_version='old'}",
@@ -1458,8 +1655,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_five_manifest_round_trips_closed_targets_and_explicit_compatibility() {
-        let manifest = SelectionManifest {
+    fn schema_six_manifest_round_trips_closed_targets_layout_and_compatibility() {
+        let manifest = reviewed_manifest(SelectionManifest {
             runtime_targets: [
                 crate::runtime_selection::RuntimeDiscoveryTargetId::LocalPawn,
                 crate::runtime_selection::RuntimeDiscoveryTargetId::RootComponent,
@@ -1470,7 +1667,7 @@ mod tests {
                 local_player_alias: true,
             },
             ..SelectionManifest::default()
-        };
+        });
         validate_manifest(&manifest).unwrap();
         let encoded = toml::to_string_pretty(&manifest).unwrap();
         let decoded: SelectionManifest = toml::from_str(&encoded).unwrap();
@@ -1484,6 +1681,38 @@ mod tests {
 
         let unknown = encoded.replace("local_pawn", "future_unknown_target");
         assert!(toml::from_str::<SelectionManifest>(&unknown).is_err());
+    }
+
+    #[test]
+    fn schema_six_save_only_round_trips_layout_review_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "offset_manifest_review_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("selection.toml");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut manifest = SelectionManifest::default();
+        manifest.layout.groups[0]
+            .items
+            .push(crate::selected_layout::DECRYPT_NAME_INDEX.into());
+        manifest.layout.groups[0].items.push("ORPHAN".into());
+
+        save_manifest(&path, &manifest).unwrap();
+        assert_eq!(load_manifest(&path).unwrap(), manifest);
+        assert!(validate_manifest_for_generation(&manifest).is_err());
+
+        manifest.layout.groups[0].items.remove(2);
+        assert!(
+            validate_manifest_for_generation(&manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("orphaned")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1509,9 +1738,49 @@ mod tests {
     }
 
     #[test]
+    fn schema_five_can_only_migrate_into_interactive_unassigned_review() {
+        let root = std::env::temp_dir().join(format!(
+            "offset_manifest_schema5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("selection.toml");
+        std::fs::write(
+            &path,
+            "schema_version=5\nprofile='first_milestone'\nruntime_targets=['local_pawn']\n[compatibility]\nlocal_player_alias=false\n",
+        )
+        .unwrap();
+
+        assert!(
+            load_manifest(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("schema 5")
+        );
+        let review = load_or_new_manifest_for_review(&path).unwrap();
+        assert_eq!(review.migrated_from_schema, Some(5));
+        assert_eq!(review.manifest.schema_version, SELECTION_SCHEMA_VERSION);
+        let unassigned = review
+            .manifest
+            .layout
+            .groups
+            .iter()
+            .find(|group| group.name == crate::selected_layout::UNASSIGNED_GROUP)
+            .unwrap();
+        assert!(unassigned.items.contains(&"LOCAL_PAWN".into()));
+        validate_manifest(&review.manifest).unwrap();
+        assert!(validate_manifest_for_generation(&review.manifest).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn relocated_exact_reflection_values_generate_without_numeric_acceptance() {
         let mut index = fixture();
-        let manifest = SelectionManifest {
+        let manifest = reviewed_manifest(SelectionManifest {
             schema_version: SELECTION_SCHEMA_VERSION,
             profile: OutputProfile::FirstMilestone,
             reflection: vec![selection(
@@ -1522,7 +1791,7 @@ mod tests {
                 ],
             )],
             ..SelectionManifest::default()
-        };
+        });
         assert_eq!(
             resolve_selection(&index, &manifest.reflection[0]).current_offset,
             Some(0x28)
@@ -1552,12 +1821,12 @@ mod tests {
         assert!(
             resolve_catalog(
                 &index,
-                &SelectionManifest {
+                &reviewed_manifest(SelectionManifest {
                     schema_version: SELECTION_SCHEMA_VERSION,
                     profile: OutputProfile::FirstMilestone,
                     reflection: vec![entry],
                     ..SelectionManifest::default()
-                }
+                })
             )
             .is_err()
         );
@@ -1646,7 +1915,7 @@ mod tests {
         let manifest_path = root.join("selections.toml");
         let output = root.join("offsets.rs");
         std::fs::write(&output, b"old rust\n").unwrap();
-        let manifest = SelectionManifest {
+        let manifest = reviewed_manifest(SelectionManifest {
             schema_version: SELECTION_SCHEMA_VERSION,
             profile: OutputProfile::FirstMilestone,
             reflection: vec![selection(
@@ -1659,7 +1928,7 @@ mod tests {
                 )],
             )],
             ..SelectionManifest::default()
-        };
+        });
 
         assert!(save_and_generate(&fixture(), &manifest, &manifest_path, &output).is_err());
         assert_eq!(load_manifest(&manifest_path).unwrap(), manifest);
@@ -1669,7 +1938,7 @@ mod tests {
 
     #[test]
     fn catalog_and_rust_have_exact_name_value_bijection_and_fixed_labels() {
-        let manifest = SelectionManifest {
+        let manifest = reviewed_manifest(SelectionManifest {
             schema_version: SELECTION_SCHEMA_VERSION,
             profile: OutputProfile::FirstMilestone,
             reflection: vec![selection(
@@ -1680,7 +1949,7 @@ mod tests {
                 ],
             )],
             ..SelectionManifest::default()
-        };
+        });
         let catalog = resolve_catalog(&fixture(), &manifest).unwrap();
         let json = render_provenance_json(&catalog).unwrap();
         let decoded: GeneratedOffsetCatalog = serde_json::from_slice(&json).unwrap();

@@ -3,8 +3,10 @@ use crate::engine::{PropertyOffsetEncoding, Ue4Layout};
 use crate::memory::MemoryReader;
 use crate::objects::{ObjectInfo, ObjectSnapshot};
 use crate::sdk_snapshot::{
-    AggregateKind, CaptureInput, CapturedRegistries, SdkAggregate, SdkEnum, SdkFunction,
-    SdkNameEntry, SdkObjectEntry, SdkPackage, SdkParam, SdkProperty, SdkProvenance, SdkSnapshot,
+    AggregateIdentity, AggregateKind, CaptureInput, CapturedRegistries, SdkAggregate,
+    SdkDeclarationIdentity, SdkDeclarationRelationship, SdkDeclarationRelationshipKind, SdkEnum,
+    SdkFunction, SdkFunctionIdentity, SdkNameEntry, SdkObjectEntry, SdkPackage, SdkParam,
+    SdkProperty, SdkProvenance, SdkSnapshot,
 };
 use anyhow::Context;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -21,6 +23,281 @@ const FUNC_CONST: u32 = 0x1000_0000;
 
 type SdkModel = SdkSnapshot;
 
+#[derive(Debug, Clone)]
+struct ReflectedAggregateType {
+    kind: AggregateKind,
+    immediate_metaclass: String,
+    cpp_name: String,
+}
+
+#[derive(Debug, Clone)]
+enum MetaclassResolution {
+    Aggregate(AggregateKind),
+    Other,
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReflectionTypeRoots {
+    class: Option<u64>,
+    script_struct: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct ReflectionTypeIndex {
+    aggregates: HashMap<u64, ReflectedAggregateType>,
+    diagnostics: Vec<String>,
+}
+
+impl ReflectionTypeIndex {
+    fn build<M, D>(generator: &SdkGenerator<'_, M, D>) -> Self
+    where
+        M: MemoryReader,
+        D: PointerDecrypt,
+    {
+        let mut metaclass_cache = HashMap::<u64, MetaclassResolution>::new();
+        let mut reported_invalid_metaclasses = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut diagnostics = Vec::new();
+        let class = find_reflection_type_root(
+            generator.snapshot,
+            "self-typed UClass root",
+            &mut diagnostics,
+            |object| object.name == "Class" && object.class_ptr == object.addr,
+        );
+        let roots = ReflectionTypeRoots {
+            class,
+            script_struct: find_reflection_type_root(
+                generator.snapshot,
+                "UScriptStruct root typed by the retained UClass root",
+                &mut diagnostics,
+                |object| {
+                    object.name == "ScriptStruct"
+                        && class.is_some_and(|class| object.class_ptr == class)
+                },
+            ),
+        };
+
+        for object in &generator.snapshot.objects {
+            let resolution =
+                resolve_metaclass(generator, object.class_ptr, roots, &mut metaclass_cache);
+            match resolution {
+                MetaclassResolution::Aggregate(kind) => {
+                    let immediate_metaclass = generator
+                        .snapshot
+                        .get(object.class_ptr)
+                        .map(|metaclass| metaclass.name.clone())
+                        .unwrap_or_else(|| "Unknown".into());
+                    candidates.push((object, kind, immediate_metaclass));
+                }
+                MetaclassResolution::Invalid(error)
+                    if reported_invalid_metaclasses.insert(object.class_ptr) =>
+                {
+                    diagnostics.push(format!(
+                        "could not classify reflection metaclass 0x{:016X}: {error}",
+                        object.class_ptr
+                    ));
+                }
+                MetaclassResolution::Other | MetaclassResolution::Invalid(_) => {}
+            }
+        }
+
+        let mut super_cache = HashMap::new();
+        let mut aggregates = HashMap::new();
+        for (object, kind, immediate_metaclass) in candidates {
+            let actor_derived = match kind {
+                AggregateKind::Class => {
+                    match is_actor_derived(generator, object, &mut super_cache) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            diagnostics.push(format!(
+                                "omitted aggregate {} (GObjects slot {}): could not derive its C++ class prefix: {error:#}",
+                                object.name, object.index
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                AggregateKind::Struct => false,
+            };
+            aggregates.insert(
+                object.addr,
+                ReflectedAggregateType {
+                    kind,
+                    immediate_metaclass,
+                    cpp_name: reflected_cpp_type_name(&object.name, kind, actor_derived),
+                },
+            );
+        }
+
+        Self {
+            aggregates,
+            diagnostics,
+        }
+    }
+
+    fn aggregate(&self, object: &ObjectInfo) -> Option<&ReflectedAggregateType> {
+        self.aggregates.get(&object.addr)
+    }
+
+    fn cpp_name_for_object(&self, snapshot: &ObjectSnapshot, object: &ObjectInfo) -> String {
+        self.aggregate(object)
+            .map(|aggregate| aggregate.cpp_name.clone())
+            .unwrap_or_else(|| match snapshot.class_name(object) {
+                Some("Enum") => cpp_enum_name(&object.name),
+                _ => sanitize_identifier(&object.name),
+            })
+    }
+}
+
+fn find_reflection_type_root(
+    snapshot: &ObjectSnapshot,
+    label: &str,
+    diagnostics: &mut Vec<String>,
+    predicate: impl Fn(&ObjectInfo) -> bool,
+) -> Option<u64> {
+    let matches = snapshot
+        .objects
+        .iter()
+        .filter(|object| predicate(object))
+        .map(|object| object.addr)
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [address] => Some(*address),
+        [] => {
+            diagnostics.push(format!(
+                "could not classify reflected aggregates: retained Object Snapshot does not contain a unique {label}"
+            ));
+            None
+        }
+        _ => {
+            diagnostics.push(format!(
+                "could not classify reflected aggregates: retained Object Snapshot contains {} candidates for the {label}",
+                matches.len()
+            ));
+            None
+        }
+    }
+}
+
+fn resolve_metaclass<M, D>(
+    generator: &SdkGenerator<'_, M, D>,
+    start: u64,
+    roots: ReflectionTypeRoots,
+    cache: &mut HashMap<u64, MetaclassResolution>,
+) -> MetaclassResolution
+where
+    M: MemoryReader,
+    D: PointerDecrypt,
+{
+    if let Some(resolution) = cache.get(&start) {
+        return resolution.clone();
+    }
+
+    let mut path = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = start;
+    let resolution = loop {
+        if current == 0 {
+            break MetaclassResolution::Other;
+        }
+        if let Some(cached) = cache.get(&current) {
+            break cached.clone();
+        }
+        if path.len() >= 128 {
+            break MetaclassResolution::Invalid(
+                "UStruct.SuperStruct chain exceeded 128 retained objects".into(),
+            );
+        }
+        if !seen.insert(current) {
+            break MetaclassResolution::Invalid(format!(
+                "UStruct.SuperStruct cycle reached 0x{current:016X}"
+            ));
+        }
+        let Some(info) = generator.snapshot.get(current) else {
+            break MetaclassResolution::Invalid(format!(
+                "UStruct.SuperStruct chain left the retained Object Snapshot at 0x{current:016X}"
+            ));
+        };
+        path.push(current);
+        if Some(current) == roots.class {
+            break MetaclassResolution::Aggregate(AggregateKind::Class);
+        }
+        if Some(current) == roots.script_struct {
+            break MetaclassResolution::Aggregate(AggregateKind::Struct);
+        }
+        match read_super_address(generator, info) {
+            Ok(next) => current = next,
+            Err(error) => {
+                break MetaclassResolution::Invalid(format!("{error:#}"));
+            }
+        }
+    };
+
+    for address in path {
+        cache.insert(address, resolution.clone());
+    }
+    cache.insert(start, resolution.clone());
+    resolution
+}
+
+fn read_super_address<M, D>(
+    generator: &SdkGenerator<'_, M, D>,
+    object: &ObjectInfo,
+) -> anyhow::Result<u64>
+where
+    M: MemoryReader,
+    D: PointerDecrypt,
+{
+    let address = object
+        .addr
+        .checked_add(generator.layout.ustruct_super)
+        .context("UStruct.SuperStruct address overflow")?;
+    let raw = generator
+        .memory
+        .read_u64(address)
+        .with_context(|| format!("read {} UStruct.SuperStruct", object.name))?;
+    generator.decode_optional_pointer(raw, "UStruct.SuperStruct")
+}
+
+fn is_actor_derived<M, D>(
+    generator: &SdkGenerator<'_, M, D>,
+    object: &ObjectInfo,
+    super_cache: &mut HashMap<u64, u64>,
+) -> anyhow::Result<bool>
+where
+    M: MemoryReader,
+    D: PointerDecrypt,
+{
+    let mut current = object.addr;
+    let mut seen = HashSet::new();
+    for _ in 0..128 {
+        if !seen.insert(current) {
+            anyhow::bail!("UStruct.SuperStruct cycle reached 0x{current:016X}");
+        }
+        let info = generator.snapshot.get(current).with_context(|| {
+            format!(
+                "UStruct.SuperStruct chain left the retained Object Snapshot at 0x{current:016X}"
+            )
+        })?;
+        if info.name == "Actor" && generator.snapshot.package_name(info) == "Engine" {
+            return Ok(true);
+        }
+        let next = if let Some(next) = super_cache.get(&current) {
+            *next
+        } else {
+            let next = read_super_address(generator, info)?;
+            super_cache.insert(current, next);
+            next
+        };
+        if next == 0 {
+            return Ok(false);
+        }
+        current = next;
+    }
+    anyhow::bail!("UStruct.SuperStruct chain exceeded 128 retained objects")
+}
+
 pub struct SdkGenerator<'a, M, D>
 where
     M: MemoryReader,
@@ -32,6 +309,7 @@ where
     snapshot: &'a ObjectSnapshot,
     layout: &'a Ue4Layout,
     property_offset_program: Option<&'a crate::reflection_layout::DecodedPropertyOffsetProgram>,
+    reflection_types: std::sync::OnceLock<ReflectionTypeIndex>,
 }
 
 impl<'a, M, D> SdkGenerator<'a, M, D>
@@ -53,6 +331,7 @@ where
             snapshot,
             layout,
             property_offset_program: None,
+            reflection_types: std::sync::OnceLock::new(),
         }
     }
 
@@ -81,6 +360,7 @@ where
             self.snapshot.entries.len() as u64,
         );
         let (model, reflection_diagnostics) = self.collect_model();
+        let declaration_relationships = model.declaration_relationships;
         let names = self.names.complete_entries().map_or_else(
             || {
                 self.names
@@ -140,6 +420,10 @@ where
             runtime_discoveries: Vec::new(),
             registries: CapturedRegistries { names, objects },
         });
+        capture.snapshot.declaration_relationships = declaration_relationships;
+        capture
+            .snapshot
+            .finalize_captured_declaration_relationships()?;
         capture.diagnostics.extend(reflection_diagnostics);
         tracing::debug!(
             packages = capture.snapshot.packages.len(),
@@ -156,16 +440,14 @@ where
     fn collect_model(&self) -> (SdkModel, Vec<String>) {
         let pipeline_stage =
             crate::pipeline_debug::PipelineStage::start("sdk-snapshot", "collect-reflection-model");
+        let reflection_types = self
+            .reflection_types
+            .get_or_init(|| ReflectionTypeIndex::build(self));
         let aggregate_objects: Vec<&ObjectInfo> = self
             .snapshot
             .objects
             .iter()
-            .filter(|object| {
-                matches!(
-                    self.snapshot.class_name(object),
-                    Some("Class" | "ScriptStruct")
-                )
-            })
+            .filter(|object| reflection_types.aggregate(object).is_some())
             .collect();
         let enum_objects: Vec<&ObjectInfo> = self
             .snapshot
@@ -191,12 +473,14 @@ where
             .iter()
             .map(|object| (*object, self.read_enum(object)))
             .collect::<Vec<_>>();
-        let mut diagnostics = Vec::new();
+        let mut diagnostics = reflection_types.diagnostics.clone();
         let mut aggregates = Vec::new();
+        let mut declaration_relationships = Vec::new();
         for (object, result) in aggregate_results {
             match result {
-                Ok((aggregate, mut aggregate_diagnostics)) => {
+                Ok((aggregate, mut relationships, mut aggregate_diagnostics)) => {
                     aggregates.push(aggregate);
+                    declaration_relationships.append(&mut relationships);
                     diagnostics.append(&mut aggregate_diagnostics);
                 }
                 Err(error) => diagnostics.push(format!(
@@ -221,7 +505,10 @@ where
             "SDK reflection decoding completed"
         );
 
-        let mut model = SdkModel::default();
+        let mut model = SdkModel {
+            declaration_relationships,
+            ..SdkModel::default()
+        };
         for aggregate in aggregates {
             let package = model.packages.entry(aggregate.package.clone()).or_default();
             match aggregate.kind {
@@ -250,13 +537,18 @@ where
         (model, diagnostics)
     }
 
-    fn read_aggregate(&self, object: &ObjectInfo) -> anyhow::Result<(SdkAggregate, Vec<String>)> {
-        let class_name = self.snapshot.class_name(object).unwrap_or_default();
-        let kind = if class_name == "Class" {
-            AggregateKind::Class
-        } else {
-            AggregateKind::Struct
-        };
+    fn read_aggregate(
+        &self,
+        object: &ObjectInfo,
+    ) -> anyhow::Result<(SdkAggregate, Vec<SdkDeclarationRelationship>, Vec<String>)> {
+        let reflection_types = self
+            .reflection_types
+            .get()
+            .context("reflection type index was not initialized")?;
+        let reflected_type = reflection_types
+            .aggregate(object)
+            .context("aggregate was not classified as UClass- or UScriptStruct-derived")?;
+        let kind = reflected_type.kind;
         let header_size = (self.layout.ustruct_super + 8)
             .max(self.layout.ustruct_min_alignment + 4)
             .max(self.layout.ustruct_properties_size + 4) as usize;
@@ -321,6 +613,53 @@ where
 
         let mut properties = Vec::new();
         let mut functions = Vec::new();
+        let identity = AggregateIdentity {
+            package: self.snapshot.package_name(object),
+            owner_kind: kind,
+            owner: object.name.clone(),
+        };
+        let aggregate_source = SdkDeclarationIdentity::Aggregate(identity.clone());
+        let mut relationships = vec![if super_addr == 0 {
+            SdkDeclarationRelationship::absent(
+                SdkDeclarationRelationshipKind::Extends,
+                aggregate_source.clone(),
+            )
+        } else if let Some(super_info) = super_info {
+            if let Some(super_type) = reflection_types.aggregate(super_info) {
+                SdkDeclarationRelationship::resolved(
+                    SdkDeclarationRelationshipKind::Extends,
+                    aggregate_source.clone(),
+                    SdkDeclarationIdentity::Aggregate(AggregateIdentity {
+                        package: self.snapshot.package_name(super_info),
+                        owner_kind: super_type.kind,
+                        owner: super_info.name.clone(),
+                    }),
+                )
+            } else {
+                SdkDeclarationRelationship::missing(
+                    SdkDeclarationRelationshipKind::Extends,
+                    aggregate_source.clone(),
+                    "non-null immediate super is not an exact captured class or struct aggregate",
+                )
+            }
+        } else {
+            SdkDeclarationRelationship::missing(
+                SdkDeclarationRelationshipKind::Extends,
+                aggregate_source.clone(),
+                "non-null immediate super is absent from the retained Object Snapshot",
+            )
+        }];
+        relationships.push(match kind {
+            AggregateKind::Struct => SdkDeclarationRelationship::absent(
+                SdkDeclarationRelationshipKind::Implements,
+                aggregate_source,
+            ),
+            AggregateKind::Class => SdkDeclarationRelationship::unsupported(
+                SdkDeclarationRelationshipKind::Implements,
+                aggregate_source,
+                "the active capture authority does not expose an admissible UClass interface layout",
+            ),
+        });
         let mut diagnostics = Vec::new();
         for address in child_addresses {
             let Some(info) = self.snapshot.get(address) else {
@@ -350,9 +689,10 @@ where
                 continue;
             };
             if self.snapshot.class_name(info) == Some("Function") {
-                match self.read_function(info) {
-                    Ok((function, mut function_diagnostics)) => {
+                match self.read_function(info, &identity) {
+                    Ok((function, relationship, mut function_diagnostics)) => {
                         functions.push(function);
+                        relationships.push(relationship);
                         diagnostics.append(&mut function_diagnostics);
                     }
                     Err(error) => diagnostics.push(format!(
@@ -374,9 +714,10 @@ where
         Ok((
             SdkAggregate {
                 kind,
-                package: self.snapshot.package_name(object),
+                metaclass: reflected_type.immediate_metaclass.clone(),
+                package: identity.package,
                 name: object.name.clone(),
-                cpp_name: cpp_type_name(&object.name, kind),
+                cpp_name: reflected_type.cpp_name.clone(),
                 super_cpp_name,
                 super_size,
                 size,
@@ -384,6 +725,7 @@ where
                 properties,
                 functions,
             },
+            relationships,
             diagnostics,
         ))
     }
@@ -614,7 +956,11 @@ where
         })
     }
 
-    fn read_function(&self, info: &ObjectInfo) -> anyhow::Result<(SdkFunction, Vec<String>)> {
+    fn read_function(
+        &self,
+        info: &ObjectInfo,
+        owner: &AggregateIdentity,
+    ) -> anyhow::Result<(SdkFunction, SdkDeclarationRelationship, Vec<String>)> {
         let flags = self
             .memory
             .read_u32(info.addr + self.layout.ufunction_flags)
@@ -660,14 +1006,93 @@ where
             }
         }
         params.sort_by_key(|param| param.property.offset);
+        let function_name = sanitize_identifier(&info.name);
+        let source = SdkDeclarationIdentity::Function(SdkFunctionIdentity {
+            owner: owner.clone(),
+            name: function_name.clone(),
+        });
+        let relationship = self.capture_function_override(info, source);
         Ok((
             SdkFunction {
-                name: sanitize_identifier(&info.name),
+                name: function_name,
                 flags,
                 params,
             },
+            relationship,
             diagnostics,
         ))
+    }
+
+    fn capture_function_override(
+        &self,
+        info: &ObjectInfo,
+        source: SdkDeclarationIdentity,
+    ) -> SdkDeclarationRelationship {
+        let read = self
+            .memory
+            .read_u64(info.addr + self.layout.ustruct_super)
+            .context("read UFunction SuperStruct")
+            .and_then(|raw| self.decode_optional_pointer(raw, "UFunction SuperStruct"));
+        let super_addr = match read {
+            Ok(value) => value,
+            Err(error) => {
+                return SdkDeclarationRelationship::missing(
+                    SdkDeclarationRelationshipKind::Overrides,
+                    source,
+                    format!("could not capture exact function super relationship: {error:#}"),
+                );
+            }
+        };
+        if super_addr == 0 {
+            return SdkDeclarationRelationship::absent(
+                SdkDeclarationRelationshipKind::Overrides,
+                source,
+            );
+        }
+        let Some(super_function) = self.snapshot.get(super_addr) else {
+            return SdkDeclarationRelationship::missing(
+                SdkDeclarationRelationshipKind::Overrides,
+                source,
+                "non-null function super is absent from the retained Object Snapshot",
+            );
+        };
+        if self.snapshot.class_name(super_function) != Some("Function") {
+            return SdkDeclarationRelationship::missing(
+                SdkDeclarationRelationshipKind::Overrides,
+                source,
+                "non-null function super does not identify an exact captured UFunction",
+            );
+        }
+        let Some(owner_info) = self.snapshot.get(super_function.outer_ptr) else {
+            return SdkDeclarationRelationship::missing(
+                SdkDeclarationRelationshipKind::Overrides,
+                source,
+                "captured function super has no exact retained declaring aggregate",
+            );
+        };
+        let Some(owner_type) = self
+            .reflection_types
+            .get()
+            .and_then(|types| types.aggregate(owner_info))
+        else {
+            return SdkDeclarationRelationship::missing(
+                SdkDeclarationRelationshipKind::Overrides,
+                source,
+                "captured function super owner is not an exact class or struct aggregate",
+            );
+        };
+        SdkDeclarationRelationship::resolved(
+            SdkDeclarationRelationshipKind::Overrides,
+            source,
+            SdkDeclarationIdentity::Function(SdkFunctionIdentity {
+                owner: AggregateIdentity {
+                    package: self.snapshot.package_name(owner_info),
+                    owner_kind: owner_type.kind,
+                    owner: owner_info.name.clone(),
+                },
+                name: sanitize_identifier(&super_function.name),
+            }),
+        )
     }
 
     fn read_enum(&self, object: &ObjectInfo) -> anyhow::Result<SdkEnum> {
@@ -708,12 +1133,10 @@ where
     }
 
     fn cpp_name_for_object(&self, object: &ObjectInfo) -> String {
-        match self.snapshot.class_name(object) {
-            Some("Class") => cpp_type_name(&object.name, AggregateKind::Class),
-            Some("ScriptStruct") => cpp_type_name(&object.name, AggregateKind::Struct),
-            Some("Enum") => cpp_enum_name(&object.name),
-            _ => sanitize_identifier(&object.name),
-        }
+        self.reflection_types
+            .get()
+            .map(|types| types.cpp_name_for_object(self.snapshot, object))
+            .unwrap_or_else(|| sanitize_identifier(&object.name))
     }
 
     fn decode_optional_pointer(&self, value: u64, label: &str) -> anyhow::Result<u64> {
@@ -794,8 +1217,11 @@ pub fn emit_snapshot(
                 if entry.status == crate::objects::ObjectWalkStatus::Accepted {
                     writeln!(
                         objects,
-                        "[{:06}] <0x{:016X}> {}",
-                        entry.index, entry.address, entry.full_name
+                        "[{:06}] <0x{:016X}> {} {}",
+                        entry.index,
+                        entry.address,
+                        entry.class,
+                        sdk_object_display_name(&entry.full_name)
                     )?;
                 }
             }
@@ -819,8 +1245,29 @@ pub fn emit_snapshot(
 
 fn write_model(output_dir: &Path, model: &SdkModel) -> anyhow::Result<()> {
     std::fs::create_dir_all(output_dir)?;
+    let mut planned_files = HashMap::<String, (&str, String)>::new();
+    for (package_name, package) in &model.packages {
+        let file_stem = sanitize_file_name(sdk_package_display_name(package_name));
+        for suffix in [
+            (!package.enums.is_empty() || !package.structs.is_empty()).then_some("_struct.h"),
+            (!package.classes.is_empty()).then_some("_classes.h"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let file_name = format!("{file_stem}{suffix}");
+            let collision_key = file_name.to_ascii_lowercase();
+            if let Some((other_package, other_file_name)) = planned_files.get(&collision_key) {
+                anyhow::bail!(
+                    "SDK display package collision: {other_package} and {package_name} both render as {other_file_name}"
+                );
+            }
+            planned_files.insert(collision_key, (package_name, file_name));
+        }
+    }
+
     for (index, (package_name, package)) in model.packages.iter().enumerate() {
-        let file_stem = sanitize_file_name(package_name);
+        let file_stem = sanitize_file_name(sdk_package_display_name(package_name));
         if !package.enums.is_empty() || !package.structs.is_empty() {
             let file_name = format!("{file_stem}_struct.h");
             std::fs::write(
@@ -840,7 +1287,7 @@ fn write_model(output_dir: &Path, model: &SdkModel) -> anyhow::Result<()> {
         if package.classes.is_empty() {
             continue;
         }
-        let file_stem = sanitize_file_name(package_name);
+        let file_stem = sanitize_file_name(sdk_package_display_name(package_name));
         let file_name = format!("{file_stem}_classes.h");
         std::fs::write(
             output_dir.join(&file_name),
@@ -952,12 +1399,8 @@ fn render_aggregate(output: &mut String, aggregate: &SdkAggregate) {
     writeln!(
         output,
         "// {} {}.{}",
-        if aggregate.kind == AggregateKind::Class {
-            "Class"
-        } else {
-            "ScriptStruct"
-        },
-        aggregate.package,
+        aggregate.metaclass,
+        sdk_package_display_name(&aggregate.package),
         aggregate.name
     )
     .unwrap();
@@ -985,6 +1428,29 @@ fn render_aggregate(output: &mut String, aggregate: &SdkAggregate) {
         }
     }
     output.push_str("\n};\n\n");
+}
+
+fn sdk_package_display_name(package: &str) -> &str {
+    package
+        .strip_prefix("/Script/")
+        .unwrap_or(package)
+        .rsplit('/')
+        .next()
+        .filter(|leaf| !leaf.is_empty())
+        .unwrap_or(package)
+}
+
+fn sdk_object_display_name(full_name: &str) -> String {
+    let (package, remainder) = full_name
+        .split_once('.')
+        .map_or((full_name, None), |(package, remainder)| {
+            (package, Some(remainder))
+        });
+    let package = sdk_package_display_name(package);
+    remainder.map_or_else(
+        || package.to_owned(),
+        |remainder| format!("{package}.{remainder}"),
+    )
 }
 
 fn render_properties(output: &mut String, properties: &[SdkProperty], start: u32, total_size: u32) {
@@ -1139,14 +1605,12 @@ fn render_function(output: &mut String, function: &SdkFunction) {
     .unwrap();
 }
 
-fn cpp_type_name(name: &str, kind: AggregateKind) -> String {
+fn reflected_cpp_type_name(name: &str, kind: AggregateKind, actor_derived: bool) -> String {
     let name = sanitize_identifier(name);
     match kind {
-        AggregateKind::Struct if name.starts_with('F') && name.len() > 1 => name,
-        AggregateKind::Struct => format!("F{name}"),
-        AggregateKind::Class if starts_with_ue_prefix(&name) => name,
-        AggregateKind::Class if is_actor_like(&name) => format!("A{name}"),
+        AggregateKind::Class if actor_derived => format!("A{name}"),
         AggregateKind::Class => format!("U{name}"),
+        AggregateKind::Struct => format!("F{name}"),
     }
 }
 
@@ -1157,19 +1621,6 @@ fn cpp_enum_name(name: &str) -> String {
     } else {
         format!("E{name}")
     }
-}
-
-fn starts_with_ue_prefix(name: &str) -> bool {
-    matches!(name.as_bytes(), [b'U' | b'A', next, ..] if next.is_ascii_uppercase())
-}
-
-fn is_actor_like(name: &str) -> bool {
-    name.ends_with("Actor")
-        || name.ends_with("Pawn")
-        || name.contains("Character")
-        || name.ends_with("Controller")
-        || name.ends_with("Volume")
-        || name.ends_with("_C")
 }
 
 fn enum_leaf_name(name: &str) -> &str {
@@ -1628,6 +2079,11 @@ mod tests {
     fn aggregate_order_places_local_dependencies_before_consumers() {
         let aggregate = |kind, name: &str, super_name: Option<&str>, properties| SdkAggregate {
             kind,
+            metaclass: match kind {
+                AggregateKind::Class => "Class",
+                AggregateKind::Struct => "ScriptStruct",
+            }
+            .into(),
             package: "Test".into(),
             name: name.into(),
             cpp_name: name.into(),
@@ -1702,6 +2158,7 @@ mod tests {
     fn reference_golden_covers_declarations_inheritance_padding_bits_and_functions() {
         let vector = SdkAggregate {
             kind: AggregateKind::Struct,
+            metaclass: "ScriptStruct".into(),
             package: "Test".into(),
             name: "Vector".into(),
             cpp_name: "FVector".into(),
@@ -1718,6 +2175,7 @@ mod tests {
         };
         let base = SdkAggregate {
             kind: AggregateKind::Class,
+            metaclass: "Class".into(),
             package: "Test".into(),
             name: "Base".into(),
             cpp_name: "UBase".into(),
@@ -1743,6 +2201,7 @@ mod tests {
         properties.sort_by_key(|value| (value.offset, value.bool_mask.unwrap_or(0)));
         let child = SdkAggregate {
             kind: AggregateKind::Class,
+            metaclass: "Class".into(),
             package: "Test".into(),
             name: "Child".into(),
             cpp_name: "UChild".into(),
@@ -1796,6 +2255,7 @@ mod tests {
             SdkPackage {
                 classes: vec![SdkAggregate {
                     kind: AggregateKind::Class,
+                    metaclass: "Class".into(),
                     package: "CoreUObject".into(),
                     name: "Object".into(),
                     cpp_name: "UObject".into(),
@@ -1814,6 +2274,7 @@ mod tests {
             SdkPackage {
                 classes: vec![SdkAggregate {
                     kind: AggregateKind::Class,
+                    metaclass: "Class".into(),
                     package: "Engine".into(),
                     name: "Actor".into(),
                     cpp_name: "AActor".into(),
@@ -1826,6 +2287,7 @@ mod tests {
                 }],
                 structs: vec![SdkAggregate {
                     kind: AggregateKind::Struct,
+                    metaclass: "ScriptStruct".into(),
                     package: "Engine".into(),
                     name: "Vector".into(),
                     cpp_name: "FVector".into(),
@@ -1849,6 +2311,7 @@ mod tests {
             SdkPackage {
                 classes: vec![SdkAggregate {
                     kind: AggregateKind::Class,
+                    metaclass: "Class".into(),
                     package: "TslGame".into(),
                     name: "TslCharacter".into(),
                     cpp_name: "ATslCharacter".into(),
@@ -1882,11 +2345,328 @@ mod tests {
     }
 
     #[test]
-    fn property_type_names_follow_ue_prefixes() {
-        assert_eq!(cpp_type_name("Actor", AggregateKind::Class), "AActor");
-        assert_eq!(cpp_type_name("Object", AggregateKind::Class), "UObject");
-        assert_eq!(cpp_type_name("Vector", AggregateKind::Struct), "FVector");
+    fn model_writer_rejects_colliding_display_package_leaves() {
+        let aggregate = |package: &str, name: &str| SdkAggregate {
+            kind: AggregateKind::Class,
+            metaclass: "BlueprintGeneratedClass".into(),
+            package: package.into(),
+            name: name.into(),
+            cpp_name: format!("U{name}"),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x40,
+            alignment: 8,
+            properties: vec![],
+            functions: vec![],
+        };
+        let mut model = SdkModel::default();
+        for package in ["/Game/One/Shared", "/Game/Two/Shared"] {
+            model.packages.insert(
+                package.into(),
+                SdkPackage {
+                    classes: vec![aggregate(package, "Generated_C")],
+                    ..SdkPackage::default()
+                },
+            );
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output_dir = std::env::temp_dir().join(format!("dumper_sdk_display_collision_{nanos}"));
+
+        let error = write_model(&output_dir, &model).unwrap_err();
+
+        assert!(error.to_string().contains("SDK display package collision"));
+        assert!(!output_dir.join("Shared_classes.h").exists());
+        std::fs::remove_dir_all(output_dir).unwrap();
+    }
+
+    #[test]
+    fn reflected_type_names_follow_aggregate_inheritance() {
+        assert_eq!(
+            reflected_cpp_type_name("Actor", AggregateKind::Class, true),
+            "AActor"
+        );
+        assert_eq!(
+            reflected_cpp_type_name("Object", AggregateKind::Class, false),
+            "UObject"
+        );
+        assert_eq!(
+            reflected_cpp_type_name("ABP_Bicycle_C", AggregateKind::Class, false),
+            "UABP_Bicycle_C"
+        );
+        assert_eq!(
+            reflected_cpp_type_name("BP_Ride_C", AggregateKind::Class, true),
+            "ABP_Ride_C"
+        );
+        assert_eq!(
+            reflected_cpp_type_name("Vector", AggregateKind::Struct, false),
+            "FVector"
+        );
         assert_eq!(cpp_enum_name("CollisionMode"), "ECollisionMode");
+    }
+
+    #[test]
+    fn capture_includes_generated_types_and_derives_class_prefixes_from_inheritance() {
+        struct IdentityDecrypt;
+        impl PointerDecrypt for IdentityDecrypt {
+            fn decrypt_ptr(&self, value: u64) -> u64 {
+                value
+            }
+        }
+
+        fn object(addr: u64, index: i32, class_ptr: u64, name: &str, outer_ptr: u64) -> ObjectInfo {
+            ObjectInfo {
+                addr,
+                index,
+                class_ptr,
+                name: name.into(),
+                outer_ptr,
+                field_next: 0,
+            }
+        }
+
+        fn write_aggregate_header(
+            memory: &mut FakeMemory,
+            layout: &Ue4Layout,
+            address: u64,
+            super_address: u64,
+            size: u32,
+        ) {
+            let header_size = (layout.ustruct_super + 8)
+                .max(layout.ustruct_min_alignment + 4)
+                .max(layout.ustruct_properties_size + 4) as usize;
+            let mut raw = vec![0u8; header_size];
+            raw[layout.ustruct_super as usize..layout.ustruct_super as usize + 8]
+                .copy_from_slice(&super_address.to_le_bytes());
+            raw[layout.ustruct_properties_size as usize
+                ..layout.ustruct_properties_size as usize + 4]
+                .copy_from_slice(&size.to_le_bytes());
+            raw[layout.ustruct_min_alignment as usize..layout.ustruct_min_alignment as usize + 4]
+                .copy_from_slice(&8u32.to_le_bytes());
+            memory.write(address, &raw);
+        }
+
+        let layout = Ue4Layout::default();
+        let decrypt = IdentityDecrypt;
+        let mut memory = FakeMemory::new();
+        let module_base = 0x1000_0000;
+        let gnames_rva = 0x1000;
+        let gnames_global = 0x0055_0000;
+        let chunks = 0x0056_0000;
+        memory.write_u64(module_base + gnames_rva, gnames_global);
+        memory.write_u64(gnames_global + layout.gnames_chunks, chunks);
+        let names = crate::names::GNames::initialize_with_layout(
+            &memory,
+            &decrypt,
+            module_base,
+            gnames_rva as u32,
+            0x4000,
+            &[],
+            &layout,
+        )
+        .unwrap();
+
+        let meta_class = 0x0060_0000;
+        let script_struct_meta = 0x0060_1000;
+        let obfuscated_class_meta = 0x0060_2000;
+        let user_defined_struct_meta = 0x0060_3000;
+        let package_class = 0x0060_4000;
+        let core_package = 0x0060_5000;
+        let engine_package = 0x0061_0000;
+        let actor_package = 0x0061_1000;
+        let object_package = 0x0061_2000;
+        let struct_package = 0x0061_3000;
+        let object_class = 0x0062_0000;
+        let actor_class = 0x0062_1000;
+        let data_asset_class = 0x0062_2000;
+        let generated_actor = 0x0063_0000;
+        let generated_object = 0x0063_1000;
+        let generated_struct = 0x0063_2000;
+        let cyclic_metaclass = 0x0063_3000;
+        let cyclic_generated_object = 0x0063_4000;
+        let deceptive_class_metaclass = 0x0063_5000;
+        let deceptive_generated_object = 0x0063_6000;
+
+        let snapshot = ObjectSnapshot::from_objects(vec![
+            object(meta_class, 0, meta_class, "Class", core_package),
+            object(
+                script_struct_meta,
+                1,
+                meta_class,
+                "ScriptStruct",
+                core_package,
+            ),
+            object(obfuscated_class_meta, 2, meta_class, "*0620a20dab", 0),
+            object(
+                user_defined_struct_meta,
+                3,
+                meta_class,
+                "UserDefinedStruct",
+                0,
+            ),
+            object(package_class, 4, meta_class, "Package", core_package),
+            object(engine_package, 5, package_class, "/Script/Engine", 0),
+            object(actor_package, 6, package_class, "/Game/Vehicles/BP_Ride", 0),
+            object(object_package, 7, package_class, "/Game/Data/BP_Config", 0),
+            object(
+                struct_package,
+                8,
+                package_class,
+                "/Game/Effects/VFX_Surface",
+                0,
+            ),
+            object(object_class, 9, meta_class, "Object", engine_package),
+            object(actor_class, 10, meta_class, "Actor", engine_package),
+            object(
+                data_asset_class,
+                11,
+                meta_class,
+                "DataAsset",
+                engine_package,
+            ),
+            object(
+                generated_actor,
+                12,
+                obfuscated_class_meta,
+                "BP_Ride_C",
+                actor_package,
+            ),
+            object(
+                generated_object,
+                13,
+                obfuscated_class_meta,
+                "BP_Config_C",
+                object_package,
+            ),
+            object(
+                generated_struct,
+                14,
+                user_defined_struct_meta,
+                "VFX_Surface",
+                struct_package,
+            ),
+            object(cyclic_metaclass, 15, meta_class, "CyclicGeneratedClass", 0),
+            object(
+                cyclic_generated_object,
+                16,
+                cyclic_metaclass,
+                "Broken_C",
+                object_package,
+            ),
+            object(core_package, 17, package_class, "/Script/CoreUObject", 0),
+            object(
+                deceptive_class_metaclass,
+                18,
+                meta_class,
+                "Class",
+                object_package,
+            ),
+            object(
+                deceptive_generated_object,
+                19,
+                deceptive_class_metaclass,
+                "ShouldNotBeAggregate_C",
+                object_package,
+            ),
+        ]);
+
+        for (address, super_address, size) in [
+            (meta_class, 0, 0x100),
+            (script_struct_meta, 0, 0x100),
+            (obfuscated_class_meta, meta_class, 0x110),
+            (user_defined_struct_meta, script_struct_meta, 0x110),
+            (package_class, object_class, 0x40),
+            (object_class, 0, 0x28),
+            (actor_class, object_class, 0x400),
+            (data_asset_class, object_class, 0x38),
+            (generated_actor, actor_class, 0x480),
+            (generated_object, data_asset_class, 0x80),
+            (generated_struct, 0, 0x30),
+            (cyclic_metaclass, cyclic_metaclass, 0x100),
+            (cyclic_generated_object, data_asset_class, 0x80),
+            (deceptive_class_metaclass, 0, 0x100),
+            (deceptive_generated_object, data_asset_class, 0x80),
+        ] {
+            write_aggregate_header(&mut memory, &layout, address, super_address, size);
+        }
+
+        let capture = SdkGenerator::new(&memory, &decrypt, &names, &snapshot, &layout)
+            .capture(SdkProvenance::default())
+            .unwrap();
+
+        let actor = &capture.snapshot.packages["/Game/Vehicles/BP_Ride"].classes[0];
+        assert_eq!(actor.name, "BP_Ride_C");
+        assert_eq!(actor.cpp_name, "ABP_Ride_C");
+        assert_eq!(actor.super_cpp_name.as_deref(), Some("AActor"));
+        let actor_relationships = capture.snapshot.relationships(
+            &SdkDeclarationIdentity::Aggregate(actor.identity()),
+            SdkDeclarationRelationshipKind::Extends,
+        );
+        assert!(matches!(
+            actor_relationships[0].outcome.resolved_target(),
+            Some(SdkDeclarationIdentity::Aggregate(target))
+                if target.package == "Engine"
+                    && target.owner_kind == AggregateKind::Class
+                    && target.owner == "Actor"
+        ));
+
+        let object = &capture.snapshot.packages["/Game/Data/BP_Config"].classes[0];
+        assert_eq!(object.name, "BP_Config_C");
+        assert_eq!(object.cpp_name, "UBP_Config_C");
+        assert_eq!(object.super_cpp_name.as_deref(), Some("UDataAsset"));
+
+        let user_struct = &capture.snapshot.packages["/Game/Effects/VFX_Surface"].structs[0];
+        assert_eq!(user_struct.name, "VFX_Surface");
+        assert_eq!(user_struct.cpp_name, "FVFX_Surface");
+        assert!(
+            capture
+                .snapshot
+                .aggregates()
+                .all(|aggregate| aggregate.name != "Broken_C")
+        );
+        assert!(
+            capture
+                .snapshot
+                .aggregates()
+                .all(|aggregate| aggregate.name != "ShouldNotBeAggregate_C")
+        );
+        assert!(
+            capture
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("UStruct.SuperStruct cycle"))
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output_dir =
+            std::env::temp_dir().join(format!("dumper_generated_type_completeness_{nanos}"));
+        emit_snapshot(&capture.snapshot, Some(&capture.registries), &output_dir).unwrap();
+
+        let actor_header =
+            std::fs::read_to_string(output_dir.join("DUMP/BP_Ride_classes.h")).unwrap();
+        assert!(actor_header.contains("// *0620a20dab BP_Ride.BP_Ride_C"));
+        assert!(actor_header.contains("struct ABP_Ride_C : AActor"));
+
+        let object_header =
+            std::fs::read_to_string(output_dir.join("DUMP/BP_Config_classes.h")).unwrap();
+        assert!(object_header.contains("// *0620a20dab BP_Config.BP_Config_C"));
+        assert!(object_header.contains("struct UBP_Config_C : UDataAsset"));
+
+        let struct_header =
+            std::fs::read_to_string(output_dir.join("DUMP/VFX_Surface_struct.h")).unwrap();
+        assert!(struct_header.contains("// UserDefinedStruct VFX_Surface.VFX_Surface"));
+        assert!(struct_header.contains("struct FVFX_Surface"));
+
+        let objects_dump = std::fs::read_to_string(output_dir.join("ObjectsDump.txt")).unwrap();
+        assert!(objects_dump.contains("*0620a20dab BP_Ride.BP_Ride_C"));
+        assert!(objects_dump.contains("UserDefinedStruct VFX_Surface.VFX_Surface"));
+
+        std::fs::remove_dir_all(output_dir).unwrap();
     }
 
     #[test]
@@ -1933,8 +2713,13 @@ mod tests {
         let int_property_class = 0x0051_1000;
         let function_class = 0x0051_1800;
         let package_class = 0x0051_2000;
+        let core_package = 0x0051_2800;
+        let script_struct_meta = 0x0051_3000;
         let package = 0x0052_0000;
+        let engine_package = 0x0052_1000;
+        let actor_base = 0x0052_2000;
         let actor = 0x0053_0000;
+        let base_function = 0x0053_0800;
         let function = 0x0053_1000;
         let foreign_function = 0x0053_2000;
         let health_property = 0x0054_0000;
@@ -1942,12 +2727,13 @@ mod tests {
         let foreign_param = 0x0054_1800;
         let foreign_property = 0x0054_2000;
         let snapshot = ObjectSnapshot::from_objects(vec![
-            object(meta_class, 0, meta_class, "Class", 0),
+            object(meta_class, 0, meta_class, "Class", core_package),
             object(int_property_class, 1, meta_class, "IntProperty", 0),
             object(function_class, 2, meta_class, "Function", 0),
-            object(package_class, 3, meta_class, "Package", 0),
+            object(package_class, 3, meta_class, "Package", core_package),
             object(package, 4, package_class, "Game", 0),
             object(actor, 5, meta_class, "TestActor", package),
+            object(base_function, 16, function_class, "SetHealth", actor_base),
             ObjectInfo {
                 field_next: foreign_function,
                 ..object(function, 6, function_class, "SetHealth", actor)
@@ -1981,9 +2767,32 @@ mod tests {
                 "ForeignHealth",
                 package,
             ),
+            object(engine_package, 12, package_class, "/Script/Engine", 0),
+            object(actor_base, 13, meta_class, "Actor", engine_package),
+            object(core_package, 14, package_class, "/Script/CoreUObject", 0),
+            object(
+                script_struct_meta,
+                15,
+                meta_class,
+                "ScriptStruct",
+                core_package,
+            ),
         ]);
 
+        let mut actor_base_raw = vec![0u8; 0x80];
+        actor_base_raw[layout.ustruct_children as usize..layout.ustruct_children as usize + 8]
+            .copy_from_slice(&base_function.to_le_bytes());
+        actor_base_raw
+            [layout.ustruct_properties_size as usize..layout.ustruct_properties_size as usize + 4]
+            .copy_from_slice(&4u32.to_le_bytes());
+        actor_base_raw
+            [layout.ustruct_min_alignment as usize..layout.ustruct_min_alignment as usize + 4]
+            .copy_from_slice(&4u32.to_le_bytes());
+        memory.write(actor_base, &actor_base_raw);
+
         let mut actor_raw = vec![0u8; 0x80];
+        actor_raw[layout.ustruct_super as usize..layout.ustruct_super as usize + 8]
+            .copy_from_slice(&actor_base.to_le_bytes());
         actor_raw[layout.ustruct_child_properties as usize
             ..layout.ustruct_child_properties as usize + 8]
             .copy_from_slice(&health_property.to_le_bytes());
@@ -2011,6 +2820,8 @@ mod tests {
         function_raw[layout.ustruct_child_properties as usize
             ..layout.ustruct_child_properties as usize + 8]
             .copy_from_slice(&health_param.to_le_bytes());
+        function_raw[layout.ustruct_super as usize..layout.ustruct_super as usize + 8]
+            .copy_from_slice(&base_function.to_le_bytes());
         function_raw
             [layout.ustruct_properties_size as usize..layout.ustruct_properties_size as usize + 4]
             .copy_from_slice(&4u32.to_le_bytes());
@@ -2020,6 +2831,13 @@ mod tests {
         function_raw[layout.ufunction_flags as usize..layout.ufunction_flags as usize + 4]
             .copy_from_slice(&FUNC_STATIC.to_le_bytes());
         memory.write(function, &function_raw);
+        let mut base_function_raw = function_raw.clone();
+        base_function_raw[layout.ustruct_child_properties as usize
+            ..layout.ustruct_child_properties as usize + 8]
+            .copy_from_slice(&0u64.to_le_bytes());
+        base_function_raw[layout.ustruct_super as usize..layout.ustruct_super as usize + 8]
+            .copy_from_slice(&0u64.to_le_bytes());
+        memory.write(base_function, &base_function_raw);
 
         let mut param_raw = property_raw.clone();
         param_raw[layout.uproperty_flags as usize..layout.uproperty_flags as usize + 8]
@@ -2029,11 +2847,121 @@ mod tests {
         memory.write(health_param, &param_raw);
         memory.write(foreign_param, &param_raw);
 
+        let capture = SdkGenerator::new(&memory, &decrypt, &names, &snapshot, &layout)
+            .capture(SdkProvenance::default())
+            .unwrap();
+        let function_source = SdkDeclarationIdentity::Function(SdkFunctionIdentity {
+            owner: AggregateIdentity {
+                package: "Game".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "TestActor".into(),
+            },
+            name: "SetHealth".into(),
+        });
+        let overrides = capture
+            .snapshot
+            .relationships(&function_source, SdkDeclarationRelationshipKind::Overrides);
+        assert!(
+            matches!(
+                overrides[0].outcome.resolved_target(),
+                Some(SdkDeclarationIdentity::Function(target))
+                if target.owner.package == "Engine"
+                        && target.owner.owner == "Actor"
+                        && target.name == "SetHealth"
+            ),
+            "captured override relationship: {overrides:?}"
+        );
+        let base_source = SdkDeclarationIdentity::Aggregate(AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Actor".into(),
+        });
+        assert!(matches!(
+            capture
+                .snapshot
+                .relationships(&base_source, SdkDeclarationRelationshipKind::Extends)[0]
+                .outcome,
+            crate::sdk_snapshot::SdkDeclarationRelationshipOutcome::Absent
+        ));
+
+        let mut unresolved_actor_raw = actor_raw.clone();
+        unresolved_actor_raw[layout.ustruct_super as usize..layout.ustruct_super as usize + 8]
+            .copy_from_slice(&foreign_function.to_le_bytes());
+        memory.write(actor, &unresolved_actor_raw);
+        memory.write(foreign_function, &base_function_raw);
+        let unresolved_capture = SdkGenerator::new(&memory, &decrypt, &names, &snapshot, &layout)
+            .capture(SdkProvenance::default())
+            .unwrap();
+        let actor_source = SdkDeclarationIdentity::Aggregate(AggregateIdentity {
+            package: "Game".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "TestActor".into(),
+        });
+        assert!(matches!(
+            unresolved_capture
+                .snapshot
+                .relationships(&actor_source, SdkDeclarationRelationshipKind::Extends)[0]
+                .outcome,
+            crate::sdk_snapshot::SdkDeclarationRelationshipOutcome::Missing { .. }
+        ));
+        memory.write(actor, &actor_raw);
+
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let output_root = std::env::temp_dir().join(format!("dumper_sdk_walk_{nanos}"));
+        std::fs::create_dir_all(&output_root).unwrap();
+        let index_path = output_root.join("sdk-index.json");
+        let mut serializable_snapshot = capture.snapshot.clone();
+        serializable_snapshot.provenance =
+            crate::sdk_snapshot::test_provenance("v1", 1, 0x2000_0000);
+        (
+            serializable_snapshot.bootstrap_discoveries,
+            serializable_snapshot.runtime_discoveries,
+        ) = crate::sdk_snapshot::test_required_discoveries(
+            &serializable_snapshot.provenance,
+            0x10CF_1828,
+            0x1293_7030,
+            0x1266_EF70,
+            0x126A_E4A8,
+        );
+        serializable_snapshot.write_index(&index_path).unwrap();
+        let reloaded = SdkSnapshot::load(&index_path).unwrap();
+        reloaded.verify().unwrap();
+        assert_eq!(
+            reloaded.relationships(&function_source, SdkDeclarationRelationshipKind::Overrides),
+            serializable_snapshot
+                .relationships(&function_source, SdkDeclarationRelationshipKind::Overrides)
+        );
+        let actor_identity = AggregateIdentity {
+            package: "Game".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "TestActor".into(),
+        };
+        assert_eq!(
+            reloaded
+                .declaration_sections(&actor_identity)
+                .iter()
+                .map(|section| section.aggregate.identity())
+                .collect::<Vec<_>>(),
+            [
+                actor_identity.clone(),
+                AggregateIdentity {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "Actor".into(),
+                },
+            ]
+        );
+        let implements = reloaded.relationships(
+            &SdkDeclarationIdentity::Aggregate(actor_identity),
+            SdkDeclarationRelationshipKind::Implements,
+        );
+        assert!(matches!(
+            implements[0].outcome,
+            crate::sdk_snapshot::SdkDeclarationRelationshipOutcome::Unsupported { .. }
+        ));
         let one_output = output_root.join("one-worker");
         let four_output = output_root.join("four-workers");
         let one_worker = rayon::ThreadPoolBuilder::new()
@@ -2071,7 +2999,7 @@ mod tests {
         assert!(!header.contains("ForeignHealth"));
         assert!(!header.contains("ForeignFunction"));
         assert!(!header.contains("ForeignParam"));
-        assert!(header.contains("char pad_0[0x4]; // 0x0000(0x0004)"));
+        assert!(!header.contains("char pad_0[0x4]; // 0x0000(0x0004)"));
         assert!(!one_output.join("DUMP").join("SDK_Basic.h").exists());
         assert!(!one_output.join("DUMP").join("SDK.hpp").exists());
         let objects_dump = std::fs::read_to_string(one_output.join("ObjectsDump.txt")).unwrap();
@@ -2079,7 +3007,20 @@ mod tests {
         assert!(one_output.join("NamesDump.txt").exists());
 
         let cyclic_snapshot = ObjectSnapshot::from_objects(vec![
-            object(meta_class, 0, meta_class, "Class", 0),
+            object(meta_class, 0, meta_class, "Class", core_package),
+            object(int_property_class, 1, meta_class, "IntProperty", 0),
+            object(package_class, 3, meta_class, "Package", core_package),
+            object(package, 4, package_class, "Game", 0),
+            object(engine_package, 12, package_class, "/Script/Engine", 0),
+            object(actor_base, 13, meta_class, "Actor", engine_package),
+            object(core_package, 14, package_class, "/Script/CoreUObject", 0),
+            object(
+                script_struct_meta,
+                15,
+                meta_class,
+                "ScriptStruct",
+                core_package,
+            ),
             object(actor, 5, meta_class, "TestActor", package),
             ObjectInfo {
                 field_next: health_property,
