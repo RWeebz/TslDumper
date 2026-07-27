@@ -20,7 +20,8 @@ cargo build --release --bin dumper
 ## Dump the SDK and selected offsets
 
 This is the normal interactive workflow. It uses the reviewed Pattern Catalog
-and the canonical schema-6 `offset-selections.toml` manifest.
+and a reviewed schema-7 `offset-selections.toml` manifest. Existing schema-6
+manifests open in the TUI for explicit migration review.
 
 ```powershell
 $output = ".\output-selected-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
@@ -54,6 +55,8 @@ After pressing `g`, the output directory contains:
 - `selected-offsets.rs`
 - `selected-offsets-provenance.json`
 - `selected-offsets-discovery-report.json`
+- `selected-offsets-runtime-sdk.h` (provenance-bound native runtime layout;
+  deliberately separate from reflected `Engine_classes.h`)
 
 Use a new output directory for each live run.
 
@@ -85,7 +88,7 @@ are replaced.
 ## Dump the build-pinned SDK
 
 This route produces the raw and canonical C++ SDKs, Canonical Name Overlay,
-schema-13 pinned SDK index, and text dumps without semantic discovery or runtime
+schema-14 pinned SDK index, and text dumps without semantic discovery or runtime
 offset generation. It fails unless the complete target identity matches the
 reviewed build pinned in the source.
 
@@ -123,7 +126,7 @@ mixed manifest publishes nothing.
 
 ## Generate selected offsets from an existing capture
 
-The SDK index must use schema 13. A semantic index must contain the Runtime
+The SDK index must use schema 14. A semantic index must contain the Runtime
 Discovery Request required by `offset-selections.toml`. A pinned index instead
 requires its capture-bound sibling Canonical Name Overlay and supports only
 exact reflected Property Offset publication.

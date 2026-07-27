@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 /// Schema 13 makes the capture authority explicit. Semantic indexes retain the
 /// schema-12 declaration and evidence contract, while reviewed build-pinned
 /// indexes carry a separate exact-build binding and no semantic evidence.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 13;
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +191,7 @@ pub enum BootstrapDiscoveryId {
 pub enum RuntimeOffsetId {
     GWorld,
     ActorsArray,
+    ActorsForGc,
     GameInstance,
     LocalPlayers,
     PlayerController,
@@ -695,6 +696,7 @@ pub enum RuntimePathRole {
     PlayerCameraManager,
     NativeActorContainer,
     ActorArray,
+    ActorGcArray,
     Actor,
     RootComponent,
     SceneComponent,
@@ -787,6 +789,9 @@ pub enum RuntimeTargetRecipe {
     ActorList {
         path: RuntimePathRecipe,
     },
+    ActorGcList {
+        path: RuntimePathRecipe,
+    },
     PlayerController {
         game_instance: RuntimePathRecipe,
         local_players: RuntimePathRecipe,
@@ -814,6 +819,7 @@ impl RuntimeTargetRecipe {
     pub fn discovery_paths(&self) -> Vec<(RuntimeOffsetId, &RuntimePathRecipe)> {
         match self {
             Self::ActorList { path } => vec![(RuntimeOffsetId::ActorsArray, path)],
+            Self::ActorGcList { path } => vec![(RuntimeOffsetId::ActorsForGc, path)],
             Self::PlayerController {
                 game_instance,
                 local_players,
@@ -867,6 +873,9 @@ impl RuntimeTargetRecipe {
         match (target, self) {
             (RuntimeDiscoveryTargetId::ActorList, Self::ActorList { path }) => {
                 path.validate(RuntimeOffsetId::ActorsArray, build)?;
+            }
+            (RuntimeDiscoveryTargetId::ActorGcList, Self::ActorGcList { path }) => {
+                path.validate(RuntimeOffsetId::ActorsForGc, build)?;
             }
             (
                 RuntimeDiscoveryTargetId::PlayerController,
@@ -1078,6 +1087,44 @@ impl RuntimePathRecipe {
                     anyhow::bail!("LocalPlayers value and detached array geometry disagree");
                 }
             }
+            (
+                RuntimeOffsetId::ActorsForGc,
+                RuntimeDiscoveryValue::ArrayField {
+                    field_offset,
+                    data_member_offset,
+                    count_member_offset,
+                    capacity_member_offset,
+                },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::Level,
+                    RuntimePathRole::ActorGcArray,
+                    *field_offset,
+                    Some(RuntimeTransitionKind::Array),
+                ) {
+                    anyhow::bail!(
+                        "ActorsForGC value does not agree with its inline Level array edge"
+                    );
+                }
+                let Some(array) = &self.array else {
+                    anyhow::bail!("ActorsForGC value is missing detached array geometry");
+                };
+                if array.owner != RuntimeArrayOwner::UObject
+                    || (
+                        array.field_offset,
+                        array.data_member_offset,
+                        array.count_member_offset,
+                        array.capacity_member_offset,
+                    ) != (
+                        *field_offset,
+                        *data_member_offset,
+                        *count_member_offset,
+                        *capacity_member_offset,
+                    )
+                {
+                    anyhow::bail!("ActorsForGC value and detached Level array geometry disagree");
+                }
+            }
             (RuntimeOffsetId::GameInstance, RuntimeDiscoveryValue::MemberOffset { offset }) => {
                 if !has_edge(
                     RuntimePathRole::World,
@@ -1281,6 +1328,32 @@ impl RuntimePathRecipe {
                 Some(RuntimeArrayGeometry {
                     owner: RuntimeArrayOwner::NativeContainer,
                     field_offset: *array_field_offset,
+                    data_member_offset: *data_member_offset,
+                    count_member_offset: *count_member_offset,
+                    capacity_member_offset: *capacity_member_offset,
+                    data_recipe: RuntimePointerRecipe::Raw,
+                    element_recipe: RuntimePointerRecipe::Raw,
+                }),
+            ),
+            (
+                RuntimeOffsetId::ActorsForGc,
+                RuntimeDiscoveryValue::ArrayField {
+                    field_offset,
+                    data_member_offset,
+                    count_member_offset,
+                    capacity_member_offset,
+                },
+            ) => (
+                vec![RuntimePathEdge {
+                    source: Level,
+                    destination: ActorGcArray,
+                    location: MemberOffset(*field_offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Array,
+                }],
+                Some(RuntimeArrayGeometry {
+                    owner: RuntimeArrayOwner::UObject,
+                    field_offset: *field_offset,
                     data_member_offset: *data_member_offset,
                     count_member_offset: *count_member_offset,
                     capacity_member_offset: *capacity_member_offset,
@@ -2033,7 +2106,10 @@ impl RuntimeDiscoveryRecord {
                 (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => {
                     validate_rva("GWorld storage", *rva, &self.build)?;
                 }
-                (RuntimeOffsetId::LocalPlayers, RuntimeDiscoveryValue::ArrayField { .. })
+                (
+                    RuntimeOffsetId::LocalPlayers | RuntimeOffsetId::ActorsForGc,
+                    RuntimeDiscoveryValue::ArrayField { .. },
+                )
                 | (
                     RuntimeOffsetId::ComponentToWorld | RuntimeOffsetId::RootComponentTranslation,
                     RuntimeDiscoveryValue::TransformField { .. },
@@ -3034,6 +3110,11 @@ impl SdkSnapshot {
                 index.display()
             );
         }
+        if schema_version == 13 {
+            anyhow::bail!(
+                "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target and cannot be promoted; recapture with the current Dumper before offline generation"
+            );
+        }
         if schema_version != u64::from(SDK_INDEX_SCHEMA_VERSION) {
             anyhow::bail!(
                 "unsupported SDK index schema {} (expected {})",
@@ -3082,6 +3163,11 @@ impl SdkSnapshot {
         if self.schema_version == 12 {
             anyhow::bail!(
                 "SDK index schema 12 predates the required authority_model discriminator; it cannot be promoted and a new capture is required"
+            );
+        }
+        if self.schema_version == 13 {
+            anyhow::bail!(
+                "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target; it cannot be promoted and a new capture is required"
             );
         }
         if self.schema_version != SDK_INDEX_SCHEMA_VERSION {
@@ -3156,6 +3242,30 @@ impl SdkSnapshot {
                 }
             }
             discovery.validate(&self.provenance)?;
+            if let (
+                RuntimeOffsetId::ActorsForGc,
+                Some(RuntimeDiscoveryValue::ArrayField { field_offset, .. }),
+            ) = (discovery.id, discovery.outcome.value())
+            {
+                let level = self
+                    .aggregate(&AggregateIdentity {
+                        package: "Engine".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "Level".into(),
+                    })
+                    .context("ActorsForGC discovery requires the exact Engine.Level aggregate")?;
+                let reflected_end = level
+                    .size
+                    .checked_add(7)
+                    .map(|size| size & !7)
+                    .context("Engine.Level reflected PropertiesSize alignment overflowed")?;
+                if *field_offset < reflected_end || *field_offset % 8 != 0 {
+                    anyhow::bail!(
+                        "ActorsForGC field offset 0x{field_offset:X} is not an aligned native-tail field at or beyond Engine.Level reflected PropertiesSize 0x{:X}",
+                        level.size
+                    );
+                }
+            }
             runtime_ids.insert(discovery.id);
         }
         self.runtime_request.validate()?;
@@ -4915,7 +5025,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_thirteen_round_trips_both_closed_authority_variants() {
+    fn schema_fourteen_round_trips_both_closed_authority_variants() {
         let semantic = fixture();
         let semantic_json = serde_json::to_value(&semantic).unwrap();
         assert_eq!(
@@ -4939,7 +5049,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_thirteen_rejects_missing_unknown_and_schema_twelve_authority() {
+    fn schema_fourteen_rejects_missing_unknown_and_legacy_authority() {
         let snapshot = fixture();
         let mut document = serde_json::to_value(&snapshot).unwrap();
         document.as_object_mut().unwrap().remove("authority_model");
@@ -4955,13 +5065,20 @@ mod tests {
         let error = SdkSnapshot::load(&unknown).unwrap_err().to_string();
         assert!(error.contains("future_authority"), "{error}");
 
+        document["schema_version"] = serde_json::json!(13);
+        let schema_thirteen =
+            write_temp("schema_thirteen", &serde_json::to_vec(&document).unwrap());
+        let error = SdkSnapshot::load(&schema_thirteen).unwrap_err().to_string();
+        assert!(error.contains("ActorsForGC"), "{error}");
+        assert!(error.contains("recapture"), "{error}");
+
         document["schema_version"] = serde_json::json!(12);
         document.as_object_mut().unwrap().remove("authority_model");
         let legacy = write_temp("schema_twelve", &serde_json::to_vec(&document).unwrap());
         let error = SdkSnapshot::load(&legacy).unwrap_err().to_string();
         assert!(error.contains("schema 12"), "{error}");
         assert!(error.contains("recapture"), "{error}");
-        for path in [path, unknown, legacy] {
+        for path in [path, unknown, schema_thirteen, legacy] {
             let _ = std::fs::remove_file(path);
         }
     }

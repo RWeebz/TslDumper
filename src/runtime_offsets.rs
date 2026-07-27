@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_RUNTIME_ARRAY_ELEMENTS: u32 = 1_048_576;
 const MAX_RUNTIME_AGGREGATE_SIZE: u32 = 65_536;
+const MAX_NATIVE_LEVEL_TAIL_SCAN_BYTES: u32 = 0x40;
 const MAX_COMPONENT_TRANSFORM_SAMPLES: usize = 4_096;
 const MAX_COMPONENT_VELOCITY_SAMPLES: usize = 4_096;
 const MAX_ROOT_COMPONENT_STORAGE_SIZE: u32 = 64;
@@ -936,6 +937,620 @@ pub fn discover_actor_array_from_world(
             reindex_debug_candidates(&mut all_debug_candidates);
             all_debug_candidates
         },
+    }
+}
+
+/// Discovers the Level-owned native actor array that begins after the reflected
+/// `UStruct.PropertiesSize` span. The accepted primary Actor List is an explicit
+/// prerequisite: it supplies the already validated World-to-Level edge and a
+/// same-invocation Actor cohort for independent overlap evidence.
+pub fn discover_actor_gc_array_from_world(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    world_address: u64,
+    primary: &ActorArrayDiscovery,
+) -> ActorArrayDiscovery {
+    if primary.record.id != RuntimeOffsetId::ActorsArray
+        || primary.record.outcome.value().is_none()
+        || primary.actor_addresses.is_empty()
+    {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "ActorsForGC discovery requires one accepted primary Actor List cohort"
+                    .into(),
+            },
+        );
+    }
+    let Some(primary_path) = primary.record.path.as_ref() else {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic:
+                    "ActorsForGC discovery requires the primary Actor List World-to-Level recipe"
+                        .into(),
+            },
+        );
+    };
+    let Some(world_to_level) = primary_path.edges.iter().find(|edge| {
+        edge.source == RuntimePathRole::World
+            && edge.destination == RuntimePathRole::Level
+            && matches!(edge.location, RuntimePathLocation::MemberOffset(_))
+    }) else {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic:
+                    "ActorsForGC discovery could not recover the accepted World-to-Level edge"
+                        .into(),
+            },
+        );
+    };
+    let RuntimePathLocation::MemberOffset(level_offset) = world_to_level.location else {
+        unreachable!("filtered World-to-Level edge has a member offset");
+    };
+    let Some(level_storage) = world_address.checked_add(u64::from(level_offset)) else {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::ReadFailed {
+                diagnostic: "ActorsForGC World-to-Level member address overflowed".into(),
+            },
+        );
+    };
+    let level_raw = match read_exact(
+        memory,
+        level_storage,
+        8,
+        "ActorsForGC World-to-Level pointer",
+    ) {
+        Ok(bytes) => read_u64(&bytes, 0),
+        Err(diagnostic) => {
+            return unresolved_actor_gc_array_discovery(
+                snapshot,
+                DiscoveryOutcome::ReadFailed { diagnostic },
+            );
+        }
+    };
+    let level_address = decode_pointer(world_to_level.pointer_recipe, decrypt, level_raw);
+    let level_classes = match captured_class_addresses(snapshot, objects, "Engine", "Level") {
+        Ok(classes) => classes,
+        Err(error) => {
+            return unresolved_actor_gc_array_discovery(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!("derive exact captured ULevel class identities: {error:#}"),
+                },
+            );
+        }
+    };
+    if !is_exact_instance(objects, level_address, &level_classes)
+        || !retained_outer_chain_is_acyclic(objects, level_address)
+    {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Missing {
+                diagnostic:
+                    "the accepted World-to-Level recipe no longer resolves to an exact retained ULevel"
+                        .into(),
+            },
+        );
+    }
+    let Some(level_aggregate) = snapshot.aggregate(&AggregateIdentity {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: "Level".into(),
+    }) else {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "SDK Snapshot does not contain the exact Engine.Level aggregate".into(),
+            },
+        );
+    };
+    if level_aggregate.size < 8 || level_aggregate.size > MAX_RUNTIME_AGGREGATE_SIZE {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: format!(
+                    "Engine.Level reflected PropertiesSize 0x{:X} is outside the runtime aggregate bound",
+                    level_aggregate.size
+                ),
+            },
+        );
+    }
+    let tail_start = align_up(level_aggregate.size, 8);
+    let Some(tail_end) = tail_start.checked_add(MAX_NATIVE_LEVEL_TAIL_SCAN_BYTES) else {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "Engine.Level native-tail candidate window overflowed".into(),
+            },
+        );
+    };
+    let actor_classes = match captured_class_addresses(snapshot, objects, "Engine", "Actor") {
+        Ok(classes) => classes,
+        Err(error) => {
+            return unresolved_actor_gc_array_discovery(
+                snapshot,
+                DiscoveryOutcome::Unsupported {
+                    diagnostic: format!("derive exact captured Actor class identities: {error:#}"),
+                },
+            );
+        }
+    };
+
+    discover_level_native_tail_actor_array(
+        memory,
+        decrypt,
+        objects,
+        &actor_classes,
+        &primary.actor_addresses,
+        snapshot,
+        level_address,
+        level_raw,
+        world_to_level,
+        CandidateWindow {
+            start: tail_start,
+            end_exclusive: tail_end,
+            alignment: 8,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_level_native_tail_actor_array(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    actor_class_addresses: &BTreeSet<u64>,
+    primary_actor_addresses: &[u64],
+    snapshot: &SdkSnapshot,
+    level_address: u64,
+    level_raw: u64,
+    world_to_level: &RuntimePathEdge,
+    window: CandidateWindow,
+) -> ActorArrayDiscovery {
+    let primary_actors = primary_actor_addresses
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut examined = 0u32;
+    let mut viable = BTreeSet::<ActorArrayCandidate>::new();
+    let mut debug_candidates = Vec::new();
+    let mut readable_headers = 0u32;
+    let mut unreadable_headers = 0u32;
+    let mut read_failure = None;
+    let window_supported = window.start < window.end_exclusive
+        && window.alignment.is_power_of_two()
+        && window.alignment >= 8
+        && window.end_exclusive - window.start >= 16;
+
+    if window_supported && !actor_class_addresses.is_empty() && !primary_actors.is_empty() {
+        let first_offset = align_up(window.start, window.alignment);
+        let last_start_exclusive = window.end_exclusive.saturating_sub(16).saturating_add(1);
+        for field_offset in (first_offset..last_start_exclusive).step_by(window.alignment as usize)
+        {
+            let Some(header_address) = level_address.checked_add(u64::from(field_offset)) else {
+                read_failure = Some(format!(
+                    "ActorsForGC header address overflowed at Level member offset 0x{field_offset:X}"
+                ));
+                break;
+            };
+            let header = match read_candidate_exact(
+                memory,
+                header_address,
+                16,
+                &format!(
+                    "ActorsForGC native-tail header at Level member offset 0x{field_offset:X}"
+                ),
+            ) {
+                Ok(Some(header)) => {
+                    readable_headers = readable_headers.saturating_add(1);
+                    header
+                }
+                Ok(None) => {
+                    unreadable_headers = unreadable_headers.saturating_add(1);
+                    continue;
+                }
+                Err(error) => {
+                    read_failure = Some(error);
+                    break;
+                }
+            };
+            let raw_data = read_u64(&header, 0);
+            let count = read_u32(&header, 8);
+            let capacity = read_u32(&header, 12);
+            for (data_recipe, data) in pointer_decodings(decrypt, raw_data) {
+                if !is_canonical_user_address(data)
+                    || count == 0
+                    || count > capacity
+                    || capacity > MAX_RUNTIME_ARRAY_ELEMENTS
+                {
+                    let mut rejection_predicates = Vec::new();
+                    if !is_canonical_user_address(data) {
+                        rejection_predicates
+                            .push("array data did not decode to a canonical user address".into());
+                    }
+                    if count == 0 {
+                        rejection_predicates.push("array count is zero".into());
+                    }
+                    if count > capacity {
+                        rejection_predicates.push("array count exceeds capacity".into());
+                    }
+                    if capacity > MAX_RUNTIME_ARRAY_ELEMENTS {
+                        rejection_predicates
+                            .push("array capacity exceeds the runtime safety bound".into());
+                    }
+                    debug_candidates.push(DiscoveryDebugCandidate {
+                        discovery: DiscoveryReference::Runtime(RuntimeOffsetId::ActorsForGc),
+                        candidate_index: examined,
+                        storage_rva: None,
+                        steps: vec![DiscoveryDebugPointerStep {
+                            label: "ULevel native tail::ActorsForGC data".into(),
+                            member_offset: Some(field_offset),
+                            raw_values: vec![raw_data],
+                            raw_decoded_values: vec![raw_data],
+                            xe_decoded_values: vec![decrypt.decrypt_ptr(raw_data)],
+                            selected_recipe: Some(data_recipe),
+                            selected_values: vec![data],
+                        }],
+                        accepted: false,
+                        rejection_predicates,
+                    });
+                    examined = examined.saturating_add(1);
+                    continue;
+                }
+                let Some(byte_count) = (count as usize).checked_mul(8) else {
+                    continue;
+                };
+                let elements = match read_candidate_exact(
+                    memory,
+                    data,
+                    byte_count,
+                    &format!("ActorsForGC elements for Level native-tail field 0x{field_offset:X}"),
+                ) {
+                    Ok(Some(elements)) => elements,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        read_failure = Some(error);
+                        break;
+                    }
+                };
+                let raw_elements = elements
+                    .chunks_exact(8)
+                    .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("exact qword chunk")))
+                    .collect::<Vec<_>>();
+                for (element_recipe, pointers) in pointer_cohort_decodings(decrypt, &raw_elements) {
+                    let candidate_index = examined;
+                    examined = examined.saturating_add(1);
+                    let mut actors = Vec::new();
+                    let mut identities = BTreeSet::new();
+                    let mut null_count = 0u32;
+                    let mut valid = true;
+                    for pointer in pointers {
+                        if pointer == 0 {
+                            null_count = null_count.saturating_add(1);
+                            continue;
+                        }
+                        if !is_canonical_user_address(pointer)
+                            || objects.get(pointer).is_none_or(|object| {
+                                !actor_class_addresses.contains(&object.class_ptr)
+                                    || object.outer_ptr != level_address
+                            })
+                        {
+                            valid = false;
+                            break;
+                        }
+                        identities.insert(pointer);
+                        actors.push(pointer);
+                    }
+                    let non_null_count = u32::try_from(actors.len()).unwrap_or(u32::MAX);
+                    let overlap_count = identities.intersection(&primary_actors).count();
+                    let tombstones_are_bounded = null_count <= count.saturating_mul(3) / 4;
+                    let mut rejection_predicates = Vec::new();
+                    if !valid {
+                        rejection_predicates.push(
+                            "one or more non-null elements failed exact Actor identity or direct ULevel ownership"
+                                .into(),
+                        );
+                    }
+                    if non_null_count == 0 {
+                        rejection_predicates
+                            .push("array contains no non-null Actor element".into());
+                    }
+                    if !tombstones_are_bounded {
+                        rejection_predicates
+                            .push("array tombstones exceed the bounded three-quarter limit".into());
+                    }
+                    if overlap_count == 0 {
+                        rejection_predicates.push(
+                            "array has no exact Actor identity in common with the accepted primary Actor List cohort"
+                                .into(),
+                        );
+                    }
+                    debug_candidates.push(DiscoveryDebugCandidate {
+                        discovery: DiscoveryReference::Runtime(RuntimeOffsetId::ActorsForGc),
+                        candidate_index,
+                        storage_rva: None,
+                        steps: vec![
+                            DiscoveryDebugPointerStep {
+                                label: "ULevel native tail::ActorsForGC data".into(),
+                                member_offset: Some(field_offset),
+                                raw_values: vec![raw_data],
+                                raw_decoded_values: vec![raw_data],
+                                xe_decoded_values: vec![decrypt.decrypt_ptr(raw_data)],
+                                selected_recipe: Some(data_recipe),
+                                selected_values: vec![data],
+                            },
+                            DiscoveryDebugPointerStep {
+                                label: "ActorsForGC elements".into(),
+                                member_offset: None,
+                                raw_values: raw_elements.clone(),
+                                raw_decoded_values: raw_elements.clone(),
+                                xe_decoded_values: raw_elements
+                                    .iter()
+                                    .map(|value| decrypt.decrypt_ptr(*value))
+                                    .collect(),
+                                selected_recipe: Some(element_recipe),
+                                selected_values: actors.clone(),
+                            },
+                        ],
+                        accepted: false,
+                        rejection_predicates,
+                    });
+                    if valid && non_null_count > 0 && tombstones_are_bounded && overlap_count > 0 {
+                        viable.insert(ActorArrayCandidate {
+                            field_offset,
+                            data_member_offset: 0,
+                            data_recipe,
+                            count_member_offset: 8,
+                            capacity_member_offset: 12,
+                            element_recipe,
+                            count,
+                            actor_addresses: actors,
+                            non_null_count,
+                            null_count,
+                            duplicate_count: non_null_count.saturating_sub(
+                                u32::try_from(identities.len()).unwrap_or(u32::MAX),
+                            ),
+                        });
+                    }
+                }
+                if read_failure.is_some() {
+                    break;
+                }
+            }
+            if read_failure.is_some() {
+                break;
+            }
+        }
+    }
+
+    let viable_count = u32::try_from(viable.len()).unwrap_or(u32::MAX);
+    if read_failure.is_some() {
+        reject_actor_debug_candidates(
+            &mut debug_candidates,
+            "a later bounded native-tail read failure prevented complete candidate selection",
+        );
+    } else if viable.len() > 1 {
+        reject_actor_debug_candidates(
+            &mut debug_candidates,
+            "another complete ULevel native-tail Actor array candidate also survived",
+        );
+    } else if viable.len() == 1 {
+        for candidate in &mut debug_candidates {
+            if candidate.rejection_predicates.is_empty() {
+                candidate.accepted = true;
+            }
+        }
+    }
+
+    let selected = viable.first().filter(|_| viable.len() == 1).cloned();
+    let (outcome, accepted, validations) = if !window_supported {
+        (
+            DiscoveryOutcome::Unsupported {
+                diagnostic:
+                    "ActorsForGC native-tail window must contain at least one aligned 16-byte TArray header"
+                        .into(),
+            },
+            0,
+            Vec::new(),
+        )
+    } else if actor_class_addresses.is_empty() || primary_actors.is_empty() {
+        (
+            DiscoveryOutcome::Unsupported {
+                diagnostic:
+                    "ActorsForGC discovery requires exact Actor classes and an accepted primary Actor cohort"
+                        .into(),
+            },
+            0,
+            Vec::new(),
+        )
+    } else if let Some(diagnostic) = read_failure {
+        (DiscoveryOutcome::ReadFailed { diagnostic }, 0, Vec::new())
+    } else if viable.is_empty() && readable_headers == 0 && unreadable_headers > 0 {
+        (
+            DiscoveryOutcome::ReadFailed {
+                diagnostic: format!(
+                    "no ActorsForGC native-tail header was readable across {unreadable_headers} bounded reads"
+                ),
+            },
+            0,
+            Vec::new(),
+        )
+    } else if viable.is_empty() {
+        (
+            DiscoveryOutcome::Missing {
+                diagnostic: format!(
+                    "no bounded ULevel native-tail field formed a directly owned Actor TArray across {examined} candidates"
+                ),
+            },
+            0,
+            Vec::new(),
+        )
+    } else if viable.len() > 1 {
+        (
+            DiscoveryOutcome::Ambiguous {
+                diagnostic: format!(
+                    "{} bounded ULevel native-tail fields formed directly owned Actor TArrays; offset order cannot select ActorsForGC",
+                    viable.len()
+                ),
+            },
+            0,
+            Vec::new(),
+        )
+    } else {
+        let candidate = selected
+            .as_ref()
+            .expect("one selected ActorsForGC candidate");
+        let identities = candidate
+            .actor_addresses
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let overlap_count = identities.intersection(&primary_actors).count();
+        (
+            DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::ArrayField {
+                    field_offset: candidate.field_offset,
+                    data_member_offset: candidate.data_member_offset,
+                    count_member_offset: candidate.count_member_offset,
+                    capacity_member_offset: candidate.capacity_member_offset,
+                },
+            },
+            1,
+            vec![
+                ValidationEvidence {
+                    predicate: ValidationPredicate::CanonicalPointer,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: "selected ULevel native-tail TArray data decoded through one current-invocation pointer recipe to a canonical user address".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::BoundedCount,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: format!(
+                        "selected native-tail TArray count {} is positive, does not exceed capacity, and is within the runtime bound",
+                        candidate.count
+                    ),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::ExactClassMembership,
+                    sample_count: candidate.non_null_count,
+                    passed_count: candidate.non_null_count,
+                    detail: format!(
+                        "every non-null native-tail element is an exact retained Actor directly owned by the current ULevel; {} bounded tombstones and {} duplicates remain explicit",
+                        candidate.null_count, candidate.duplicate_count
+                    ),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::CrossCandidateConsistency,
+                    sample_count: u32::try_from(overlap_count).unwrap_or(u32::MAX),
+                    passed_count: u32::try_from(overlap_count).unwrap_or(u32::MAX),
+                    detail: format!(
+                        "{overlap_count} exact Actor identities overlap the independently accepted primary Actor List cohort; cohort equality was not used to rank candidates"
+                    ),
+                },
+            ],
+        )
+    };
+
+    let actor_addresses = selected
+        .as_ref()
+        .filter(|_| accepted == 1)
+        .map(|candidate| {
+            candidate
+                .actor_addresses
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default();
+    let path = selected
+        .as_ref()
+        .filter(|_| accepted == 1)
+        .map(|candidate| RuntimePathRecipe {
+            edges: vec![
+                world_to_level.clone(),
+                RuntimePathEdge {
+                    source: RuntimePathRole::Level,
+                    destination: RuntimePathRole::ActorGcArray,
+                    location: RuntimePathLocation::MemberOffset(candidate.field_offset),
+                    pointer_recipe: candidate.data_recipe,
+                    transition: RuntimeTransitionKind::Array,
+                },
+            ],
+            array: Some(RuntimeArrayGeometry {
+                owner: RuntimeArrayOwner::UObject,
+                field_offset: candidate.field_offset,
+                data_member_offset: candidate.data_member_offset,
+                count_member_offset: candidate.count_member_offset,
+                capacity_member_offset: candidate.capacity_member_offset,
+                data_recipe: candidate.data_recipe,
+                element_recipe: candidate.element_recipe,
+            }),
+        });
+    for candidate in &mut debug_candidates {
+        candidate.steps.insert(
+            0,
+            DiscoveryDebugPointerStep {
+                label: "UWorld::ActorLevel".into(),
+                member_offset: Some(match world_to_level.location {
+                    RuntimePathLocation::MemberOffset(offset) => offset,
+                    RuntimePathLocation::ModuleRva(_) => 0,
+                }),
+                raw_values: vec![level_raw],
+                raw_decoded_values: vec![level_raw],
+                xe_decoded_values: vec![decrypt.decrypt_ptr(level_raw)],
+                selected_recipe: Some(world_to_level.pointer_recipe),
+                selected_values: vec![level_address],
+            },
+        );
+    }
+    reindex_debug_candidates(&mut debug_candidates);
+    ActorArrayDiscovery {
+        record: RuntimeDiscoveryRecord {
+            id: RuntimeOffsetId::ActorsForGc,
+            outcome,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined,
+                viable: viable_count,
+                accepted,
+            },
+            anchors: vec![
+                SemanticAnchor::ExactClassName {
+                    full_name: "/Script/Engine.Actor".into(),
+                },
+                SemanticAnchor::RuntimeOwnershipChain {
+                    description: "accepted World -> ActorLevel -> bounded post-PropertiesSize ULevel native-tail TArray of directly owned Actors".into(),
+                },
+                SemanticAnchor::RuntimeValueInvariant {
+                    description: format!(
+                        "candidate offsets were derived only from aligned Engine.Level PropertiesSize 0x{:X} plus a source-owned 0x{:X}-byte native-tail safety window",
+                        window.start, MAX_NATIVE_LEVEL_TAIL_SCAN_BYTES
+                    ),
+                },
+            ],
+            validations,
+            dependencies: [RuntimeOffsetId::GWorld, RuntimeOffsetId::ActorsArray]
+                .into_iter()
+                .map(|id| DiscoveryDependency {
+                    discovery: DiscoveryReference::Runtime(id),
+                    build: snapshot.provenance.build.clone(),
+                    capture_id: snapshot.provenance.capture_id.clone(),
+                })
+                .collect(),
+            path,
+        },
+        actor_addresses,
+        debug_candidates,
     }
 }
 
@@ -4227,6 +4842,33 @@ fn unresolved_actor_array_discovery(
     }
 }
 
+fn unresolved_actor_gc_array_discovery(
+    snapshot: &SdkSnapshot,
+    outcome: DiscoveryOutcome<RuntimeDiscoveryValue>,
+) -> ActorArrayDiscovery {
+    ActorArrayDiscovery {
+        record: RuntimeDiscoveryRecord {
+            id: RuntimeOffsetId::ActorsForGc,
+            outcome,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            accounting: CandidateAccounting {
+                examined: 0,
+                viable: 0,
+                accepted: 0,
+            },
+            anchors: vec![SemanticAnchor::ExactClassName {
+                full_name: "/Script/Engine.Actor".into(),
+            }],
+            validations: Vec::new(),
+            dependencies: Vec::new(),
+            path: None,
+        },
+        actor_addresses: Vec::new(),
+        debug_candidates: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 pub fn discover_actor_array(
     memory: &impl MemoryReader,
@@ -6239,6 +6881,180 @@ mod tests {
             RuntimeArrayOwner::NativeContainer
         );
         assert_eq!(discovery.record.dependencies.len(), 3);
+    }
+
+    #[test]
+    fn actor_gc_array_discovers_a_relocated_inline_native_tail_after_properties_size() {
+        let package = object(0x1_0000, 0, "/Script/Engine");
+        let class_object = |addr, name| ObjectInfo {
+            outer_ptr: package.addr,
+            ..object(addr, 0, name)
+        };
+        let world_class = class_object(0x1_1000, "World");
+        let level_class = class_object(0x1_2000, "Level");
+        let actor_class = class_object(0x1_3000, "Actor");
+        let derived_actor_class = class_object(0x1_4000, "FixtureActor");
+        let world_settings_class = class_object(0x1_5000, "WorldSettings");
+        let world = object(0x2_0000, world_class.addr, "FixtureWorld");
+        let level = object(0x2_1000, level_class.addr, "FixtureLevel");
+        let world_settings = object_with_outer(
+            0x2_2000,
+            world_settings_class.addr,
+            "WorldSettings",
+            level.addr,
+        );
+        let actor = object_with_outer(0x2_3000, derived_actor_class.addr, "ActorB", level.addr);
+        let objects = ObjectSnapshot::from_objects(vec![
+            package,
+            world_class,
+            level_class,
+            actor_class,
+            derived_actor_class,
+            world_settings_class,
+            world.clone(),
+            level.clone(),
+            world_settings.clone(),
+            actor.clone(),
+        ]);
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
+            provenance: SdkProvenance { build, capture_id },
+            declaration_relationships: Vec::new(),
+            packages: BTreeMap::from([(
+                "Engine".into(),
+                SdkPackage {
+                    classes: vec![
+                        aggregate(
+                            "World",
+                            "UWorld",
+                            None,
+                            0x20,
+                            0x80,
+                            vec![property("CurrentLevel", 0x28)],
+                        ),
+                        aggregate("Level", "ULevel", None, 0x20, 0x2F0, Vec::new()),
+                        aggregate("Actor", "AActor", None, 0x20, 0x80, Vec::new()),
+                        aggregate(
+                            "WorldSettings",
+                            "AWorldSettings",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                        aggregate(
+                            "FixtureActor",
+                            "AFixtureActor",
+                            Some("AActor"),
+                            0x80,
+                            0x90,
+                            Vec::new(),
+                        ),
+                    ],
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                },
+            )]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+            runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
+            runtime_target_outcomes: Vec::new(),
+        };
+
+        let native_container = 0x3_8000;
+        let primary_data = 0x4_0000;
+        let gc_data = 0x4_1000;
+        let mut memory = FakeMemory::new();
+        memory.write_u64(world.addr + 0x28, level.addr);
+        memory.write(level.addr + 0x20, &[0; 0x310]);
+        memory.write_u64(level.addr + 0x160, native_container);
+        memory.write(native_container, &[0; 16]);
+        memory.write_u64(native_container, primary_data);
+        memory.write_u32(native_container + 8, 2);
+        memory.write_u32(native_container + 0xC, 2);
+        memory.write_u64(primary_data, world_settings.addr);
+        memory.write_u64(primary_data + 8, actor.addr);
+        memory.write_u64(level.addr + 0x2F8, gc_data);
+        memory.write_u32(level.addr + 0x300, 2);
+        memory.write_u32(level.addr + 0x304, 2);
+        memory.write_u64(gc_data, world_settings.addr);
+        memory.write_u64(gc_data + 8, actor.addr);
+
+        let primary = discover_actor_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+        );
+        assert_eq!(
+            primary.record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                level_to_container_offset: 0x160,
+                array_field_offset: 0,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+
+        let discovery = discover_actor_gc_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+            &primary,
+        );
+
+        assert_eq!(discovery.record.id, RuntimeOffsetId::ActorsForGc);
+        assert_eq!(
+            discovery.record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x2F8,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            })
+        );
+        assert_eq!(
+            discovery.actor_addresses,
+            vec![world_settings.addr, actor.addr]
+        );
+        let path = discovery.record.path.as_ref().unwrap();
+        assert_eq!(path.edges.len(), 2);
+        assert_eq!(path.edges[0].destination, RuntimePathRole::Level);
+        assert_eq!(path.edges[1].source, RuntimePathRole::Level);
+        assert_eq!(path.edges[1].destination, RuntimePathRole::ActorGcArray);
+        assert_eq!(path.edges[1].transition, RuntimeTransitionKind::Array);
+        assert_eq!(
+            path.array.as_ref().unwrap().owner,
+            RuntimeArrayOwner::UObject
+        );
+        assert!(discovery.record.dependencies.iter().any(|dependency| {
+            dependency.discovery == DiscoveryReference::Runtime(RuntimeOffsetId::ActorsArray)
+        }));
+
+        memory.write_u64(level.addr + 0x308, gc_data);
+        memory.write_u32(level.addr + 0x310, 2);
+        memory.write_u32(level.addr + 0x314, 2);
+        let ambiguous = discover_actor_gc_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+            &primary,
+        );
+        assert!(matches!(
+            ambiguous.record.outcome,
+            DiscoveryOutcome::Ambiguous { .. }
+        ));
+        assert_eq!(ambiguous.record.accounting.viable, 2);
+        assert_eq!(ambiguous.record.accounting.accepted, 0);
+        assert!(ambiguous.actor_addresses.is_empty());
     }
 
     #[test]

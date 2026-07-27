@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeDiscoveryTargetId {
     ActorList,
+    ActorGcList,
     PlayerController,
     LocalPawn,
     CameraManager,
@@ -22,8 +23,9 @@ pub enum RuntimeDiscoveryTargetId {
 }
 
 impl RuntimeDiscoveryTargetId {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ActorList,
+        Self::ActorGcList,
         Self::PlayerController,
         Self::LocalPawn,
         Self::CameraManager,
@@ -33,6 +35,7 @@ impl RuntimeDiscoveryTargetId {
     pub fn label(self) -> &'static str {
         match self {
             Self::ActorList => "Actor List",
+            Self::ActorGcList => "Actor GC List",
             Self::PlayerController => "Player Controller",
             Self::LocalPawn => "Local Pawn",
             Self::CameraManager => "Camera Manager",
@@ -42,6 +45,7 @@ impl RuntimeDiscoveryTargetId {
 
     pub fn direct_dependencies(self) -> &'static [Self] {
         match self {
+            Self::ActorGcList => &[Self::ActorList],
             Self::LocalPawn | Self::CameraManager => &[Self::PlayerController],
             Self::RootComponent => &[Self::ActorList],
             Self::ActorList | Self::PlayerController => &[],
@@ -51,6 +55,7 @@ impl RuntimeDiscoveryTargetId {
     pub fn canonical_aliases(self) -> &'static [&'static str] {
         match self {
             Self::ActorList => &["CURRENT_LEVEL", "ACTOR_CONTAINER", "ACTORS_ARRAY"],
+            Self::ActorGcList => &["ACTORS_FOR_GC"],
             Self::PlayerController => &["GAME_INSTANCE", "LOCAL_PLAYERS", "PLAYER_CONTROLLER"],
             Self::LocalPawn => &["LOCAL_PAWN", "CONTROLLER_PAWN"],
             Self::CameraManager => &["PLAYER_CAMERA_MANAGER"],
@@ -61,6 +66,7 @@ impl RuntimeDiscoveryTargetId {
     pub fn recipe_symbol(self) -> &'static str {
         match self {
             Self::ActorList => "ACTOR_LIST_RECIPE",
+            Self::ActorGcList => "ACTOR_GC_LIST_RECIPE",
             Self::PlayerController => "PLAYER_CONTROLLER_RECIPE",
             Self::LocalPawn => "LOCAL_PAWN_RECIPE",
             Self::CameraManager => "CAMERA_MANAGER_RECIPE",
@@ -71,6 +77,7 @@ impl RuntimeDiscoveryTargetId {
     pub fn required_discoveries(self) -> &'static [RuntimeOffsetId] {
         match self {
             Self::ActorList => &[RuntimeOffsetId::ActorsArray],
+            Self::ActorGcList => &[RuntimeOffsetId::ActorsForGc],
             Self::PlayerController => &[
                 RuntimeOffsetId::GameInstance,
                 RuntimeOffsetId::LocalPlayers,
@@ -360,6 +367,40 @@ mod tests {
             ]
             .into_iter()
             .collect()
+        );
+        request.validate().unwrap();
+    }
+
+    #[test]
+    fn actor_gc_list_is_a_distinct_target_with_actor_list_as_its_prerequisite() {
+        let request = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::ActorGcList]
+                .into_iter()
+                .collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            request.expanded_targets,
+            [
+                RuntimeDiscoveryTargetId::ActorList,
+                RuntimeDiscoveryTargetId::ActorGcList,
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ActorGcList.canonical_aliases(),
+            ["ACTORS_FOR_GC"]
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ActorGcList.recipe_symbol(),
+            "ACTOR_GC_LIST_RECIPE"
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ActorGcList.required_discoveries(),
+            [RuntimeOffsetId::ActorsForGc]
         );
         request.validate().unwrap();
     }

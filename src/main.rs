@@ -75,7 +75,7 @@ enum Commands {
     /// Initialize or inspect the closed Pattern Catalog input
     #[command(name = "pattern-catalog")]
     PatternCatalog(PatternCatalogArgs),
-    /// Browse schema-13 semantic or pinned SDK indexes and curate allowed offsets
+    /// Browse schema-14 semantic or pinned SDK indexes and curate allowed offsets
     #[command(name = "offset-generator")]
     OffsetGenerator(OffsetGeneratorArgs),
 }
@@ -203,7 +203,7 @@ struct PatternCatalogInitArgs {
 
 #[derive(Args, Debug, Clone)]
 struct OffsetGeneratorArgs {
-    /// Existing schema-13 SDK index (pinned indexes require a sibling canonical overlay)
+    /// Existing schema-14 SDK index (pinned indexes require a sibling canonical overlay)
     #[arg(long, default_value = "output/sdk-index.json")]
     index: PathBuf,
     /// Rolling offset selection manifest
@@ -536,7 +536,7 @@ fn run_selected_semantic_workflow(
             if !interactive_terminal() {
                 if !manifest_existed {
                     anyhow::bail!(
-                        "Runtime Discovery Target review requires a terminal or an existing schema-6 manifest; SDK and base index were preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
+                        "Runtime Discovery Target review requires a terminal or an existing schema-7 manifest; SDK and base index were preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
                         pattern_catalog.display(),
                         selections_path.display(),
                         output.display()
@@ -584,10 +584,12 @@ fn run_selected_semantic_workflow(
         &manifest,
         &selected_rust_path,
     )?;
+    let runtime_sdk = selected_publication::runtime_sdk_path_for(&selected_rust_path);
     tracing::info!(
         rust = %selected_rust_path.display(),
         provenance = %provenance.display(),
         report = %report.display(),
+        runtime_sdk = %runtime_sdk.display(),
         runtime_reattached = capture.runtime_reattached,
         "Published the caller-selected Offset Catalog separately from the fixed Core Offset Catalog"
     );
@@ -638,10 +640,12 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
         let manifest = offset_generator::load_or_new_manifest(&selections)?;
         let (provenance_path, report_path) =
             selected_publication::generate_artifacts(&index, &manifest, &output)?;
+        let runtime_sdk_path = selected_publication::runtime_sdk_path_for(&output);
         tracing::info!(
             path = %output.display(),
             provenance = %provenance_path.display(),
             report = %report_path.display(),
+            runtime_sdk = %runtime_sdk_path.display(),
             "Generated the selected Offset Catalog from detached accepted evidence"
         );
         return Ok(());
@@ -1250,13 +1254,13 @@ mod tests {
     }
 
     #[test]
-    fn offset_generator_help_explains_schema_thirteen_pinned_companion_and_authority_gate() {
+    fn offset_generator_help_explains_schema_fourteen_pinned_companion_and_authority_gate() {
         let mut command = Cli::command();
         let offset_generator = command
             .find_subcommand_mut("offset-generator")
             .expect("offset-generator command");
         let help = offset_generator.render_long_help().to_string();
-        assert!(help.contains("schema-13 semantic or pinned SDK indexes"));
+        assert!(help.contains("schema-14 semantic or pinned SDK indexes"));
         assert!(help.contains("pinned indexes require a sibling canonical overlay"));
         assert!(help.contains("selectors supported by the index authority"));
     }

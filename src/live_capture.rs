@@ -577,6 +577,33 @@ where
                 .runtime_discoveries
                 .push(discovery.record.clone());
         }
+        if self
+            .handoff
+            .request
+            .should_run(RuntimeOffsetId::ActorsForGc)
+        {
+            if let Some(primary) = &actor_array {
+                let discovery = crate::runtime_offsets::discover_actor_gc_array_from_world(
+                    self.memory,
+                    &decrypt,
+                    &self.handoff.objects,
+                    &self.snapshot,
+                    discovered_gworld.world_address,
+                    primary,
+                );
+                debug_candidates.extend(discovery.debug_candidates.iter().cloned());
+                self.snapshot.runtime_discoveries.push(discovery.record);
+            } else {
+                self.snapshot.runtime_discoveries.push(
+                    crate::capture_profile::unsupported_optional_record(
+                        RuntimeOffsetId::ActorsForGc,
+                        self.snapshot.provenance.build.clone(),
+                        self.snapshot.provenance.capture_id.clone(),
+                        "blocked by unresolved Actor List target prerequisite",
+                    ),
+                );
+            }
+        }
 
         let ownership = self
             .handoff
@@ -801,6 +828,7 @@ where
 fn requested_runtime_ids(request: &CaptureRequest) -> Vec<RuntimeOffsetId> {
     [
         RuntimeOffsetId::ActorsArray,
+        RuntimeOffsetId::ActorsForGc,
         RuntimeOffsetId::GameInstance,
         RuntimeOffsetId::LocalPlayers,
         RuntimeOffsetId::PlayerController,
@@ -931,6 +959,9 @@ fn build_target_outcome(
         Some(match target {
             RuntimeDiscoveryTargetId::ActorList => RuntimeTargetRecipe::ActorList {
                 path: path(RuntimeOffsetId::ActorsArray),
+            },
+            RuntimeDiscoveryTargetId::ActorGcList => RuntimeTargetRecipe::ActorGcList {
+                path: path(RuntimeOffsetId::ActorsForGc),
             },
             RuntimeDiscoveryTargetId::PlayerController => RuntimeTargetRecipe::PlayerController {
                 game_instance: path(RuntimeOffsetId::GameInstance),
@@ -1172,6 +1203,11 @@ fn bind_runtime_dependencies(snapshot: &mut crate::sdk_snapshot::SdkSnapshot) {
             RuntimeOffsetId::GWorld => Vec::new(),
             RuntimeOffsetId::ActorsArray => vec![
                 DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+                DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
+            ],
+            RuntimeOffsetId::ActorsForGc => vec![
+                DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
+                DiscoveryReference::Runtime(RuntimeOffsetId::ActorsArray),
                 DiscoveryReference::Bootstrap(BootstrapDiscoveryId::ReflectionLayout),
             ],
             RuntimeOffsetId::GameInstance => vec![

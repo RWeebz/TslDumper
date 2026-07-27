@@ -861,8 +861,9 @@ impl TuiState {
         self.dirty = false;
         self.refresh_resolutions();
         self.message = format!(
-            "saved manifest and generated {}",
-            self.output_path.display()
+            "saved manifest and generated {} plus {}",
+            self.output_path.display(),
+            crate::selected_publication::runtime_sdk_path_for(&self.output_path).display()
         );
         Ok(())
     }

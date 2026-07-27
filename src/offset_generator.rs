@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 6;
+pub const SELECTION_SCHEMA_VERSION: u32 = 7;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
 const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
@@ -34,6 +34,7 @@ const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
     "ACTORS_ARRAY_DATA",
     "ACTORS_ARRAY_COUNT",
     "ACTORS_ARRAY_CAPACITY",
+    "ACTORS_FOR_GC",
     "GAME_INSTANCE",
     "LOCAL_PLAYERS",
     "LOCAL_PLAYER",
@@ -403,12 +404,12 @@ pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
         .and_then(|value| u32::try_from(value).ok());
     if schema_version == Some(4) {
         anyhow::bail!(
-            "selection manifest schema 4 predates Runtime Discovery Targets and the Selected Offset Layout; rebuild and save a schema-6 manifest instead of silently inserting publication intent"
+            "selection manifest schema 4 predates Runtime Discovery Targets and the Selected Offset Layout; rebuild and save a schema-7 manifest instead of silently inserting publication intent"
         );
     }
     if schema_version == Some(5) {
         anyhow::bail!(
-            "selection manifest schema 5 has no Selected Offset Layout; open it in the interactive TUI for explicit schema-6 grouping review"
+            "selection manifest schema 5 has no Selected Offset Layout; open it in the interactive TUI for explicit schema-7 grouping review"
         );
     }
     let manifest: SelectionManifest = toml::from_str(&contents)
@@ -430,6 +431,17 @@ pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestRe
         .ok()
         .and_then(|value| value.get("schema_version")?.as_integer())
         .and_then(|value| u32::try_from(value).ok());
+    if schema_version == Some(6) {
+        let mut manifest: SelectionManifest = toml::from_str(&contents)
+            .with_context(|| format!("parse schema-6 selection manifest {}", path.display()))?;
+        manifest.schema_version = SELECTION_SCHEMA_VERSION;
+        manifest.reconcile_layout()?;
+        validate_manifest(&manifest)?;
+        return Ok(ManifestReviewLoad {
+            manifest,
+            migrated_from_schema: Some(6),
+        });
+    }
     if schema_version != Some(5) {
         return Ok(ManifestReviewLoad {
             manifest: load_manifest(path)?,
@@ -1641,7 +1653,7 @@ mod tests {
 
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 6);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 7);
         for legacy in [
             "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
             "last_generated_sdk={game_version='old'}",
@@ -1657,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_six_manifest_round_trips_closed_targets_layout_and_compatibility() {
+    fn schema_seven_manifest_round_trips_closed_targets_layout_and_compatibility() {
         let manifest = reviewed_manifest(SelectionManifest {
             runtime_targets: [
                 crate::runtime_selection::RuntimeDiscoveryTargetId::LocalPawn,
@@ -1686,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_six_save_only_round_trips_layout_review_errors() {
+    fn schema_seven_save_only_round_trips_layout_review_errors() {
         let root = std::env::temp_dir().join(format!(
             "offset_manifest_review_{}_{}",
             std::process::id(),
@@ -1776,6 +1788,36 @@ mod tests {
         assert!(unassigned.items.contains(&"LOCAL_PAWN".into()));
         validate_manifest(&review.manifest).unwrap();
         assert!(validate_manifest_for_generation(&review.manifest).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schema_six_manifest_migrates_only_through_explicit_review() {
+        let root = std::env::temp_dir().join(format!(
+            "offset_manifest_schema6_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("selection.toml");
+        let legacy = reviewed_manifest(SelectionManifest {
+            schema_version: 6,
+            runtime_targets: [crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList]
+                .into_iter()
+                .collect(),
+            ..SelectionManifest::default()
+        });
+        std::fs::write(&path, toml::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        assert!(load_manifest(&path).is_err());
+        let review = load_or_new_manifest_for_review(&path).unwrap();
+        assert_eq!(review.migrated_from_schema, Some(6));
+        assert_eq!(review.manifest.schema_version, SELECTION_SCHEMA_VERSION);
+        assert_eq!(review.manifest.runtime_targets, legacy.runtime_targets);
+        validate_manifest(&review.manifest).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 

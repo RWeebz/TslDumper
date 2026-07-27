@@ -2180,7 +2180,10 @@ module_image_size = 2
             std::fs::write(stage.join("canonical-name-overlay.json"), b"{}")?;
             std::fs::write(
                 stage.join("sdk-index.json"),
-                br#"{"schema_version":13,"authority_model":{"kind":"future"}}"#,
+                format!(
+                    r#"{{"schema_version":{},"authority_model":{{"kind":"future"}}}}"#,
+                    crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION
+                ),
             )?;
             validate_staged_artifacts(stage, &result.capture.snapshot, false)
         })

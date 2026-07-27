@@ -195,6 +195,9 @@ impl CaptureRequest {
             RuntimeOffsetId::ActorsArray => self
                 .runtime_discovery
                 .includes(RuntimeDiscoveryTargetId::ActorList),
+            RuntimeOffsetId::ActorsForGc => self
+                .runtime_discovery
+                .includes(RuntimeDiscoveryTargetId::ActorGcList),
             RuntimeOffsetId::GameInstance
             | RuntimeOffsetId::LocalPlayers
             | RuntimeOffsetId::PlayerController => self

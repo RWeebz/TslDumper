@@ -3,8 +3,8 @@
 This document is the normative domain and production-authority guide for the
 Dumper workspace. ADRs record why the architecture changed; this document states
 the rules contributors must apply now. If historical documentation conflicts
-with this guide, follow ADR 0009 as scoped by ADRs 0014, 0021, and 0022 and this
-guide.
+with this guide, follow ADR 0009 as scoped by ADRs 0014, 0021, 0022, and 0023
+and this guide.
 
 ## Production authority models
 
@@ -18,7 +18,7 @@ Production has two explicit, non-fallback authority models:
    mapped state varies by invocation.
    It may supply the reviewed XeDecrypt, GNames, GObjects, UObject, and V3
    reflection recipes needed to emit C++ SDK headers, NamesDump, ObjectsDump,
-   and a schema-13 SDK index with a distinct pinned authority binding. It
+   and a schema-14 SDK index with a distinct pinned authority binding. It
    performs no Runtime Semantic Discovery and stops after transactional SDK
    publication. A later explicit detached Offset Generator session may consume
    the pinned index only for exact reflected-property workflows.
@@ -322,6 +322,28 @@ same array field and never represents element `[0]` or a singular pointer.
 
 _Avoid_: LocalPlayer offset, LocalPlayer field.
 
+### Actor GC List
+
+The optional Actor GC List target discovers an inline native `TArray` in the
+bounded `ULevel` tail beginning at aligned reflected `PropertiesSize`. It is
+distinct from the primary Actor Array reached through the native Actor
+Container. A numeric `ActorsForGC` offset is never supplied to or ranked by the
+detector.
+
+Acceptance requires exactly one readable bounded array whose non-null elements
+are exact retained Actor identities directly owned by the current Level and
+whose identities overlap the independently accepted primary Actor List. Two
+valid tail arrays are ambiguous even when one is nearer `PropertiesSize`, has a
+familiar offset, or more closely resembles the primary cohort.
+
+The selected publisher exposes the accepted field as `ACTORS_FOR_GC` and emits
+its complete typed recipe in a provenance-bound runtime SDK companion header.
+That header is separate from raw and canonical reflected SDK headers because a
+field at or beyond `PropertiesSize` is not a reflected `UProperty`.
+
+_Avoid_: reflected ActorsForGC property, primary Actors Array alias, known tail
+offset.
+
 ### Runtime Path Recipe
 
 A detached typed description of an accepted live traversal. It records each
@@ -372,7 +394,8 @@ array geometry, semantic roles, or live validation evidence.
 
 The Actor List target exposes the Level-to-container location as
 `ACTOR_CONTAINER` and reserves `ACTORS_ARRAY` for the array header inside that
-container. The two names are never aliases for the same edge.
+container. The Actor GC List target separately exposes `ACTORS_FOR_GC` for its
+accepted inline Level tail. The three names are never aliases for the same edge.
 
 _Avoid_: authoritative flat offset, path replacement.
 
@@ -397,8 +420,8 @@ _Avoid_: offset checklist, interactive live traversal.
 
 ### Runtime Discovery Target
 
-A consumer-selected terminal role such as Actor List, Local Pawn, Camera
-Manager, or Root Component. Selecting a target includes every prerequisite edge
+A consumer-selected terminal role such as Actor List, Actor GC List, Local Pawn,
+Camera Manager, or Root Component. Selecting a target includes every prerequisite edge
 needed to reach and validate that terminal; prerequisite offsets are not
 independent user choices.
 
@@ -938,7 +961,7 @@ the module interface.
 Build-pinned tests additionally cover the complete identity conjunction before
 memory reads, bounded locator cardinality/extraction, fixed corruption cases,
 one complete walk per registry, the reviewed V3 address-selected decoder,
-retained-only rendering, transactional publication of the schema-13 index and
+retained-only rendering, transactional publication of the schema-14 index and
 canonical companion set, the absence of semantic and post-SDK work, and
 byte-identical output across Memory Transports. Detached tests bind the sibling
 overlay, derive TUI capabilities from authority, preserve unsupported manifest
