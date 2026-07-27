@@ -943,8 +943,53 @@ pub fn discover_actor_array_from_world(
 /// Discovers the Level-owned native actor array that begins after the reflected
 /// `UStruct.PropertiesSize` span. The accepted primary Actor List is an explicit
 /// prerequisite: it supplies the already validated World-to-Level edge and a
-/// same-invocation Actor cohort for independent overlap evidence.
+/// same-invocation Actor cohort for comparison evidence that never ranks or
+/// selects the ActorsForGC candidate.
 pub fn discover_actor_gc_array_from_world(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    world_address: u64,
+    primary: &ActorArrayDiscovery,
+    sampling: crate::capture_profile::RuntimeSampling,
+) -> ActorArrayDiscovery {
+    if let Err(error) = sampling.validate() {
+        return unresolved_actor_gc_array_discovery(
+            snapshot,
+            DiscoveryOutcome::Unsupported {
+                diagnostic: format!("ActorsForGC temporal sampling is invalid: {error:#}"),
+            },
+        );
+    }
+    let epoch_one = discover_actor_gc_array_epoch_from_world(
+        memory,
+        decrypt,
+        objects,
+        snapshot,
+        world_address,
+        primary,
+    );
+    if primary.record.outcome.value().is_none() {
+        return epoch_one;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(
+        sampling.temporal_interval_millis,
+    ));
+    let primary_epoch_two =
+        discover_actor_array_from_world(memory, decrypt, objects, snapshot, world_address);
+    let epoch_two = discover_actor_gc_array_epoch_from_world(
+        memory,
+        decrypt,
+        objects,
+        snapshot,
+        world_address,
+        &primary_epoch_two,
+    );
+    reconcile_actor_gc_epochs(snapshot, primary, &primary_epoch_two, epoch_one, epoch_two)
+}
+
+fn discover_actor_gc_array_epoch_from_world(
     memory: &impl MemoryReader,
     decrypt: &impl PointerDecrypt,
     objects: &ObjectSnapshot,
@@ -1099,6 +1144,162 @@ pub fn discover_actor_gc_array_from_world(
     )
 }
 
+fn reconcile_actor_gc_epochs(
+    snapshot: &SdkSnapshot,
+    primary_epoch_one: &ActorArrayDiscovery,
+    primary_epoch_two: &ActorArrayDiscovery,
+    mut epoch_one: ActorArrayDiscovery,
+    epoch_two: ActorArrayDiscovery,
+) -> ActorArrayDiscovery {
+    let epoch_one_actors = epoch_one
+        .actor_addresses
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let epoch_two_actors = epoch_two
+        .actor_addresses
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let stable = primary_epoch_two.record.outcome.value().is_some()
+        && epoch_one.record.outcome.value().is_some()
+        && epoch_one.record.outcome.value() == epoch_two.record.outcome.value()
+        && epoch_one.record.path == epoch_two.record.path
+        && !epoch_one_actors.is_empty()
+        && epoch_one_actors == epoch_two_actors;
+
+    epoch_one
+        .debug_candidates
+        .extend(epoch_two.debug_candidates.iter().cloned());
+    if stable {
+        let first_relation = actor_cohort_relation(
+            &epoch_one.actor_addresses,
+            &primary_epoch_one.actor_addresses,
+        );
+        let second_relation = actor_cohort_relation(
+            &epoch_two.actor_addresses,
+            &primary_epoch_two.actor_addresses,
+        );
+        epoch_one.record.accounting.examined = epoch_one
+            .record
+            .accounting
+            .examined
+            .saturating_add(epoch_two.record.accounting.examined);
+        epoch_one.record.accounting.viable = 1;
+        epoch_one.record.accounting.accepted = 1;
+        epoch_one.record.validations.push(ValidationEvidence {
+            predicate: ValidationPredicate::TemporalAgreement,
+            sample_count: 2,
+            passed_count: 2,
+            detail: "the same ActorsForGC field, pointer recipes, geometry, and exact directly Level-owned Actor identity set survived two separated runtime epochs".into(),
+        });
+        epoch_one.record.validations.push(ValidationEvidence {
+            predicate: ValidationPredicate::CrossCandidateConsistency,
+            sample_count: 2,
+            passed_count: 2,
+            detail: format!(
+                "ActorsForGC was compared with the independently accepted primary Actor List in both epochs without using similarity for selection: epoch one {first_relation}; epoch two {second_relation}"
+            ),
+        });
+        epoch_one.record.anchors.push(SemanticAnchor::RuntimeValueInvariant {
+            description:
+                "ActorsForGC and the primary Actor List remained separate typed outcomes across two explicitly separated observations"
+                    .into(),
+        });
+    } else {
+        let outcome = if primary_epoch_two.record.outcome.value().is_none() {
+            DiscoveryOutcome::Missing {
+                diagnostic:
+                    "ActorsForGC temporal validation could not reaccept the primary Actor List in epoch two"
+                        .into(),
+            }
+        } else if matches!(
+            &epoch_one.record.outcome,
+            DiscoveryOutcome::ReadFailed { .. }
+        ) || matches!(
+            &epoch_two.record.outcome,
+            DiscoveryOutcome::ReadFailed { .. }
+        ) {
+            DiscoveryOutcome::ReadFailed {
+                diagnostic:
+                    "ActorsForGC temporal validation encountered an incomplete bounded read".into(),
+            }
+        } else if matches!(
+            &epoch_one.record.outcome,
+            DiscoveryOutcome::Unsupported { .. }
+        ) || matches!(
+            &epoch_two.record.outcome,
+            DiscoveryOutcome::Unsupported { .. }
+        ) {
+            DiscoveryOutcome::Unsupported {
+                diagnostic: "ActorsForGC temporal validation was unsupported in at least one epoch"
+                    .into(),
+            }
+        } else if matches!(
+            &epoch_one.record.outcome,
+            DiscoveryOutcome::Ambiguous { .. }
+        ) || matches!(
+            &epoch_two.record.outcome,
+            DiscoveryOutcome::Ambiguous { .. }
+        ) || (epoch_one.record.outcome.value().is_some()
+            && epoch_two.record.outcome.value().is_some())
+        {
+            DiscoveryOutcome::Ambiguous {
+                diagnostic: "ActorsForGC did not identify one stable native-tail array across two separated epochs; numeric order and cohort similarity cannot resolve the disagreement".into(),
+            }
+        } else {
+            DiscoveryOutcome::Missing {
+                diagnostic:
+                    "ActorsForGC did not survive direct ownership and bounded array predicates in both separated epochs"
+                        .into(),
+            }
+        };
+        epoch_one.record.outcome = outcome;
+        epoch_one.record.accounting.examined = epoch_one
+            .record
+            .accounting
+            .examined
+            .saturating_add(epoch_two.record.accounting.examined);
+        epoch_one.record.accounting.viable = epoch_one
+            .record
+            .accounting
+            .viable
+            .max(epoch_two.record.accounting.viable);
+        epoch_one.record.accounting.accepted = 0;
+        epoch_one.record.validations.clear();
+        epoch_one.record.path = None;
+        epoch_one.actor_addresses.clear();
+        reject_actor_debug_candidates(
+            &mut epoch_one.debug_candidates,
+            "candidate did not remain uniquely stable across both ActorsForGC epochs",
+        );
+    }
+    reindex_debug_candidates(&mut epoch_one.debug_candidates);
+    epoch_one.record.build = snapshot.provenance.build.clone();
+    epoch_one.record.capture_id = snapshot.provenance.capture_id.clone();
+    epoch_one
+}
+
+fn actor_cohort_relation(gc: &[u64], primary: &[u64]) -> &'static str {
+    let gc_set = gc.iter().copied().collect::<BTreeSet<_>>();
+    let primary_set = primary.iter().copied().collect::<BTreeSet<_>>();
+    if gc_set == primary_set {
+        if gc == primary {
+            "has the same identities in the same order"
+        } else {
+            "has the same identities in a different order"
+        }
+    } else if gc_set.is_subset(&primary_set) {
+        "is a strict subset"
+    } else if gc_set.is_superset(&primary_set) {
+        "is a strict superset"
+    } else if gc_set.is_disjoint(&primary_set) {
+        "is disjoint"
+    } else {
+        "partially overlaps"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn discover_level_native_tail_actor_array(
     memory: &impl MemoryReader,
@@ -1112,14 +1313,10 @@ fn discover_level_native_tail_actor_array(
     world_to_level: &RuntimePathEdge,
     window: CandidateWindow,
 ) -> ActorArrayDiscovery {
-    let primary_actors = primary_actor_addresses
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
+    let has_primary_actors = !primary_actor_addresses.is_empty();
     let mut examined = 0u32;
     let mut viable = BTreeSet::<ActorArrayCandidate>::new();
     let mut debug_candidates = Vec::new();
-    let mut readable_headers = 0u32;
     let mut unreadable_headers = 0u32;
     let mut read_failure = None;
     let window_supported = window.start < window.end_exclusive
@@ -1127,7 +1324,7 @@ fn discover_level_native_tail_actor_array(
         && window.alignment >= 8
         && window.end_exclusive - window.start >= 16;
 
-    if window_supported && !actor_class_addresses.is_empty() && !primary_actors.is_empty() {
+    if window_supported && !actor_class_addresses.is_empty() && has_primary_actors {
         let first_offset = align_up(window.start, window.alignment);
         let last_start_exclusive = window.end_exclusive.saturating_sub(16).saturating_add(1);
         for field_offset in (first_offset..last_start_exclusive).step_by(window.alignment as usize)
@@ -1146,10 +1343,7 @@ fn discover_level_native_tail_actor_array(
                     "ActorsForGC native-tail header at Level member offset 0x{field_offset:X}"
                 ),
             ) {
-                Ok(Some(header)) => {
-                    readable_headers = readable_headers.saturating_add(1);
-                    header
-                }
+                Ok(Some(header)) => header,
                 Ok(None) => {
                     unreadable_headers = unreadable_headers.saturating_add(1);
                     continue;
@@ -1247,7 +1441,6 @@ fn discover_level_native_tail_actor_array(
                         actors.push(pointer);
                     }
                     let non_null_count = u32::try_from(actors.len()).unwrap_or(u32::MAX);
-                    let overlap_count = identities.intersection(&primary_actors).count();
                     let tombstones_are_bounded = null_count <= count.saturating_mul(3) / 4;
                     let mut rejection_predicates = Vec::new();
                     if !valid {
@@ -1263,12 +1456,6 @@ fn discover_level_native_tail_actor_array(
                     if !tombstones_are_bounded {
                         rejection_predicates
                             .push("array tombstones exceed the bounded three-quarter limit".into());
-                    }
-                    if overlap_count == 0 {
-                        rejection_predicates.push(
-                            "array has no exact Actor identity in common with the accepted primary Actor List cohort"
-                                .into(),
-                        );
                     }
                     debug_candidates.push(DiscoveryDebugCandidate {
                         discovery: DiscoveryReference::Runtime(RuntimeOffsetId::ActorsForGc),
@@ -1300,7 +1487,7 @@ fn discover_level_native_tail_actor_array(
                         accepted: false,
                         rejection_predicates,
                     });
-                    if valid && non_null_count > 0 && tombstones_are_bounded && overlap_count > 0 {
+                    if valid && non_null_count > 0 && tombstones_are_bounded {
                         viable.insert(ActorArrayCandidate {
                             field_offset,
                             data_member_offset: 0,
@@ -1329,10 +1516,10 @@ fn discover_level_native_tail_actor_array(
     }
 
     let viable_count = u32::try_from(viable.len()).unwrap_or(u32::MAX);
-    if read_failure.is_some() {
+    if read_failure.is_some() || unreadable_headers > 0 {
         reject_actor_debug_candidates(
             &mut debug_candidates,
-            "a later bounded native-tail read failure prevented complete candidate selection",
+            "an incomplete bounded native-tail read prevented complete candidate selection",
         );
     } else if viable.len() > 1 {
         reject_actor_debug_candidates(
@@ -1358,7 +1545,7 @@ fn discover_level_native_tail_actor_array(
             0,
             Vec::new(),
         )
-    } else if actor_class_addresses.is_empty() || primary_actors.is_empty() {
+    } else if actor_class_addresses.is_empty() || !has_primary_actors {
         (
             DiscoveryOutcome::Unsupported {
                 diagnostic:
@@ -1370,11 +1557,11 @@ fn discover_level_native_tail_actor_array(
         )
     } else if let Some(diagnostic) = read_failure {
         (DiscoveryOutcome::ReadFailed { diagnostic }, 0, Vec::new())
-    } else if viable.is_empty() && readable_headers == 0 && unreadable_headers > 0 {
+    } else if unreadable_headers > 0 {
         (
             DiscoveryOutcome::ReadFailed {
                 diagnostic: format!(
-                    "no ActorsForGC native-tail header was readable across {unreadable_headers} bounded reads"
+                    "{unreadable_headers} ActorsForGC native-tail headers were unreadable, so exactly-one selection cannot be proven"
                 ),
             },
             0,
@@ -1405,12 +1592,6 @@ fn discover_level_native_tail_actor_array(
         let candidate = selected
             .as_ref()
             .expect("one selected ActorsForGC candidate");
-        let identities = candidate
-            .actor_addresses
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let overlap_count = identities.intersection(&primary_actors).count();
         (
             DiscoveryOutcome::Unique {
                 value: RuntimeDiscoveryValue::ArrayField {
@@ -1444,14 +1625,6 @@ fn discover_level_native_tail_actor_array(
                     detail: format!(
                         "every non-null native-tail element is an exact retained Actor directly owned by the current ULevel; {} bounded tombstones and {} duplicates remain explicit",
                         candidate.null_count, candidate.duplicate_count
-                    ),
-                },
-                ValidationEvidence {
-                    predicate: ValidationPredicate::CrossCandidateConsistency,
-                    sample_count: u32::try_from(overlap_count).unwrap_or(u32::MAX),
-                    passed_count: u32::try_from(overlap_count).unwrap_or(u32::MAX),
-                    detail: format!(
-                        "{overlap_count} exact Actor identities overlap the independently accepted primary Actor List cohort; cohort equality was not used to rank candidates"
                     ),
                 },
             ],
@@ -6904,6 +7077,12 @@ mod tests {
             level.addr,
         );
         let actor = object_with_outer(0x2_3000, derived_actor_class.addr, "ActorB", level.addr);
+        let gc_only_actor = object_with_outer(
+            0x2_4000,
+            derived_actor_class.addr,
+            "ActorGcOnly",
+            level.addr,
+        );
         let objects = ObjectSnapshot::from_objects(vec![
             package,
             world_class,
@@ -6915,6 +7094,7 @@ mod tests {
             level.clone(),
             world_settings.clone(),
             actor.clone(),
+            gc_only_actor.clone(),
         ]);
         let (build, capture_id) = provenance();
         let snapshot = SdkSnapshot {
@@ -6977,10 +7157,9 @@ mod tests {
         memory.write_u64(primary_data, world_settings.addr);
         memory.write_u64(primary_data + 8, actor.addr);
         memory.write_u64(level.addr + 0x2F8, gc_data);
-        memory.write_u32(level.addr + 0x300, 2);
-        memory.write_u32(level.addr + 0x304, 2);
-        memory.write_u64(gc_data, world_settings.addr);
-        memory.write_u64(gc_data + 8, actor.addr);
+        memory.write_u32(level.addr + 0x300, 1);
+        memory.write_u32(level.addr + 0x304, 1);
+        memory.write_u64(gc_data, gc_only_actor.addr);
 
         let primary = discover_actor_array_from_world(
             &memory,
@@ -7007,6 +7186,7 @@ mod tests {
             &snapshot,
             world.addr,
             &primary,
+            crate::capture_profile::RuntimeSampling::default(),
         );
 
         assert_eq!(discovery.record.id, RuntimeOffsetId::ActorsForGc);
@@ -7019,10 +7199,63 @@ mod tests {
                 capacity_member_offset: 12,
             })
         );
+        assert_eq!(discovery.actor_addresses, vec![gc_only_actor.addr]);
+        assert_eq!(discovery.record.build, snapshot.provenance.build);
+        assert_eq!(discovery.record.capture_id, snapshot.provenance.capture_id);
+        assert!(discovery.record.validations.iter().any(|validation| {
+            validation.predicate == ValidationPredicate::TemporalAgreement
+                && validation.sample_count == 2
+                && validation.passed_count == 2
+        }));
+        assert!(discovery.record.validations.iter().any(|validation| {
+            validation.predicate == ValidationPredicate::CrossCandidateConsistency
+                && validation.detail.contains("disjoint")
+        }));
         assert_eq!(
-            discovery.actor_addresses,
-            vec![world_settings.addr, actor.addr]
+            actor_cohort_relation(&[1, 2], &[1, 2]),
+            "has the same identities in the same order"
         );
+        assert_eq!(
+            actor_cohort_relation(&[2, 1], &[1, 2]),
+            "has the same identities in a different order"
+        );
+        assert_eq!(actor_cohort_relation(&[1], &[1, 2]), "is a strict subset");
+        assert_eq!(actor_cohort_relation(&[1, 2], &[1]), "is a strict superset");
+        assert_eq!(actor_cohort_relation(&[3], &[1, 2]), "is disjoint");
+        assert_eq!(
+            actor_cohort_relation(&[1, 3], &[1, 2]),
+            "partially overlaps"
+        );
+
+        let mut reordered_epoch_one = discovery.clone();
+        reordered_epoch_one.actor_addresses = vec![actor.addr, gc_only_actor.addr];
+        let mut reordered_epoch_two = discovery.clone();
+        reordered_epoch_two.actor_addresses = vec![gc_only_actor.addr, actor.addr];
+        let reordered = reconcile_actor_gc_epochs(
+            &snapshot,
+            &primary,
+            &primary,
+            reordered_epoch_one,
+            reordered_epoch_two,
+        );
+        assert!(reordered.record.outcome.value().is_some());
+        assert_eq!(reordered.record.accounting.accepted, 1);
+
+        let mut stale_epoch_two = discovery.clone();
+        stale_epoch_two.actor_addresses = vec![actor.addr];
+        let stale = reconcile_actor_gc_epochs(
+            &snapshot,
+            &primary,
+            &primary,
+            discovery.clone(),
+            stale_epoch_two,
+        );
+        assert!(matches!(
+            &stale.record.outcome,
+            DiscoveryOutcome::Ambiguous { .. }
+        ));
+        assert_eq!(stale.record.accounting.accepted, 0);
+        assert!(stale.actor_addresses.is_empty());
         let path = discovery.record.path.as_ref().unwrap();
         assert_eq!(path.edges.len(), 2);
         assert_eq!(path.edges[0].destination, RuntimePathRole::Level);
@@ -7038,8 +7271,8 @@ mod tests {
         }));
 
         memory.write_u64(level.addr + 0x308, gc_data);
-        memory.write_u32(level.addr + 0x310, 2);
-        memory.write_u32(level.addr + 0x314, 2);
+        memory.write_u32(level.addr + 0x310, 1);
+        memory.write_u32(level.addr + 0x314, 1);
         let ambiguous = discover_actor_gc_array_from_world(
             &memory,
             &IdentityDecrypt,
@@ -7047,6 +7280,7 @@ mod tests {
             &snapshot,
             world.addr,
             &primary,
+            crate::capture_profile::RuntimeSampling::default(),
         );
         assert!(matches!(
             ambiguous.record.outcome,
@@ -7055,6 +7289,81 @@ mod tests {
         assert_eq!(ambiguous.record.accounting.viable, 2);
         assert_eq!(ambiguous.record.accounting.accepted, 0);
         assert!(ambiguous.actor_addresses.is_empty());
+
+        memory.write_u64(level.addr + 0x2F8, 0);
+        memory.write_u32(level.addr + 0x300, 0);
+        memory.write_u32(level.addr + 0x304, 0);
+        memory.write_u64(level.addr + 0x308, 0);
+        memory.write_u32(level.addr + 0x310, 0);
+        memory.write_u32(level.addr + 0x314, 0);
+        let missing = discover_actor_gc_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+            &primary,
+            crate::capture_profile::RuntimeSampling::default(),
+        );
+        assert!(matches!(
+            &missing.record.outcome,
+            DiscoveryOutcome::Missing { .. }
+        ));
+        assert_eq!(missing.record.accounting.viable, 0);
+        assert_eq!(missing.record.accounting.accepted, 0);
+        assert!(missing.record.outcome.value().is_none());
+
+        let level_aggregate = snapshot
+            .aggregate(&AggregateIdentity {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "Level".into(),
+            })
+            .unwrap();
+        assert!(
+            unreflected_qword_offsets(level_aggregate)
+                .into_iter()
+                .all(|offset| offset < level_aggregate.size)
+        );
+        assert!(
+            snapshot
+                .exact_matches(&SdkSelector {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "Level".into(),
+                    property: "ActorsForGC".into(),
+                })
+                .is_empty()
+        );
+
+        let mut unreadable_memory = FakeMemory::new();
+        unreadable_memory.write_u64(world.addr + 0x28, level.addr);
+        unreadable_memory.write(level.addr + 0x20, &[0; 0x2E0]);
+        unreadable_memory.write_u64(level.addr + 0x160, native_container);
+        unreadable_memory.write(native_container, &[0; 16]);
+        unreadable_memory.write_u64(native_container, primary_data);
+        unreadable_memory.write_u32(native_container + 8, 2);
+        unreadable_memory.write_u32(native_container + 0xC, 2);
+        unreadable_memory.write_u64(primary_data, world_settings.addr);
+        unreadable_memory.write_u64(primary_data + 8, actor.addr);
+        unreadable_memory.write_u64(level.addr + 0x2F8, gc_data);
+        unreadable_memory.write_u32(level.addr + 0x300, 1);
+        unreadable_memory.write_u32(level.addr + 0x304, 1);
+        unreadable_memory.write_u64(gc_data, gc_only_actor.addr);
+        let unreadable = discover_actor_gc_array_from_world(
+            &unreadable_memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+            &primary,
+            crate::capture_profile::RuntimeSampling::default(),
+        );
+        assert!(matches!(
+            &unreadable.record.outcome,
+            DiscoveryOutcome::ReadFailed { .. }
+        ));
+        assert_eq!(unreadable.record.accounting.accepted, 0);
     }
 
     #[test]

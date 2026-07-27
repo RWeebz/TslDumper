@@ -790,6 +790,7 @@ pub enum RuntimeTargetRecipe {
         path: RuntimePathRecipe,
     },
     ActorGcList {
+        actor_list: RuntimePathRecipe,
         path: RuntimePathRecipe,
     },
     PlayerController {
@@ -819,7 +820,10 @@ impl RuntimeTargetRecipe {
     pub fn discovery_paths(&self) -> Vec<(RuntimeOffsetId, &RuntimePathRecipe)> {
         match self {
             Self::ActorList { path } => vec![(RuntimeOffsetId::ActorsArray, path)],
-            Self::ActorGcList { path } => vec![(RuntimeOffsetId::ActorsForGc, path)],
+            Self::ActorGcList { actor_list, path } => vec![
+                (RuntimeOffsetId::ActorsArray, actor_list),
+                (RuntimeOffsetId::ActorsForGc, path),
+            ],
             Self::PlayerController {
                 game_instance,
                 local_players,
@@ -874,7 +878,8 @@ impl RuntimeTargetRecipe {
             (RuntimeDiscoveryTargetId::ActorList, Self::ActorList { path }) => {
                 path.validate(RuntimeOffsetId::ActorsArray, build)?;
             }
-            (RuntimeDiscoveryTargetId::ActorGcList, Self::ActorGcList { path }) => {
+            (RuntimeDiscoveryTargetId::ActorGcList, Self::ActorGcList { actor_list, path }) => {
+                actor_list.validate(RuntimeOffsetId::ActorsArray, build)?;
                 path.validate(RuntimeOffsetId::ActorsForGc, build)?;
             }
             (

@@ -590,6 +590,7 @@ where
                     &self.snapshot,
                     discovered_gworld.world_address,
                     primary,
+                    self.handoff.request.runtime_sampling,
                 );
                 debug_candidates.extend(discovery.debug_candidates.iter().cloned());
                 self.snapshot.runtime_discoveries.push(discovery.record);
@@ -961,6 +962,7 @@ fn build_target_outcome(
                 path: path(RuntimeOffsetId::ActorsArray),
             },
             RuntimeDiscoveryTargetId::ActorGcList => RuntimeTargetRecipe::ActorGcList {
+                actor_list: path(RuntimeOffsetId::ActorsArray),
                 path: path(RuntimeOffsetId::ActorsForGc),
             },
             RuntimeDiscoveryTargetId::PlayerController => RuntimeTargetRecipe::PlayerController {

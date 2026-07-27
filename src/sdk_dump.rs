@@ -1464,7 +1464,7 @@ fn render_aggregate(
     }
     writeln!(
         output,
-        "// Size: 0x{:04X} (Inherited: 0x{:04X})",
+        "// Reflected property span: 0x{:04X} (Inherited: 0x{:04X})",
         aggregate.size, aggregate.super_size
     )
     .unwrap();
@@ -2405,8 +2405,8 @@ mod tests {
             }],
         };
 
-        const EXPECTED_STRUCT: &str = "// Enum Test.Mode\nenum class EMode : uint8_t {\n\tOff = 0,\n\tOn = 1,\n};\n\n// ScriptStruct Test.Vector\n// Size: 0x000C (Inherited: 0x0000)\nstruct FVector {\n\tfloat X; // 0x0000(0x0004)\n\tfloat Y; // 0x0004(0x0004)\n\tfloat Z; // 0x0008(0x0004)\n};\n\n";
-        const EXPECTED_CLASS: &str = "// Class Test.Base\n// Size: 0x0004 (Inherited: 0x0000)\nstruct UBase {\n\tint32_t Id; // 0x0000(0x0004)\n};\n\n// Class Test.Child\n// Size: 0x0018 (Inherited: 0x0004)\nstruct UChild : UBase {\n\tFVector Position; // 0x0004(0x000C)\n\tbool Visible : 1; // 0x0010(0x01) mask 0x01\n\tchar pad_10_1 : 1; // 0x0010(0x01)\n\tbool Enabled : 1; // 0x0010(0x01) mask 0x04\n\tchar pad_11[0x3]; // 0x0011(0x0003)\n\tuint32_t Tail; // 0x0014(0x0004)\n\n\tstatic bool IsReady() const; // Function IsReady // flags 0x10002000\n};\n\n";
+        const EXPECTED_STRUCT: &str = "// Enum Test.Mode\nenum class EMode : uint8_t {\n\tOff = 0,\n\tOn = 1,\n};\n\n// ScriptStruct Test.Vector\n// Reflected property span: 0x000C (Inherited: 0x0000)\nstruct FVector {\n\tfloat X; // 0x0000(0x0004)\n\tfloat Y; // 0x0004(0x0004)\n\tfloat Z; // 0x0008(0x0004)\n};\n\n";
+        const EXPECTED_CLASS: &str = "// Class Test.Base\n// Reflected property span: 0x0004 (Inherited: 0x0000)\nstruct UBase {\n\tint32_t Id; // 0x0000(0x0004)\n};\n\n// Class Test.Child\n// Reflected property span: 0x0018 (Inherited: 0x0004)\nstruct UChild : UBase {\n\tFVector Position; // 0x0004(0x000C)\n\tbool Visible : 1; // 0x0010(0x01) mask 0x01\n\tchar pad_10_1 : 1; // 0x0010(0x01)\n\tbool Enabled : 1; // 0x0010(0x01) mask 0x04\n\tchar pad_11[0x3]; // 0x0011(0x0003)\n\tuint32_t Tail; // 0x0014(0x0004)\n\n\tstatic bool IsReady() const; // Function IsReady // flags 0x10002000\n};\n\n";
 
         assert_eq!(
             render_struct_header("Test", &package, &SdkModel::default(), None),

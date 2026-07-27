@@ -55,7 +55,7 @@ impl RuntimeDiscoveryTargetId {
     pub fn canonical_aliases(self) -> &'static [&'static str] {
         match self {
             Self::ActorList => &["CURRENT_LEVEL", "ACTOR_CONTAINER", "ACTORS_ARRAY"],
-            Self::ActorGcList => &["ACTORS_FOR_GC"],
+            Self::ActorGcList => &[],
             Self::PlayerController => &["GAME_INSTANCE", "LOCAL_PLAYERS", "PLAYER_CONTROLLER"],
             Self::LocalPawn => &["LOCAL_PAWN", "CONTROLLER_PAWN"],
             Self::CameraManager => &["PLAYER_CAMERA_MANAGER"],
@@ -77,7 +77,7 @@ impl RuntimeDiscoveryTargetId {
     pub fn required_discoveries(self) -> &'static [RuntimeOffsetId] {
         match self {
             Self::ActorList => &[RuntimeOffsetId::ActorsArray],
-            Self::ActorGcList => &[RuntimeOffsetId::ActorsForGc],
+            Self::ActorGcList => &[RuntimeOffsetId::ActorsArray, RuntimeOffsetId::ActorsForGc],
             Self::PlayerController => &[
                 RuntimeOffsetId::GameInstance,
                 RuntimeOffsetId::LocalPlayers,
@@ -390,9 +390,10 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(
-            RuntimeDiscoveryTargetId::ActorGcList.canonical_aliases(),
-            ["ACTORS_FOR_GC"]
+        assert!(
+            RuntimeDiscoveryTargetId::ActorGcList
+                .canonical_aliases()
+                .is_empty()
         );
         assert_eq!(
             RuntimeDiscoveryTargetId::ActorGcList.recipe_symbol(),
@@ -400,7 +401,7 @@ mod tests {
         );
         assert_eq!(
             RuntimeDiscoveryTargetId::ActorGcList.required_discoveries(),
-            [RuntimeOffsetId::ActorsForGc]
+            [RuntimeOffsetId::ActorsArray, RuntimeOffsetId::ActorsForGc]
         );
         request.validate().unwrap();
     }

@@ -26,21 +26,26 @@ aligned `TArray` headers in the bounded native Level tail from aligned reflected
 `PropertiesSize` through the next `0x40` bytes. This bound is a capture policy;
 no known `ActorsForGC` offset participates in enumeration or selection.
 
-A candidate must have readable bounded array geometry, exact retained Actor
-elements directly owned by the current Level, and identity overlap with the
-independently accepted primary Actor List. Exactly one viable candidate is
-accepted. Multiple viable candidates are ambiguous; offset order, proximity to
-`PropertiesSize`, familiar values, and cohort similarity do not rank them.
+A candidate must have readable bounded array geometry and exact retained Actor
+elements directly owned by the current Level. The same field, recipes, geometry,
+and Actor identity set must survive two separated observations. Each epoch is
+compared with an independently accepted primary Actor List, but equality,
+overlap, subset, superset, disjointness, and order are evidence only. Exactly one
+viable candidate is accepted. Multiple viable candidates are ambiguous; offset
+order, proximity to `PropertiesSize`, familiar values, and cohort similarity do
+not rank them.
 
 Accepted evidence uses the distinct `ActorsForGc` runtime ID, `ActorGcArray`
 path role, UObject-owned array geometry, and complete Raw/Xe pointer recipes.
-Selected publication exposes `ACTORS_FOR_GC` and
-`ACTOR_GC_LIST_RECIPE`; omissions remain typed and emit neither stale value.
+Selected publication exposes `ACTOR_GC_LIST_RECIPE`; the runtime SDK companion
+derives its `ActorsForGC` constant from that recipe. Omissions remain typed and
+emit neither stale value.
 
 Selected publication also writes a provenance-bound `-runtime-sdk.h` companion
-that labels the reflected `ULevel` size and accepted native fields. This header
-is a one-way compatibility view. Raw and canonical reflected SDK headers remain
-unchanged and discovery never consumes the companion.
+that carries complete selected path edges, pointer recipes, and array geometry,
+then derives the accepted native convenience fields from that typed evidence.
+This header is a one-way compatibility view. Raw and canonical reflected SDK
+headers remain unchanged and discovery never consumes the companion.
 
 SDK index, Offset Manifest, and selected provenance schemas advance to 14, 7,
 and 8 respectively. A schema-6 manifest may enter the existing explicit TUI

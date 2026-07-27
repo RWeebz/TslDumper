@@ -331,14 +331,17 @@ Container. A numeric `ActorsForGC` offset is never supplied to or ranked by the
 detector.
 
 Acceptance requires exactly one readable bounded array whose non-null elements
-are exact retained Actor identities directly owned by the current Level and
-whose identities overlap the independently accepted primary Actor List. Two
-valid tail arrays are ambiguous even when one is nearer `PropertiesSize`, has a
-familiar offset, or more closely resembles the primary cohort.
+are exact retained Actor identities directly owned by the current Level. The
+same field, recipes, geometry, and Actor identity set must survive two separated
+observations. Its relationship to the independently accepted primary Actor List
+is recorded as evidence but never used for selection or ranking. Two valid tail
+arrays are ambiguous even when one is nearer `PropertiesSize`, has a familiar
+offset, or more closely resembles the primary cohort.
 
-The selected publisher exposes the accepted field as `ACTORS_FOR_GC` and emits
-its complete typed recipe in a provenance-bound runtime SDK companion header.
-That header is separate from raw and canonical reflected SDK headers because a
+The selected publisher retains the field in the complete typed Actor GC List
+recipe and renders `ActorsForGC` from that recipe in a provenance-bound runtime
+SDK companion header. It does not add a selected-Rust compatibility flat alias.
+The header is separate from raw and canonical reflected SDK headers because a
 field at or beyond `PropertiesSize` is not a reflected `UProperty`.
 
 _Avoid_: reflected ActorsForGC property, primary Actors Array alias, known tail
@@ -394,8 +397,9 @@ array geometry, semantic roles, or live validation evidence.
 
 The Actor List target exposes the Level-to-container location as
 `ACTOR_CONTAINER` and reserves `ACTORS_ARRAY` for the array header inside that
-container. The Actor GC List target separately exposes `ACTORS_FOR_GC` for its
-accepted inline Level tail. The three names are never aliases for the same edge.
+container. The Actor GC List target retains its accepted inline Level tail in a
+separate typed recipe and runtime SDK view rather than adding another flat
+selected-Rust alias.
 
 _Avoid_: authoritative flat offset, path replacement.
 

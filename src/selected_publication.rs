@@ -13,11 +13,11 @@ use crate::runtime_selection::{
     RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId, RuntimeTargetBlocker,
 };
 use crate::sdk_snapshot::{
-    AggregateIdentity, BoundaryKind, BuildIdentity, CaptureId, DiscoveryStatus,
-    ReviewedBuildPinnedAuthority, RuntimeArrayOwner, RuntimeDiscoveryValue, RuntimeOffsetId,
-    RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
-    RuntimeTargetRecipe, RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector,
-    SdkSnapshot, SemanticAnchor, ValidationEvidence,
+    BoundaryKind, BuildIdentity, CaptureId, DiscoveryStatus, ReviewedBuildPinnedAuthority,
+    RuntimeArrayOwner, RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathLocation,
+    RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe, RuntimeTargetRecipe,
+    RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector, SdkSnapshot,
+    SemanticAnchor, ValidationEvidence,
 };
 use crate::selected_layout::SelectedOffsetLayout;
 use anyhow::Context;
@@ -164,6 +164,7 @@ pub enum PublishedTargetRecipe {
         path: PublishedPathRecipe,
     },
     ActorGcList {
+        actor_list: PublishedPathRecipe,
         path: PublishedPathRecipe,
     },
     PlayerController {
@@ -245,7 +246,10 @@ impl From<&RuntimeTargetRecipe> for PublishedTargetRecipe {
     fn from(recipe: &RuntimeTargetRecipe) -> Self {
         match recipe {
             RuntimeTargetRecipe::ActorList { path } => Self::ActorList { path: path.into() },
-            RuntimeTargetRecipe::ActorGcList { path } => Self::ActorGcList { path: path.into() },
+            RuntimeTargetRecipe::ActorGcList { actor_list, path } => Self::ActorGcList {
+                actor_list: actor_list.into(),
+                path: path.into(),
+            },
             RuntimeTargetRecipe::PlayerController {
                 game_instance,
                 local_players,
@@ -1015,9 +1019,6 @@ fn add_runtime_aliases(
     if request.includes(RuntimeDiscoveryTargetId::ActorList) {
         add_actor_list_aliases(snapshot, items)?;
     }
-    if request.includes(RuntimeDiscoveryTargetId::ActorGcList) {
-        add_actor_gc_alias(snapshot, items)?;
-    }
     Ok(())
 }
 
@@ -1080,42 +1081,6 @@ fn add_actor_list_aliases(
         )?;
     }
     Ok(())
-}
-
-fn add_actor_gc_alias(
-    snapshot: &SdkSnapshot,
-    items: &mut BTreeMap<String, SelectedCatalogItem>,
-) -> anyhow::Result<()> {
-    let Some(record) = accepted_runtime_record(snapshot, RuntimeOffsetId::ActorsForGc) else {
-        return Ok(());
-    };
-    let RuntimeDiscoveryValue::ArrayField { field_offset, .. } =
-        record.outcome.value().expect("accepted record has a value")
-    else {
-        return Ok(());
-    };
-    let Some(authority_target) = runtime_alias_authority(snapshot, record) else {
-        return Ok(());
-    };
-    let path = record
-        .path
-        .as_ref()
-        .context("accepted Actor GC List runtime record is missing its path")?;
-    let edge_index =
-        runtime_edge_index(path, RuntimePathRole::Level, RuntimePathRole::ActorGcArray)
-            .context("accepted Actor GC List recipe has no Level-to-ActorGcArray edge")?;
-    insert_item(
-        items,
-        SelectedCatalogItem::Alias {
-            name: "ACTORS_FOR_GC".into(),
-            value: HexU64(u64::from(*field_offset)),
-            authority: SelectedAliasAuthority::RuntimeOffsetAlias {
-                target: authority_target,
-                discovery: RuntimeOffsetId::ActorsForGc,
-                edge_index,
-            },
-        },
-    )
 }
 
 fn accepted_runtime_record(
@@ -1415,9 +1380,6 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 RuntimePathRole::NativeActorContainer,
                 RuntimePathRole::ActorArray,
             ),
-            ("ACTORS_FOR_GC", RuntimeOffsetId::ActorsForGc) => {
-                (RuntimePathRole::Level, RuntimePathRole::ActorGcArray)
-            }
             _ => anyhow::bail!("selected catalog contains an unknown Runtime Offset Alias {name}"),
         };
         if (edge.source, edge.destination) != expected_roles || u64::from(offset.0) != value.0 {
@@ -1700,147 +1662,134 @@ pub fn render_runtime_sdk(
     snapshot: &SdkSnapshot,
     catalog: &SelectedOffsetCatalog,
 ) -> anyhow::Result<Vec<u8>> {
+    snapshot.verify()?;
     validate_catalog(catalog)?;
-    let level = snapshot.aggregate(&AggregateIdentity {
-        package: "Engine".into(),
-        owner_kind: crate::sdk_snapshot::AggregateKind::Class,
-        owner: "Level".into(),
-    });
-    let actor_container = selected_alias_value(catalog, "ACTOR_CONTAINER");
-    let actor_array = selected_alias_value(catalog, "ACTORS_ARRAY");
-    let actors_for_gc = selected_alias_value(catalog, "ACTORS_FOR_GC");
-    let actor_list_geometry = selected_recipe_array(catalog, RuntimeDiscoveryTargetId::ActorList);
-    let actor_gc_geometry = selected_recipe_array(catalog, RuntimeDiscoveryTargetId::ActorGcList);
-
-    if (actor_container.is_some() || actor_array.is_some() || actors_for_gc.is_some())
-        && level.is_none()
+    if selected_build(snapshot) != catalog.build
+        || snapshot.provenance.capture_id != catalog.capture_id
     {
-        anyhow::bail!("runtime SDK actor layout requires the reflected Engine.Level aggregate");
-    }
-
-    if let Some(offset) = actors_for_gc {
-        let level = level.expect("actor layout checked above");
-        let geometry = actor_gc_geometry
-            .context("ACTORS_FOR_GC alias requires an accepted Actor GC List array recipe")?;
-        if u64::from(geometry.field_offset.0) != offset {
-            anyhow::bail!("ACTORS_FOR_GC alias and Actor GC List recipe disagree");
-        }
-        if offset < u64::from(level.size) {
-            anyhow::bail!(
-                "ACTORS_FOR_GC offset 0x{offset:X} is inside reflected Engine.Level PropertiesSize 0x{:X}",
-                level.size
-            );
-        }
+        anyhow::bail!("runtime SDK companion snapshot does not match selected catalog provenance");
     }
 
     let mut output = String::from(
         "#pragma once\n\
          #include <cstdint>\n\n\
-         // Generated from current-invocation semantic discovery. Do not edit.\n\
-         // Native runtime fields are intentionally separate from reflected Engine_classes.h.\n\
+         // Generated selected runtime SDK companion. Do not edit.\n\
+         // Runtime recipes appear only when current-invocation semantic discovery accepted them.\n\
+         // Native runtime fields remain separate from reflected Engine_classes.h.\n\
          namespace dumper::runtime_sdk {\n\
          enum class PointerRecipe : std::uint8_t { Raw, Xe };\n\n\
-         struct ULevelRuntimeLayout final {\n",
+         enum class PathRole : std::uint8_t { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ };\n\
+         enum class LocationKind : std::uint8_t { ModuleRva, MemberOffset };\n\
+         enum class Transition : std::uint8_t { ModuleStorage, UObject, NativeContainer, Inline, Pointer, Array };\n\
+         enum class ArrayOwner : std::uint8_t { UObject, NativeContainer, Inline };\n\n\
+         struct PathEdge { PathRole source; PathRole destination; LocationKind location_kind; std::uint32_t location; PointerRecipe pointer; Transition transition; };\n\
+         struct ArrayGeometry { ArrayOwner owner; std::uint32_t field_offset; std::uint32_t data_member_offset; std::uint32_t count_member_offset; std::uint32_t capacity_member_offset; PointerRecipe data_pointer; PointerRecipe element_pointer; };\n\n",
     );
-    if let Some(level) = level {
-        writeln!(
-            output,
-            "    static constexpr std::uint32_t ReflectedPropertiesSize = 0x{:X};",
-            level.size
-        )?;
+    for item in &catalog.items {
+        let SelectedCatalogItem::Recipe {
+            name,
+            target: RuntimeDiscoveryTargetId::ActorList | RuntimeDiscoveryTargetId::ActorGcList,
+            recipe,
+        } = item
+        else {
+            continue;
+        };
+        for (discovery, path) in published_discovery_paths(recipe) {
+            render_cpp_path_recipe(&mut output, name, discovery, path)?;
+        }
     }
-    if let Some(offset) = actor_container {
+
+    if let Some(path) = selected_discovery_path(catalog, RuntimeOffsetId::ActorsForGc) {
+        let array = path
+            .array
+            .as_ref()
+            .context("accepted ActorsForGC path lacks array geometry")?;
+        output.push_str("// Inline native-tail TArray; this is not a reflected UProperty.\n");
+        output.push_str("struct ULevelRuntimeLayout final {\n");
         writeln!(
             output,
-            "    static constexpr std::uint32_t NativeActorContainer = 0x{offset:X};"
+            "    static constexpr std::uint32_t ActorsForGC = 0x{:X};",
+            array.field_offset.0
         )?;
+        output.push_str("};\n\n");
     }
-    if let (Some(offset), Some(array)) = (actors_for_gc, actor_gc_geometry) {
+    if let Some(path) = selected_discovery_path(catalog, RuntimeOffsetId::ActorsArray)
+        && let Some(offset) = path.edges.iter().find_map(|edge| {
+            (edge.source == RuntimePathRole::Level
+                && edge.destination == RuntimePathRole::NativeActorContainer)
+                .then_some(&edge.location)
+                .and_then(|location| match location {
+                    PublishedPathLocation::MemberOffset(offset) => Some(*offset),
+                    PublishedPathLocation::ModuleRva(_) => None,
+                })
+        })
+    {
+        output.push_str("struct ULevelPrimaryActorRuntimeLayout final {\n");
         writeln!(
             output,
-            "    // Inline native-tail TArray; this is not a reflected UProperty."
+            "    static constexpr std::uint32_t NativeActorContainer = 0x{:X};",
+            offset.0
         )?;
-        writeln!(
-            output,
-            "    static constexpr std::uint32_t ActorsForGC = 0x{offset:X};"
-        )?;
-        render_cpp_array_geometry(&mut output, "ActorsForGC", array)?;
-        writeln!(
-            output,
-            "    static_assert(ActorsForGC >= ReflectedPropertiesSize);"
-        )?;
+        output.push_str("};\n\n");
     }
-    output.push_str("};\n\nstruct FNativeActorContainerRuntimeLayout final {\n");
-    if let Some(offset) = actor_array {
-        writeln!(
-            output,
-            "    static constexpr std::uint32_t Actors = 0x{offset:X};"
-        )?;
-    }
-    if let Some(array) = actor_list_geometry {
-        render_cpp_array_geometry(&mut output, "Actors", array)?;
-    }
-    output.push_str("};\n} // namespace dumper::runtime_sdk\n");
+    output.push_str("} // namespace dumper::runtime_sdk\n");
     Ok(output.into_bytes())
 }
 
-fn selected_alias_value(catalog: &SelectedOffsetCatalog, name: &str) -> Option<u64> {
-    catalog.items.iter().find_map(|item| match item {
-        SelectedCatalogItem::Alias {
-            name: candidate,
-            value,
-            authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
-        } if candidate == name => Some(value.0),
-        _ => None,
-    })
-}
-
-fn selected_recipe_array(
+fn selected_discovery_path(
     catalog: &SelectedOffsetCatalog,
-    target: RuntimeDiscoveryTargetId,
-) -> Option<&PublishedArrayGeometry> {
-    catalog.items.iter().find_map(|item| match item {
-        SelectedCatalogItem::Recipe {
-            target: candidate,
-            recipe,
-            ..
-        } if *candidate == target => published_discovery_paths(recipe)
+    discovery: RuntimeOffsetId,
+) -> Option<&PublishedPathRecipe> {
+    let mut paths = catalog.items.iter().filter_map(|item| {
+        let SelectedCatalogItem::Recipe { recipe, .. } = item else {
+            return None;
+        };
+        published_discovery_paths(recipe)
             .into_iter()
-            .find_map(|(_, path)| path.array.as_ref()),
-        _ => None,
-    })
+            .find_map(|(id, path)| (id == discovery).then_some(path))
+    });
+    let first = paths.next()?;
+    paths.all(|path| path == first).then_some(first)
 }
 
-fn render_cpp_array_geometry(
+fn render_cpp_path_recipe(
     output: &mut String,
-    prefix: &str,
-    array: &PublishedArrayGeometry,
+    target_name: &str,
+    discovery: RuntimeOffsetId,
+    path: &PublishedPathRecipe,
 ) -> anyhow::Result<()> {
-    writeln!(
-        output,
-        "    static constexpr std::uint32_t {prefix}Data = 0x{:X};",
-        array.data_member_offset.0
-    )?;
-    writeln!(
-        output,
-        "    static constexpr std::uint32_t {prefix}Count = 0x{:X};",
-        array.count_member_offset.0
-    )?;
-    writeln!(
-        output,
-        "    static constexpr std::uint32_t {prefix}Capacity = 0x{:X};",
-        array.capacity_member_offset.0
-    )?;
-    writeln!(
-        output,
-        "    static constexpr PointerRecipe {prefix}DataPointer = PointerRecipe::{};",
-        cpp_pointer_name(array.data_recipe)
-    )?;
-    writeln!(
-        output,
-        "    static constexpr PointerRecipe {prefix}ElementPointer = PointerRecipe::{};",
-        cpp_pointer_name(array.element_recipe)
-    )?;
+    let prefix = format!("{target_name}_{discovery:?}").to_ascii_uppercase();
+    writeln!(output, "inline constexpr PathEdge {prefix}_PATH[] = {{")?;
+    for edge in &path.edges {
+        let (location_kind, location) = match edge.location {
+            PublishedPathLocation::ModuleRva(value) => ("ModuleRva", value),
+            PublishedPathLocation::MemberOffset(value) => ("MemberOffset", value),
+        };
+        writeln!(
+            output,
+            "    {{ PathRole::{:?}, PathRole::{:?}, LocationKind::{location_kind}, 0x{:X}, PointerRecipe::{}, Transition::{:?} }},",
+            edge.source,
+            edge.destination,
+            location.0,
+            cpp_pointer_name(edge.pointer_recipe),
+            edge.transition
+        )?;
+    }
+    output.push_str("};\n");
+    if let Some(array) = &path.array {
+        writeln!(
+            output,
+            "inline constexpr ArrayGeometry {prefix}_ARRAY = {{ ArrayOwner::{:?}, 0x{:X}, 0x{:X}, 0x{:X}, 0x{:X}, PointerRecipe::{}, PointerRecipe::{} }};",
+            array.owner,
+            array.field_offset.0,
+            array.data_member_offset.0,
+            array.count_member_offset.0,
+            array.capacity_member_offset.0,
+            cpp_pointer_name(array.data_recipe),
+            cpp_pointer_name(array.element_recipe)
+        )?;
+    }
+    output.push('\n');
     Ok(())
 }
 
@@ -1957,9 +1906,10 @@ fn published_discovery_paths(
         PublishedTargetRecipe::ActorList { path } => {
             vec![(RuntimeOffsetId::ActorsArray, path)]
         }
-        PublishedTargetRecipe::ActorGcList { path } => {
-            vec![(RuntimeOffsetId::ActorsForGc, path)]
-        }
+        PublishedTargetRecipe::ActorGcList { actor_list, path } => vec![
+            (RuntimeOffsetId::ActorsArray, actor_list),
+            (RuntimeOffsetId::ActorsForGc, path),
+        ],
         PublishedTargetRecipe::PlayerController {
             game_instance,
             local_players,
@@ -2329,7 +2279,15 @@ mod tests {
         snapshot.runtime_target_outcomes = vec![RuntimeTargetOutcomeRecord {
             target: RuntimeDiscoveryTargetId::ActorGcList,
             outcome: DiscoveryOutcome::Unique {
-                value: RuntimeTargetRecipe::ActorGcList { path },
+                value: RuntimeTargetRecipe::ActorGcList {
+                    actor_list: snapshot
+                        .runtime_discoveries
+                        .iter()
+                        .find(|record| record.id == RuntimeOffsetId::ActorsArray)
+                        .and_then(|record| record.path.clone())
+                        .unwrap(),
+                    path,
+                },
             },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
@@ -2488,21 +2446,15 @@ mod tests {
     }
 
     #[test]
-    fn actor_gc_list_publishes_a_native_tail_alias_and_runtime_sdk_companion() {
+    fn actor_gc_list_publishes_a_complete_typed_runtime_sdk_companion() {
         let (snapshot, manifest) = actor_gc_fixture();
         let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
-        assert!(catalog.items.iter().any(|item| matches!(
-            item,
-            SelectedCatalogItem::Alias {
-                name,
-                value: HexU64(0x108),
-                authority: SelectedAliasAuthority::RuntimeOffsetAlias {
-                    target: RuntimeDiscoveryTargetId::ActorGcList,
-                    discovery: RuntimeOffsetId::ActorsForGc,
-                    ..
-                },
-            } if name == "ACTORS_FOR_GC"
-        )));
+        assert!(
+            !catalog
+                .items
+                .iter()
+                .any(|item| item.name() == "ACTORS_FOR_GC")
+        );
         assert!(catalog.items.iter().any(|item| matches!(
             item,
             SelectedCatalogItem::Recipe {
@@ -2514,11 +2466,16 @@ mod tests {
 
         let header = String::from_utf8(render_runtime_sdk(&snapshot, &catalog).unwrap()).unwrap();
         assert!(header.contains("struct ULevelRuntimeLayout"));
-        assert!(header.contains("ReflectedPropertiesSize = 0x100"));
         assert!(header.contains("ActorsForGC = 0x108"));
         assert!(header.contains("not a reflected UProperty"));
-        assert!(header.contains("DataPointer = PointerRecipe::Xe"));
-        assert!(header.contains("ElementPointer = PointerRecipe::Xe"));
+        assert!(header.contains("PathRole::World, PathRole::Level"));
+        assert!(header.contains("Transition::UObject"));
+        assert!(header.contains("PathRole::Level, PathRole::ActorGcArray"));
+        assert!(header.contains("Transition::Array"));
+        assert!(header.contains(
+            "ArrayOwner::UObject, 0x108, 0x0, 0x8, 0xC, PointerRecipe::Xe, PointerRecipe::Xe"
+        ));
+        assert!(!header.contains("ReflectedPropertiesSize"));
 
         let mut overlapping = snapshot.clone();
         overlapping
@@ -2541,7 +2498,7 @@ mod tests {
             render_runtime_sdk(&overlapping, &catalog)
                 .unwrap_err()
                 .to_string()
-                .contains("inside reflected Engine.Level PropertiesSize")
+                .contains("not an aligned native-tail field")
         );
 
         let root = std::env::temp_dir().join(format!(
@@ -2645,6 +2602,10 @@ mod tests {
         assert!(rust.contains("pub const WORLD_LEVEL: u64 = 0x30;"));
         assert!(rust.contains("Reviewed build-pinned SDK authority"));
         assert!(!rust.contains("pub fn DecryptName"));
+        let runtime_sdk = std::fs::read_to_string(runtime_sdk_path_for(&rust_path)).unwrap();
+        assert!(runtime_sdk.contains("Generated selected runtime SDK companion"));
+        assert!(!runtime_sdk.contains("Generated from current-invocation semantic discovery"));
+        assert!(!runtime_sdk.contains("constexpr PathEdge"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
