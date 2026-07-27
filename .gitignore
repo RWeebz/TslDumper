@@ -5,6 +5,7 @@
 # Generated dumper output and local captures
 /output/
 /output-pinned/
+/output-*/
 /out.txt
 /.scratch/
 

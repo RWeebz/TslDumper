@@ -1756,7 +1756,9 @@ fn keyed_xe_arguments_from_code(
                     let Ok(storage_rva) = u32::try_from(storage_rva) else {
                         continue;
                     };
-                    let pointer = memory.read_u64(module_base + u64::from(storage_rva))?;
+                    let Ok(pointer) = memory.read_u64(module_base + u64::from(storage_rva)) else {
+                        continue;
+                    };
                     keyed_load_seen = keyed_function_addresses.contains(&pointer);
                 }
                 if keyed_load_seen
@@ -2560,6 +2562,29 @@ fn keyed_transform_key(transform: CountTransform) -> Option<crate::engine::GName
 fn select_gnames_recipe(
     layouts: Vec<SemanticGNamesLayout>,
 ) -> anyhow::Result<(DiscoveredGNames, BTreeSet<String>)> {
+    let mut canonical_layouts = BTreeMap::new();
+    for layout in layouts {
+        let identity = (
+            layout.root.clone(),
+            layout.chunk_size,
+            layout.element_count_offset,
+            layout.chunk_count_offset,
+            layout.element_count_transform,
+            layout.chunk_count_transform,
+        );
+        canonical_layouts
+            .entry(identity)
+            .and_modify(|existing: &mut SemanticGNamesLayout| {
+                if layout.count_width > existing.count_width {
+                    *existing = layout.clone();
+                }
+            })
+            .or_insert(layout);
+    }
+    // Both widths reached this boundary only after decoding the same bounded
+    // counts and proving the same exact chunk geometry. Preserve the widest
+    // successful read as the canonical representation of that one behavior.
+    let layouts = canonical_layouts.into_values().collect::<Vec<_>>();
     let [layout]: [SemanticGNamesLayout; 1] = layouts
         .try_into()
         .map_err(|layouts: Vec<SemanticGNamesLayout>| {
@@ -4612,15 +4637,25 @@ mod tests {
     }
 
     #[test]
-    fn decoded_keyed_call_data_flow_yields_its_runtime_key_argument() {
+    fn decoded_keyed_call_data_flow_ignores_unreadable_unrelated_storage() {
         let module_base = 0x1_0000_0000;
         let code_rva = 0x1000u32;
+        let valid_code_rva = 0x1100u32;
         let storage_rva = 0x2000u32;
+        let unreadable_storage_rva = 0x2800u32;
         let key = 0x483E_C435u32;
+        let mut unrelated = vec![0xB9];
+        unrelated.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        unrelated.extend_from_slice(&[0x48, 0x8B, 0x05]);
+        let unrelated_next_rva = code_rva + unrelated.len() as u32 + 4;
+        let unrelated_displacement =
+            i64::from(unreadable_storage_rva) - i64::from(unrelated_next_rva);
+        unrelated.extend_from_slice(&(unrelated_displacement as i32).to_le_bytes());
+        unrelated.extend_from_slice(&[0xFF, 0xD0]);
         let mut bytes = vec![0xB9];
         bytes.extend_from_slice(&key.to_le_bytes());
         bytes.extend_from_slice(&[0x48, 0x8B, 0x05]);
-        let next_instruction_rva = code_rva + bytes.len() as u32 + 4;
+        let next_instruction_rva = valid_code_rva + bytes.len() as u32 + 4;
         let displacement = i64::from(storage_rva) - i64::from(next_instruction_rva);
         bytes.extend_from_slice(&(displacement as i32).to_le_bytes());
         bytes.extend_from_slice(&[0xFF, 0xD0]);
@@ -4629,11 +4664,18 @@ mod tests {
                 timestamp: 1,
                 image_size: 0x3000,
             },
-            sections: vec![ExecutableSection {
-                name: ".text".into(),
-                rva: code_rva,
-                bytes,
-            }],
+            sections: vec![
+                ExecutableSection {
+                    name: ".unrelated".into(),
+                    rva: code_rva,
+                    bytes: unrelated,
+                },
+                ExecutableSection {
+                    name: ".text".into(),
+                    rva: valid_code_rva,
+                    bytes,
+                },
+            ],
             writable_sections: vec![],
         };
         let keyed_function = 0x0000_0002_0000;
@@ -5171,6 +5213,44 @@ mod tests {
         let error = select_gnames_recipe(vec![layout, other]).unwrap_err();
 
         assert!(error.to_string().contains("exactly one"));
+    }
+
+    #[test]
+    fn gnames_recipe_collapses_equivalent_count_width_aliases_to_the_widest_proven_read() {
+        let root = SemanticGNamesCandidate {
+            root: SemanticGNamesRoot {
+                root_recipe: SemanticGNamesRootRecipe {
+                    storage_rva: 0x2000,
+                    root_xe_steps: Vec::new(),
+                },
+                chunks_offset: 0x10,
+                chunks_key: None,
+                entry_header_key: None,
+            },
+            root_pointer: 0x0000_0002_0000,
+            anchors: BTreeSet::from([
+                "None".into(),
+                "Class".into(),
+                "Object".into(),
+                "Package".into(),
+            ]),
+        };
+        let narrow = SemanticGNamesLayout {
+            root,
+            chunk_size: 64,
+            element_count_offset: 0,
+            chunk_count_offset: 8,
+            count_width: 4,
+            element_count_transform: CountTransform::XeDefault,
+            chunk_count_transform: CountTransform::XeDefault,
+        };
+        let mut wide = narrow.clone();
+        wide.count_width = 8;
+
+        let (recipe, _) = select_gnames_recipe(vec![narrow, wide])
+            .expect("behaviorally identical count-width aliases must not remain ambiguous");
+
+        assert_eq!(recipe.count_width, 8);
     }
 
     #[test]

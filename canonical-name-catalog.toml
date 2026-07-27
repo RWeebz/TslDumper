@@ -36,3 +36,26 @@ raw_name = "ParticleModule"
 package = "Engine"
 owner_kind = "class"
 raw_name = "ParticleModuleOrbit"
+
+[[aliases]]
+id = "engine-player-controller-acknowledged-pawn-v1"
+canonical_alias = "AcknowledgedPawn"
+evidence = [
+  "Exact directly declaring Engine.PlayerController owner in the current captured inheritance graph",
+  "Encrypted UObject-reference property targets exact Engine.Pawn at offset 0x4C8 with the complete captured fingerprint",
+]
+
+[aliases.selector]
+kind = "property"
+raw_name = "*f354dd8dab"
+offset = 1224
+size = 16
+array_dim = 1
+cpp_type = "TEncryptedObjectPtr<APawn>"
+property_class = "EncryptedObjectProperty"
+flags = 77687162291617792
+
+[aliases.selector.owner]
+package = "Engine"
+owner_kind = "class"
+raw_name = "PlayerController"

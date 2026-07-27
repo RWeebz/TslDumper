@@ -679,3 +679,100 @@ removed from the production catalog. See
 [tslgame-reflection-function-flags-refresh-20260727.md](tslgame-reflection-function-flags-refresh-20260727.md)
 for the exact static/live match accounting, AOB rationale, semantic probes, and
 remaining live-acceptance boundary.
+
+## 2026-07-27 UEnum entry-orientation correction
+
+A fresh Driver Memory Transport capture against PID `10180` reached the retained
+ReflectionLayout selector after completing the GNames and GObjects stages, then
+failed closed at `UEnum.Names/name-index`. The diagnostic retained under
+`output-sdk-driver-20260727-202050-skip-data/diagnostics/` accounted for 45
+examined member candidates, zero viable candidates, and zero accepted
+candidates. No SDK was promoted.
+
+The process and the read-only reconstructed module remain bound to PE timestamp
+`0x6A59CC87`, `SizeOfImage = 0x19CE9000`, and SHA-256
+`17F13F0B9E100CEC5A02150604FFCC97477C7CBFCDCE606F62BCBD86045D9F20`.
+This is the same identity as the reviewed reflection evidence above. The
+catalog locators and the `UEnum::Names +0x48` array role did not drift.
+
+The failure was selector/fixture drift. Production derived the UEnum entry word
+from `UObjectTransforms::name_index_high`, forcing `entry +0x4` for this
+invocation. That flag describes the independent protected UObject-name decoder
+word and is not authority for the plain FName layout stored in UEnum pairs. The
+reviewed live entries instead carry the non-`None` enumerator index at
+`entry +0x0`; `entry +0x4` resolves to the `None` companion and cannot close the
+role.
+
+The selector now evaluates both bounded FName word orientations (`+0x0` and
+`+0x4`) against every retained UEnum cohort and requires exactly one complete
+`(Names member, name-index word)` pair. It no longer accepts a word orientation
+from UObject discovery. Replay coverage proves the current-build `+0x0` result
+at the catalog/live-selector boundary and separately proves that two distinct
+semantically closing orientations remain ambiguous. No Pattern Catalog entry
+or known numeric layout was added to production selection.
+
+### Live acceptance and readable-pointer rejection
+
+The next Driver Memory Transport retry (`output-sdk-driver-20260727-211959-skip-data`)
+again completed GNames and GObjects but produced no viable UEnum pair. A later
+Process Memory Transport retry (`output-sdk-process-20260727-221414-skip-data`)
+made the remaining false positive observable: both `(Names +0x48, word +0x0)`
+and `(Names +0x58, word +0x4)` passed the previous bounded-name predicate.
+
+A read-only Cheat Engine scan of 1,412 representative objects distinguished
+the candidates semantically. Entries under `+0x48` contained ordinary FName
+indices in the low dword and enum values in the adjacent qword. The apparent
+`+0x58/+0x4` names were instead the high dwords of aligned, readable user-space
+heap pointers such as `0x0000029F56FA5E20`; their adjacent qwords were allocation
+metadata, not enumerator values. A plain UEnum FName scalar therefore cannot be
+accepted when its complete eight-byte storage aliases a readable canonical heap
+address. Replay coverage preserves this live-shaped failure mode.
+
+With that semantic rejection in place, the Process Memory Transport capture at
+`output-sdk-process-20260727-222055-skip-data` selected the intended UEnum role
+and emitted the SDK successfully: 1,146,016 names and 227,044 object slots were
+captured. The later optional runtime reattach failed closed because the
+catalog-authorized GWorld stores yielded no viable World storage; the emitted
+SDK and `sdk-index.json` were deliberately preserved.
+
+The GWorld failure was not a stale locator. `--skip-data-sections` had omitted
+the bulk writable snapshot, while the catalog selector still tried to obtain
+its 16 decoded store qwords only from that snapshot. The production selector
+now falls back to bounded live reads for exactly those catalog-authorized
+eight-byte storages; it still performs no writable-image scan. The succeeding
+Process Memory Transport capture at
+`output-sdk-process-20260727-223226-skip-data` completed both attachments and
+runtime discovery with the same 1,146,016-name/227,044-object accounting.
+
+The selected workflow exposed a representation-only manifest drift: 18 hashed
+property path steps used their generated C++ spellings (`_hash`) instead of the
+schema-13 raw reflection spellings (`*hash`). Each replacement was checked
+against its exact package, owner kind, owner, and property in the enriched
+index. The canonical catalog now also binds the exact
+`Engine.PlayerController::*f354dd8dab` property fingerprint to
+`AcknowledgedPawn` for presentation.
+
+Runtime discovery cannot consume that presentation overlay, so the
+`AcknowledgedPawn` detector now falls back, only when the canonical declaration
+name is absent, to the unique directly declared encrypted UObject reference
+whose normalized target is exact `Engine.Pawn`. The current fingerprint includes
+`EncryptedObjectProperty`, `TEncryptedObjectPtr<APawn>`, one 16-byte element,
+and the exact normalized target; two such declarations remain ambiguous in
+replay coverage. No property name or member offset is hard-coded by the fallback.
+
+The final Process Memory Transport workflow at
+`output-selected-process-20260727-225645-skip-data` published the selected Rust
+catalog, provenance, and discovery report. `camera_manager` and `root_component`
+closed uniquely. `local_pawn` examined both authorized alternatives but remained
+missing because neither `AcknowledgedPawn` nor inherited `Controller::Pawn`
+contained enough non-null exact Pawn terminals in the current live state. The
+exact reflected numeric aliases `LOCAL_PAWN` and `ACKNOWLEDGED_PAWN` still
+published at `0x4C8`; no runtime recipe was fabricated for the null state.
+
+This run also established a read-only attachment fallback for protected targets.
+When Toolhelp module enumeration returned access denied despite a successful
+`OpenProcess`/`ReadProcessMemory` attachment, the process transport queried the
+target PEB through the existing handle and read `ImageBaseAddress`. The resolved
+base (`0x00007FF729D30000`) was then checked through the ordinary PE/module
+capture path. This avoids a driver round trip without hard-coding the current
+module base.

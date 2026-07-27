@@ -203,11 +203,6 @@ pub(crate) fn complete_reflection_layout_stage<M: MemoryReader>(
     catalog: &crate::pattern_catalog::DecodedPatternCatalog,
     completed: CompletedGObjectsStage,
 ) -> anyhow::Result<CompletedReflectionStage> {
-    let fname_name_index_offset = if completed.layout.uobject_decrypt.name_index_high {
-        4
-    } else {
-        0
-    };
     let selected = crate::reflection_layout::select_from_catalog_with_runtime_module(
         memory,
         captured_module,
@@ -215,7 +210,6 @@ pub(crate) fn complete_reflection_layout_stage<M: MemoryReader>(
         catalog,
         &completed.names,
         &completed.objects,
-        fname_name_index_offset,
     )
     .context("select one complete reflection ABI/layout from retained snapshots")?;
     let crate::reflection_layout::SelectedReflectionLayout {

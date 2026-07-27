@@ -1930,74 +1930,102 @@ fn select_enum_roles(
     objects: &ObjectSnapshot,
     names: &crate::names::GNames,
     candidates: &BTreeSet<u32>,
-    name_index_offset: u32,
 ) -> anyhow::Result<(u32, u32)> {
     let enums = cohort(objects, |object| objects.class_name(object) == Some("Enum"));
     if enums.is_empty() {
         anyhow::bail!("reflection selection requires a retained UEnum cohort");
     }
-    let mut pairs = BTreeSet::new();
-    if !matches!(name_index_offset, 0 | 4) {
-        anyhow::bail!(
-            "accepted UObject/FName orientation supplied invalid UEnum name-word offset 0x{name_index_offset:X}"
-        );
-    }
+    let mut evidence = BTreeMap::new();
     for offset in candidates.iter().copied().filter(|offset| offset % 8 == 0) {
-        let mut supported = 0usize;
-        let mut invalid = 0usize;
-        for enumeration in &enums {
-            let (Ok(data), Ok(count), Ok(capacity)) = (
-                memory.read_u64(enumeration.addr + u64::from(offset)),
-                memory.read_u32(enumeration.addr + u64::from(offset) + 8),
-                memory.read_u32(enumeration.addr + u64::from(offset) + 12),
-            ) else {
-                invalid += 1;
-                continue;
-            };
-            if count > 65_536 || capacity < count {
-                invalid += 1;
-                continue;
-            }
-            if count == 0 {
-                continue;
-            }
-            if data == 0 {
-                invalid += 1;
-                continue;
-            }
-            let mut sample_non_none = 0usize;
-            let mut sample_valid = true;
-            for index in 0..count.min(32) {
-                let Some(entry) = u64::from(index)
-                    .checked_mul(16)
-                    .and_then(|delta| data.checked_add(delta))
-                else {
-                    sample_valid = false;
-                    break;
+        for name_index_offset in [0, 4] {
+            let mut supported = BTreeSet::new();
+            let mut invalid = 0usize;
+            for enumeration in &enums {
+                let (Ok(data), Ok(count), Ok(capacity)) = (
+                    memory.read_u64(enumeration.addr + u64::from(offset)),
+                    memory.read_u32(enumeration.addr + u64::from(offset) + 8),
+                    memory.read_u32(enumeration.addr + u64::from(offset) + 12),
+                ) else {
+                    invalid += 1;
+                    continue;
                 };
-                let Ok(name_index) = memory.read_u32(entry + u64::from(name_index_offset)) else {
-                    sample_valid = false;
-                    break;
-                };
-                let Some(name) = names.cached(name_index as i32) else {
-                    sample_valid = false;
-                    break;
-                };
-                sample_non_none += usize::from(name != "None");
+                if count > 65_536 || capacity < count {
+                    invalid += 1;
+                    continue;
+                }
+                if count == 0 {
+                    continue;
+                }
+                if data == 0 {
+                    invalid += 1;
+                    continue;
+                }
+                let mut sample_non_none = 0usize;
+                let mut sample_valid = true;
+                for index in 0..count.min(32) {
+                    let Some(entry) = u64::from(index)
+                        .checked_mul(16)
+                        .and_then(|delta| data.checked_add(delta))
+                    else {
+                        sample_valid = false;
+                        break;
+                    };
+                    let Ok(fname_storage) = memory.read_u64(entry) else {
+                        sample_valid = false;
+                        break;
+                    };
+                    // A plain FName is scalar registry state. An aligned qword
+                    // that resolves as readable heap memory is a pointer-valued
+                    // container entry, even when its high dword happens to be
+                    // a small valid GNames index.
+                    if fname_storage & 7 == 0
+                        && (0x1_0000..=0x0000_7FFF_FFFF_FFFF).contains(&fname_storage)
+                        && memory.read_bytes(fname_storage, 1).is_ok()
+                    {
+                        sample_valid = false;
+                        break;
+                    }
+                    let Ok(name_index) = memory.read_u32(entry + u64::from(name_index_offset))
+                    else {
+                        sample_valid = false;
+                        break;
+                    };
+                    let Some(name) = names.cached(name_index as i32) else {
+                        sample_valid = false;
+                        break;
+                    };
+                    sample_non_none += usize::from(name != "None");
+                }
+                if sample_valid && sample_non_none > 0 {
+                    supported.insert(enumeration.addr);
+                } else {
+                    invalid += 1;
+                }
             }
-            if sample_valid && sample_non_none > 0 {
-                supported += 1;
-            } else {
-                invalid += 1;
-            }
-        }
-        let outlier_budget = semantic_outlier_budget(enums.len());
-        let required_support = enums.len().saturating_sub(outlier_budget);
-        if invalid <= outlier_budget && supported >= required_support && supported > 0 {
-            pairs.insert((offset, name_index_offset));
+            evidence.insert((offset, name_index_offset), (supported, invalid));
         }
     }
-    require_one("UEnum.Names/name-index", pairs, candidates.len())
+    let evidenced_enums = evidence
+        .values()
+        .flat_map(|(supported, _)| supported.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let evidenced_outlier_budget = semantic_outlier_budget(evidenced_enums.len());
+    let cohort_outlier_budget = semantic_outlier_budget(enums.len());
+    let pairs = evidence
+        .into_iter()
+        .filter_map(|(pair, (supported, invalid))| {
+            let missing_evidence = evidenced_enums.difference(&supported).count();
+            (invalid <= cohort_outlier_budget
+                && !supported.is_empty()
+                && missing_evidence <= evidenced_outlier_budget)
+                .then_some(pair)
+        })
+        .collect();
+    require_one(
+        "UEnum.Names/name-index",
+        pairs,
+        candidates.len().saturating_mul(2),
+    )
 }
 
 fn select_function_flags(
@@ -2309,27 +2337,7 @@ pub(crate) fn select_from_catalog(
     names: &crate::names::GNames,
     objects: &ObjectSnapshot,
 ) -> anyhow::Result<SelectedReflectionLayout> {
-    select_from_catalog_with_fname_orientation(memory, module, catalog, names, objects, 0)
-}
-
-#[cfg(test)]
-pub(crate) fn select_from_catalog_with_fname_orientation(
-    memory: &impl crate::memory::MemoryReader,
-    module: &CapturedModule,
-    catalog: &DecodedPatternCatalog,
-    names: &crate::names::GNames,
-    objects: &ObjectSnapshot,
-    fname_name_index_offset: u32,
-) -> anyhow::Result<SelectedReflectionLayout> {
-    select_from_catalog_with_options(
-        memory,
-        module,
-        catalog,
-        names,
-        objects,
-        fname_name_index_offset,
-        None,
-    )
+    select_from_catalog_with_options(memory, module, catalog, names, objects, None)
 }
 
 pub(crate) fn select_from_catalog_with_runtime_module(
@@ -2339,17 +2347,8 @@ pub(crate) fn select_from_catalog_with_runtime_module(
     catalog: &DecodedPatternCatalog,
     names: &crate::names::GNames,
     objects: &ObjectSnapshot,
-    fname_name_index_offset: u32,
 ) -> anyhow::Result<SelectedReflectionLayout> {
-    select_from_catalog_with_options(
-        memory,
-        module,
-        catalog,
-        names,
-        objects,
-        fname_name_index_offset,
-        Some(module_base),
-    )
+    select_from_catalog_with_options(memory, module, catalog, names, objects, Some(module_base))
 }
 
 fn select_from_catalog_with_options(
@@ -2358,7 +2357,6 @@ fn select_from_catalog_with_options(
     catalog: &DecodedPatternCatalog,
     names: &crate::names::GNames,
     objects: &ObjectSnapshot,
-    fname_name_index_offset: u32,
     module_base: Option<u64>,
 ) -> anyhow::Result<SelectedReflectionLayout> {
     let entries = catalog
@@ -2413,8 +2411,7 @@ fn select_from_catalog_with_options(
         )?;
     let (bool_byte_offset, bool_byte_mask, bool_field_mask) =
         select_bool_roles(memory, objects, candidates)?;
-    let (enum_names, enum_name_index) =
-        select_enum_roles(memory, objects, names, candidates, fname_name_index_offset)?;
+    let (enum_names, enum_name_index) = select_enum_roles(memory, objects, names, candidates)?;
     let function_flag_offsets = facts
         .function_flags_consumers
         .iter()
@@ -3284,7 +3281,6 @@ mod tests {
             &catalog,
             &baseline_names,
             &baseline_objects,
-            0,
         )
         .expect("baseline current-build layout");
 
@@ -3306,7 +3302,6 @@ mod tests {
             &relocated_catalog,
             &relocated_names,
             &relocated_objects,
-            0,
         )
         .expect("relocated code sites and retained objects preserve semantic selection");
 
@@ -3385,37 +3380,113 @@ mod tests {
     }
 
     #[test]
-    fn fname_companion_that_resolves_as_a_name_does_not_create_enum_index_ambiguity() {
+    fn two_live_uenum_name_word_orientations_are_ambiguous() {
         let module = current_build_module();
         let catalog = reflection_catalog(&module);
         let mut memory = FakeMemory::new();
         let names = retained_names(&mut memory);
         let objects = retained_objects(&mut memory);
-        memory.write_u32(0x7000_0000, 1);
+        memory.write_u32(0x7000_0000 + 4, 1);
+
+        let error = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect_err("two semantically closing entry orientations must remain ambiguous");
+
+        assert!(
+            error
+                .to_string()
+                .contains("UEnum.Names/name-index is ambiguous across 2 closing candidates")
+        );
+    }
+
+    #[test]
+    fn readable_heap_pointers_cannot_impersonate_uenum_fname_entries() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        let original = objects
+            .objects
+            .iter()
+            .find(|object| object.name == "Mode")
+            .expect("enum fixture");
+        let mut retained = objects.objects.clone();
+
+        for index in 0..20u64 {
+            let address = 0x6400_1000 + index * 0x1000;
+            let real_data = 0x7000_1000 + index * 0x100;
+            let false_data = 0x7200_1000 + index * 0x100;
+            let pointer_shaped_fname = 0x0000_0001_7300_0000 + index * 0x1000;
+            let extra = ObjectInfo {
+                addr: address,
+                index: retained.len() as i32,
+                class_ptr: original.class_ptr,
+                name: format!("PointerMode{index}"),
+                outer_ptr: 0,
+                field_next: 0,
+            };
+            memory.write(address, &vec![0u8; 0x200]);
+            memory.write_u64(address + 0x48, real_data);
+            memory.write_u32(address + 0x50, 1);
+            memory.write_u32(address + 0x54, 1);
+            memory.write_u32(real_data, 1);
+            memory.write_u32(real_data + 4, 0);
+            memory.write_u64(real_data + 8, index);
+
+            memory.write_u64(address + 0x58, false_data);
+            memory.write_u32(address + 0x60, 1);
+            memory.write_u32(address + 0x64, 1);
+            memory.write_u64(false_data, pointer_shaped_fname);
+            memory.write_u64(false_data + 8, 0);
+            memory.write(pointer_shaped_fname, &[0xAA]);
+            retained.push(extra);
+        }
+        let objects = ObjectSnapshot::from_objects(retained);
 
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
-            .expect("the FName companion must not be interpreted as the UEnum name index");
+            .expect("readable heap pointers must not close the scalar FName role");
+        assert_eq!(selected.value.uenum_names, 0x48);
+        assert_eq!(selected.value.uenum_name_index, 0);
+    }
+
+    #[test]
+    fn live_enum_semantics_select_the_first_uenum_entry_word() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+
+        // The first word resolves to a non-None enumerator while the companion
+        // is the None entry. The retained enum cohort therefore closes +0
+        // without borrowing the independent UObject/FName word orientation.
+        memory.write_u32(0x7000_0000, 1);
+        memory.write_u32(0x7000_0000 + 4, 0);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("retained UEnum semantics must select the first entry word");
 
         assert_eq!(selected.value.uenum_names, 0x48);
         assert_eq!(selected.value.uenum_name_index, 0);
     }
 
     #[test]
-    fn accepted_first_fname_word_drives_uenum_entry_orientation() {
+    fn uobject_word_orientation_does_not_override_live_uenum_entry_orientation() {
         let module = current_build_module();
         let catalog = reflection_catalog(&module);
         let mut memory = FakeMemory::new();
         let names = retained_names(&mut memory);
         let objects = retained_objects(&mut memory);
 
-        // Both words are valid GNames IDs. The accepted UObject/FName layout
-        // says the first word carries the name index, so the local enum
-        // selector must not choose the plausible companion word.
-        memory.write_u32(0x7000_0000, 1);
-        memory.write_u32(0x7000_0000 + 4, 0);
-
-        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
-            .expect("the accepted FName orientation must select the first UEnum entry word");
+        let selected = select_from_catalog_with_runtime_module(
+            &memory,
+            &module,
+            0x8000_0000,
+            &catalog,
+            &names,
+            &objects,
+        )
+        .expect("UEnum entry orientation must close from retained enum semantics");
 
         assert_eq!(selected.value.uenum_names, 0x48);
         assert_eq!(selected.value.uenum_name_index, 0);
@@ -4156,6 +4227,41 @@ mod tests {
 
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
             .expect("one enum array outlier must not erase the retained valid evidence");
+        assert_eq!(selected.value.uenum_names, 0x48);
+        assert_eq!(selected.value.uenum_name_index, 0);
+    }
+
+    #[test]
+    fn coherent_empty_enums_do_not_erase_the_evidenced_names_role() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        let original = objects
+            .objects
+            .iter()
+            .find(|object| object.name == "Mode")
+            .expect("enum fixture");
+        let mut retained = objects.objects.clone();
+
+        for index in 0..20u64 {
+            let address = 0x6400_1000 + index * 0x1000;
+            let extra = ObjectInfo {
+                addr: address,
+                index: retained.len() as i32,
+                class_ptr: original.class_ptr,
+                name: format!("EmptyMode{index}"),
+                outer_ptr: 0,
+                field_next: 0,
+            };
+            memory.write(address, &vec![0u8; 0x200]);
+            retained.push(extra);
+        }
+        let objects = ObjectSnapshot::from_objects(retained);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("coherent empty UEnums must be neutral to the evidenced Names role");
         assert_eq!(selected.value.uenum_names, 0x48);
         assert_eq!(selected.value.uenum_name_index, 0);
     }

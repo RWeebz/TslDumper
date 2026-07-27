@@ -97,12 +97,25 @@ struct CaptureArgs {
     /// Also reconstruct TslGame_dump.exe in the output directory
     #[arg(long)]
     dump_pe: bool,
+    /// Omit non-executable writable data sections from semantic module capture
+    #[arg(long)]
+    skip_data_sections: bool,
     /// Semantic mode: maximum identities used by each bounded runtime detector
     #[arg(long)]
     runtime_sample_limit: Option<usize>,
     /// Semantic mode: delay between temporal runtime samples in milliseconds
     #[arg(long)]
     runtime_interval_ms: Option<u64>,
+}
+
+impl CaptureArgs {
+    fn section_capture_policy(&self) -> bootstrap::SectionCapturePolicy {
+        if self.skip_data_sections {
+            bootstrap::SectionCapturePolicy::SkipDataSections
+        } else {
+            bootstrap::SectionCapturePolicy::Strict
+        }
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -228,6 +241,9 @@ fn select_run_route(args: &LiveArgs) -> anyhow::Result<RunRoute> {
         args.capture
             .runtime_interval_ms
             .map(|_| "--runtime-interval-ms"),
+        args.capture
+            .skip_data_sections
+            .then_some("--skip-data-sections"),
         args.selections.as_ref().map(|_| "--selections"),
         args.generate.then_some("--generate"),
         args.debug_discovery.then_some("--debug-discovery"),
@@ -746,9 +762,12 @@ where
             None => {
                 let attached = attach_capture_target(args, tuning, None)
                     .context("attach SDK/declaration capture phase")?;
-                let captured_module =
-                    bootstrap::capture_executable_sections(&attached.memory, attached.module_base)
-                        .context("validate the selected module's readable PE identity")?;
+                let captured_module = bootstrap::capture_executable_sections_with_policy(
+                    &attached.memory,
+                    attached.module_base,
+                    args.section_capture_policy(),
+                )
+                .context("validate the selected module's readable PE identity")?;
                 (attached, captured_module)
             }
         };
@@ -849,8 +868,11 @@ where
         let attached = attach_capture_target(args, tuning, pinned_pid)
             .context("reattach runtime/GWorld discovery phase")?;
         require_same_runtime_process(first_pid, attached.pid)?;
-        let captured_module =
-            bootstrap::capture_executable_sections(&attached.memory, attached.module_base)?;
+        let captured_module = bootstrap::capture_executable_sections_with_policy(
+            &attached.memory,
+            attached.module_base,
+            args.section_capture_policy(),
+        )?;
         let capture = live_capture::LiveRuntimeCapture::new(
             &attached.memory,
             attached.module_base,
@@ -984,8 +1006,12 @@ impl UnrealTargetAdapter for LiveUnrealTargetAdapter<'_> {
             self.tuning,
         )
         .context("attach the window-selected SDK/declaration capture phase")?;
-        let module = bootstrap::capture_executable_sections(&attached.memory, attached.module_base)
-            .context("capture and validate target module PE headers and readable sections")?;
+        let module = bootstrap::capture_executable_sections_with_policy(
+            &attached.memory,
+            attached.module_base,
+            self.args.section_capture_policy(),
+        )
+        .context("capture and validate target module PE headers and readable sections")?;
         Ok(ValidatedWindowTarget { attached, module })
     }
 
@@ -1233,6 +1259,30 @@ mod tests {
         assert!(help.contains("schema-13 semantic or pinned SDK indexes"));
         assert!(help.contains("pinned indexes require a sibling canonical overlay"));
         assert!(help.contains("selectors supported by the index authority"));
+    }
+
+    #[test]
+    fn sdk_dump_data_skip_is_explicit_and_opt_in() {
+        let strict =
+            Cli::try_parse_from(["dumper", "sdk-dump", "--pattern-catalog", "reviewed.yaml"])
+                .unwrap();
+        let Commands::SdkDump(strict) = strict.command else {
+            panic!("expected sdk-dump command");
+        };
+        assert!(!strict.capture.skip_data_sections);
+
+        let skipped = Cli::try_parse_from([
+            "dumper",
+            "sdk-dump",
+            "--pattern-catalog",
+            "reviewed.yaml",
+            "--skip-data-sections",
+        ])
+        .unwrap();
+        let Commands::SdkDump(skipped) = skipped.command else {
+            panic!("expected sdk-dump command");
+        };
+        assert!(skipped.capture.skip_data_sections);
     }
 
     #[test]
@@ -1778,6 +1828,7 @@ mod tests {
             process: "must-not-attach.exe".into(),
             output: output.clone(),
             dump_pe: false,
+            skip_data_sections: false,
             runtime_sample_limit: None,
             runtime_interval_ms: None,
         };
@@ -1831,6 +1882,7 @@ patterns:
             process: "must-not-attach.exe".into(),
             output: output.clone(),
             dump_pe: false,
+            skip_data_sections: false,
             runtime_sample_limit: None,
             runtime_interval_ms: None,
         };

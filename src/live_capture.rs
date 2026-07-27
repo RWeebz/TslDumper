@@ -498,6 +498,8 @@ where
             );
         }
         let discovered_gworld = match crate::gworld::discover_from_catalog(
+            self.memory,
+            self.module_base,
             &self.handoff.objects,
             &decrypt,
             &self.module.writable_sections,

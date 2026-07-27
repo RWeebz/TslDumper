@@ -682,6 +682,69 @@ impl ProcessMemory {
         Ok(Self { handle, read_pool })
     }
 
+    fn main_image_base_from_peb(&self) -> anyhow::Result<u64> {
+        use windows::Wdk::System::Threading::{
+            NtQueryInformationProcess, ProcessBasicInformation as PROCESS_BASIC_INFORMATION_CLASS,
+        };
+
+        #[repr(C)]
+        struct ProcessBasicInformation {
+            exit_status: i32,
+            peb_base_address: *mut std::ffi::c_void,
+            affinity_mask: usize,
+            base_priority: i32,
+            unique_process_id: usize,
+            inherited_from_unique_process_id: usize,
+        }
+
+        if std::mem::size_of::<usize>() != 8 {
+            anyhow::bail!("PEB main-image fallback requires a 64-bit Dumper process");
+        }
+        let mut information: ProcessBasicInformation = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        let information_size = u32::try_from(std::mem::size_of_val(&information))
+            .context("PROCESS_BASIC_INFORMATION size exceeds u32")?;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.handle,
+                PROCESS_BASIC_INFORMATION_CLASS,
+                (&mut information as *mut ProcessBasicInformation).cast(),
+                information_size,
+                &mut returned,
+            )
+        };
+        if status.0 < 0 {
+            anyhow::bail!(
+                "NtQueryInformationProcess(ProcessBasicInformation) failed with NTSTATUS 0x{:08X}",
+                status.0 as u32
+            );
+        }
+        if returned != 0 && returned < information_size {
+            anyhow::bail!(
+                "NtQueryInformationProcess returned 0x{returned:X} of 0x{information_size:X} bytes"
+            );
+        }
+        let peb = information.peb_base_address as usize as u64;
+        if peb == 0 {
+            anyhow::bail!("target ProcessBasicInformation contains a null PEB");
+        }
+
+        // In the native 64-bit PEB prefix, ImageBaseAddress is the second
+        // pointer after the four one-byte process flags (offset 0x10).
+        let prefix = self
+            .read_direct(peb, 0x18)
+            .context("read target PEB prefix for ImageBaseAddress")?;
+        let image_base = u64::from_le_bytes(
+            prefix[0x10..0x18]
+                .try_into()
+                .expect("fixed PEB image-base slice"),
+        );
+        if image_base == 0 {
+            anyhow::bail!("target PEB contains a null ImageBaseAddress");
+        }
+        Ok(image_base)
+    }
+
     fn read_direct(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
         use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 
@@ -848,8 +911,18 @@ impl AttachedProcess {
         let selected_pid = u64::from(pid);
         let (memory, pid, module_base) = match transport {
             MemoryTransport::Process => {
-                let module_base = find_module_base(pid, process)?;
                 let memory = ProcessMemory::attach(pid, tuning.read_workers)?;
+                let toolhelp_result = find_module_base(pid, process);
+                if let Err(error) = &toolhelp_result {
+                    tracing::warn!(
+                        pid,
+                        module = process,
+                        error = %format!("{error:#}"),
+                        "Toolhelp module enumeration failed; trying the read-only target PEB"
+                    );
+                }
+                let module_base =
+                    resolve_module_base(toolhelp_result, || memory.main_image_base_from_peb())?;
                 (SelectedMemory::Process(memory), selected_pid, module_base)
             }
             MemoryTransport::Driver => {
@@ -1077,6 +1150,20 @@ fn find_module_base(pid: u32, module_name: &str) -> anyhow::Result<u64> {
     result
 }
 
+fn resolve_module_base(
+    toolhelp_result: anyhow::Result<u64>,
+    peb_lookup: impl FnOnce() -> anyhow::Result<u64>,
+) -> anyhow::Result<u64> {
+    match toolhelp_result {
+        Ok(module_base) => Ok(module_base),
+        Err(toolhelp_error) => peb_lookup().map_err(|peb_error| {
+            anyhow::anyhow!(
+                "Toolhelp module lookup failed ({toolhelp_error:#}); target PEB main-image fallback failed ({peb_error:#})"
+            )
+        }),
+    }
+}
+
 fn wide_string(value: &[u16]) -> String {
     let end = value
         .iter()
@@ -1147,6 +1234,38 @@ mod tests {
         fn lookup(&self) -> anyhow::Result<Option<(u32, u32)>> {
             Ok(self.0)
         }
+    }
+
+    #[test]
+    fn module_base_falls_back_to_the_main_image_peb_when_toolhelp_is_denied() {
+        let selected = resolve_module_base(Err(anyhow::anyhow!("Toolhelp access denied")), || {
+            Ok(0x0000_7FF7_29D3_0000)
+        })
+        .expect("the readable target PEB must recover the main image base");
+
+        assert_eq!(selected, 0x0000_7FF7_29D3_0000);
+    }
+
+    #[test]
+    fn module_base_keeps_a_successful_toolhelp_result_without_peb_fallback() {
+        let selected = resolve_module_base(Ok(0x1400_0000), || {
+            panic!("PEB fallback must not run after Toolhelp succeeds")
+        })
+        .expect("Toolhelp module base");
+
+        assert_eq!(selected, 0x1400_0000);
+    }
+
+    #[test]
+    fn module_base_reports_both_toolhelp_and_peb_failures() {
+        let error = resolve_module_base(Err(anyhow::anyhow!("Toolhelp access denied")), || {
+            Err(anyhow::anyhow!("PEB read denied"))
+        })
+        .expect_err("both failed discovery mechanisms must stop attachment");
+        let detail = format!("{error:#}");
+
+        assert!(detail.contains("Toolhelp access denied"));
+        assert!(detail.contains("PEB read denied"));
     }
 
     #[test]

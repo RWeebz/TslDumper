@@ -16,7 +16,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "TslCharacter"
-property = "_1eb4cd735f"
+property = "*1eb4cd735f"
 
 [[reflection]]
 name = "TEAM_ID"
@@ -28,7 +28,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "TslCharacter"
-property = "_9c22d38e92"
+property = "*9c22d38e92"
 
 [[reflection]]
 name = "MESH"
@@ -88,7 +88,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "VehicleRiderComponent"
-property = "_5f4e4bb905"
+property = "*5f4e4bb905"
 
 [[reflection]]
 name = "REPLICATED_MOVEMENT"
@@ -106,7 +106,7 @@ property = "ReplicatedMovement"
 package = "Engine"
 owner_kind = "struct"
 owner = "RepMovement"
-property = "_ee6f6107eb"
+property = "*ee6f6107eb"
 
 [[reflection]]
 name = "SEAT_INDEX"
@@ -130,13 +130,13 @@ kind = "exact_path"
 package = "Engine"
 owner_kind = "class"
 owner = "PlayerCameraManager"
-property = "_6335449dc4"
+property = "*6335449dc4"
 
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
 owner = "*9d56dd3f63"
-property = "_46fa0679ed"
+property = "*46fa0679ed"
 
 [[reflection.selector.path]]
 package = "Engine"
@@ -154,13 +154,13 @@ kind = "exact_path"
 package = "Engine"
 owner_kind = "class"
 owner = "PlayerCameraManager"
-property = "_6335449dc4"
+property = "*6335449dc4"
 
 [[reflection.selector.path]]
 package = "Engine"
 owner_kind = "struct"
 owner = "*9d56dd3f63"
-property = "_46fa0679ed"
+property = "*46fa0679ed"
 
 [[reflection.selector.path]]
 package = "Engine"
@@ -190,7 +190,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "*fdc37f7e0a"
-property = "_c39f86b6f7"
+property = "*c39f86b6f7"
 
 [[reflection]]
 name = "CURRENT_WEAPON_INDEX"
@@ -202,13 +202,13 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "WeaponProcessorComponent"
-property = "_1b2cc5427b"
+property = "*1b2cc5427b"
 
 [[reflection.selector.path]]
 package = "TslGame"
 owner_kind = "struct"
 owner = "*1b2cc5427b"
-property = "_0dcab2c586"
+property = "*0dcab2c586"
 
 [[reflection]]
 name = "WEAPON_TRAJECTORY_DATA"
@@ -232,7 +232,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "WeaponTrajectoryData"
-property = "_d928d0001b"
+property = "*d928d0001b"
 
 [[reflection]]
 name = "MESH_3P"
@@ -244,7 +244,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "TslWeapon"
-property = "_a1810e71ce"
+property = "*a1810e71ce"
 
 [[reflection]]
 name = "FIRING_ATTACH_POINT"
@@ -256,7 +256,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "class"
 owner = "TslWeapon"
-property = "_7f2392564d"
+property = "*7f2392564d"
 
 [[reflection]]
 name = "SCOPING_ATTACH_POINT"
@@ -286,7 +286,7 @@ property = "WeaponConfig"
 package = "TslGame"
 owner_kind = "struct"
 owner = "*43f471a853"
-property = "_f48ff329e1"
+property = "*f48ff329e1"
 
 [[reflection]]
 name = "BALLISTIC_CURVE"
@@ -298,7 +298,7 @@ kind = "exact_path"
 package = "TslGame"
 owner_kind = "struct"
 owner = "*c25387fb78"
-property = "_cfe9e38b31"
+property = "*cfe9e38b31"
 
 [[reflection]]
 name = "FLOAT_CURVES"
@@ -310,7 +310,7 @@ kind = "exact_path"
 package = "Engine"
 owner_kind = "class"
 owner = "*0e108fdbdd"
-property = "_a289dc7667"
+property = "*a289dc7667"
 
 [[reflection]]
 name = "KEYS"
@@ -334,7 +334,7 @@ kind = "exact_path"
 package = "Engine"
 owner_kind = "class"
 owner = "PlayerController"
-property = "_f354dd8dab"
+property = "*f354dd8dab"
 
 [[reflection]]
 name = "PLAYER_STATE"
@@ -455,56 +455,81 @@ items = [
 ]
 
 [[layout.groups]]
-name = "nt"
-items = []
+name = "World"
+items = [
+    "GAME_INSTANCE",
+    "LOCAL_PLAYERS",
+    "CURRENT_LEVEL",
+    "ACTOR_CONTAINER",
+    "ACTORS_ARRAY",
+    "GAMESTATE_PLAYER_ARRAY",
+]
+
+[[layout.groups]]
+name = "Player"
+items = [
+    "LOCAL_PAWN_RECIPE",
+    "LOCAL_PAWN",
+    "PLAYER_CONTROLLER",
+    "CONTROLLER_PAWN",
+    "ACKNOWLEDGED_PAWN",
+    "PLAYER_STATE",
+    "PLAYER_NAME",
+    "ACCOUNT_ID",
+    "TEAM_NUMBER",
+    "TEAM_ID",
+    "CHARACTER_NAME",
+    "GENDER",
+    "SPECTATED_COUNT",
+    "DBNO_HEALTH",
+]
+
+[[layout.groups]]
+name = "Camera"
+items = [
+    "CAMERA_MANAGER_RECIPE",
+    "PLAYER_CAMERA_MANAGER",
+    "CAMERA_CACHE_LOCATION",
+    "CAMERA_CACHE_ROTATION",
+]
+
+[[layout.groups]]
+name = "Actor & Character"
+items = [
+    "ROOT_COMPONENT_RECIPE",
+    "ROOT_COMPONENT",
+    "RELATIVE_LOCATION",
+    "REPLICATED_MOVEMENT",
+    "MESH",
+    "ANIM_SCRIPT_INSTANCE",
+    "CHARACTER_MOVEMENT",
+]
+
+[[layout.groups]]
+name = "Weapons"
+items = [
+    "WEAPON_PROCESSOR",
+    "EQUIPPED_WEAPONS",
+    "CURRENT_WEAPON_INDEX",
+    "WEAPON_TRAJECTORY_DATA",
+    "TRAJECTORY_CONFIG",
+    "BALLISTIC_CURVE",
+    "FLOAT_CURVES",
+    "KEYS",
+    "MESH_3P",
+    "FIRING_ATTACH_POINT",
+    "SCOPING_ATTACH_POINT",
+    "WEAPON_CONFIG_WEAPON_CLASS",
+]
+
+[[layout.groups]]
+name = "Vehicles"
+items = [
+    "VEHICLE_RIDER_COMPONENT",
+    "LAST_VEHICLE_PAWN",
+    "SEAT_INDEX",
+]
 
 [[layout.groups]]
 name = "Unassigned"
-items = [
-    "ACCOUNT_ID",
-    "ACKNOWLEDGED_PAWN",
-    "ACTORS_ARRAY",
-    "ACTOR_CONTAINER",
-    "ANIM_SCRIPT_INSTANCE",
-    "BALLISTIC_CURVE",
-    "CAMERA_CACHE_LOCATION",
-    "CAMERA_CACHE_ROTATION",
-    "CAMERA_MANAGER_RECIPE",
-    "CHARACTER_MOVEMENT",
-    "CHARACTER_NAME",
-    "CONTROLLER_PAWN",
-    "CURRENT_LEVEL",
-    "CURRENT_WEAPON_INDEX",
-    "DBNO_HEALTH",
-    "EQUIPPED_WEAPONS",
-    "FIRING_ATTACH_POINT",
-    "FLOAT_CURVES",
-    "GAMESTATE_PLAYER_ARRAY",
-    "GAME_INSTANCE",
-    "GENDER",
-    "KEYS",
-    "LAST_VEHICLE_PAWN",
-    "LOCAL_PAWN",
-    "LOCAL_PAWN_RECIPE",
-    "LOCAL_PLAYERS",
-    "MESH",
-    "MESH_3P",
-    "PLAYER_CAMERA_MANAGER",
-    "PLAYER_CONTROLLER",
-    "PLAYER_NAME",
-    "PLAYER_STATE",
-    "RELATIVE_LOCATION",
-    "REPLICATED_MOVEMENT",
-    "ROOT_COMPONENT",
-    "ROOT_COMPONENT_RECIPE",
-    "SCOPING_ATTACH_POINT",
-    "SEAT_INDEX",
-    "SPECTATED_COUNT",
-    "TEAM_ID",
-    "TEAM_NUMBER",
-    "TRAJECTORY_CONFIG",
-    "VEHICLE_RIDER_COMPONENT",
-    "WEAPON_CONFIG_WEAPON_CLASS",
-    "WEAPON_PROCESSOR",
-    "WEAPON_TRAJECTORY_DATA",
-]
+items = []

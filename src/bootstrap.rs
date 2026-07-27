@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const SECTION_READ_CHUNK: usize = 0xE00;
+const SECTION_READ_RETRY_ATTEMPTS: usize = 6;
+const SECTION_READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Stable AOB candidate grammars authorized for current-invocation bootstrap.
 /// Match locations are never accepted by themselves; their decoded targets are
@@ -25,6 +27,67 @@ pub const GOBJECTS_PATTERN: &str = "48 6B DE 70 4C 8B 7C 24 20 4D 8B 37 42 83 7C
 pub const GWORLD_STORE_PATTERN_ID: &str = "tsl-gworld-direct-store-v1";
 #[cfg(test)]
 pub const GWORLD_STORE_PATTERN: &str = "48 89 05 ? ? ? ? 48 83 C4 28 C3 C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? 48 8B 44 24 ? 48 89 05 ? ? ? ? 48 83 C4 28 C3";
+
+fn read_section_chunks(
+    memory: &impl MemoryReader,
+    requests: &[(u64, usize)],
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let batch = memory.read_batch_results(requests);
+    if batch.len() != requests.len() {
+        anyhow::bail!(
+            "section batch returned {} results for {} requests",
+            batch.len(),
+            requests.len()
+        );
+    }
+    requests
+        .iter()
+        .copied()
+        .zip(batch)
+        .map(|((address, size), initial)| match initial {
+            Ok(bytes) if bytes.len() == size => Ok(bytes),
+            Ok(bytes) => retry_section_chunk(
+                memory,
+                address,
+                size,
+                format!(
+                    "section batch returned 0x{:X} of 0x{size:X} bytes at 0x{address:016X}",
+                    bytes.len()
+                ),
+            ),
+            Err(initial_error) => retry_section_chunk(
+                memory,
+                address,
+                size,
+                format!("section batch failed at 0x{address:016X}+0x{size:X} ({initial_error:#})"),
+            ),
+        })
+        .collect()
+}
+
+fn retry_section_chunk(
+    memory: &impl MemoryReader,
+    address: u64,
+    size: usize,
+    initial_detail: String,
+) -> anyhow::Result<Vec<u8>> {
+    let mut last_detail = String::new();
+    for attempt in 0..SECTION_READ_RETRY_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(SECTION_READ_RETRY_DELAY);
+        }
+        match memory.read_bytes(address, size) {
+            Ok(bytes) if bytes.len() == size => return Ok(bytes),
+            Ok(bytes) => {
+                last_detail = format!("direct retry returned 0x{:X} bytes", bytes.len());
+            }
+            Err(error) => last_detail = format!("{error:#}"),
+        }
+    }
+    anyhow::bail!(
+        "{initial_detail}; strict direct retries failed after {SECTION_READ_RETRY_ATTEMPTS} attempts; last failure: {last_detail}"
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutableSection {
@@ -47,6 +110,12 @@ pub struct CapturedModule {
     /// Writable image sections retained for semantic global discovery. They
     /// are never searched by bootstrap AOB locators.
     pub writable_sections: Vec<WritableSection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionCapturePolicy {
+    Strict,
+    SkipDataSections,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -210,6 +279,14 @@ pub fn capture_executable_sections(
     memory: &impl MemoryReader,
     module_base: u64,
 ) -> anyhow::Result<CapturedModule> {
+    capture_executable_sections_with_policy(memory, module_base, SectionCapturePolicy::Strict)
+}
+
+pub fn capture_executable_sections_with_policy(
+    memory: &impl MemoryReader,
+    module_base: u64,
+    policy: SectionCapturePolicy,
+) -> anyhow::Result<CapturedModule> {
     let headers = memory
         .read_bytes(module_base, 0x1000)
         .context("capture target module PE headers")?;
@@ -250,6 +327,16 @@ pub fn capture_executable_sections(
         if !executable && !writable {
             continue;
         }
+        let name = section_name(&headers[section..section + 8]);
+        if policy == SectionCapturePolicy::SkipDataSections && writable && !executable {
+            let display_name = if name.is_empty() {
+                "<unnamed>"
+            } else {
+                name.as_str()
+            };
+            tracing::warn!(section = %display_name, "Skipping non-executable writable module section by explicit capture policy");
+            continue;
+        }
         let virtual_size = read_u32(&headers, section + 8).context("read section size")?;
         let rva = read_u32(&headers, section + 12).context("read section RVA")?;
         if rva == 0 || virtual_size == 0 {
@@ -261,7 +348,7 @@ pub fn capture_executable_sections(
         if end > image_size {
             anyhow::bail!(
                 "captured section {} exceeds image size: RVA 0x{rva:08X}, size 0x{virtual_size:X}",
-                section_name(&headers[section..section + 8])
+                name
             );
         }
         let requests = (0..virtual_size as usize)
@@ -273,12 +360,8 @@ pub fn capture_executable_sections(
                 )
             })
             .collect::<Vec<_>>();
-        let chunks = memory.read_batch(&requests).with_context(|| {
-            format!(
-                "capture module section {} at RVA 0x{rva:08X}",
-                section_name(&headers[section..section + 8])
-            )
-        })?;
+        let chunks = read_section_chunks(memory, &requests)
+            .with_context(|| format!("capture module section {} at RVA 0x{rva:08X}", name))?;
         let mut bytes = Vec::with_capacity(virtual_size as usize);
         for chunk in chunks {
             bytes.extend_from_slice(&chunk);
@@ -286,7 +369,6 @@ pub fn capture_executable_sections(
         if bytes.len() != virtual_size as usize {
             anyhow::bail!("captured executable section length changed during attach");
         }
-        let name = section_name(&headers[section..section + 8]);
         if executable {
             sections.push(ExecutableSection {
                 name: name.clone(),
@@ -662,6 +744,111 @@ fn section_name(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TEST_MODULE_BASE: u64 = 0x0000_0001_4000_0000;
+
+    fn data_section_test_image() -> (crate::memory::FakeMemory, Vec<u8>) {
+        let mut headers = vec![0u8; 0x1000];
+        headers[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        headers[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        headers[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+        let coff = 0x84;
+        headers[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes());
+        headers[coff + 4..coff + 8].copy_from_slice(&1u32.to_le_bytes());
+        headers[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        let optional = coff + 20;
+        headers[optional + 0x38..optional + 0x3C].copy_from_slice(&0x4000u32.to_le_bytes());
+
+        let section_table = optional + 0xF0;
+        let text = section_table;
+        headers[text..text + 8].copy_from_slice(b".text\0\0\0");
+        headers[text + 8..text + 12].copy_from_slice(&0x20u32.to_le_bytes());
+        headers[text + 12..text + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        headers[text + 36..text + 40].copy_from_slice(&IMAGE_SCN_MEM_EXECUTE.to_le_bytes());
+
+        let data = section_table + 40;
+        headers[data..data + 8].copy_from_slice(b".data\0\0\0");
+        headers[data + 8..data + 12].copy_from_slice(&0x20u32.to_le_bytes());
+        headers[data + 12..data + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        headers[data + 36..data + 40].copy_from_slice(&IMAGE_SCN_MEM_WRITE.to_le_bytes());
+
+        let unnamed_data = section_table + 80;
+        headers[unnamed_data + 8..unnamed_data + 12].copy_from_slice(&0x20u32.to_le_bytes());
+        headers[unnamed_data + 12..unnamed_data + 16].copy_from_slice(&0x3000u32.to_le_bytes());
+        headers[unnamed_data + 36..unnamed_data + 40]
+            .copy_from_slice(&IMAGE_SCN_MEM_WRITE.to_le_bytes());
+
+        let text_bytes = vec![0x90; 0x20];
+        let mut memory = crate::memory::FakeMemory::new();
+        memory.write(TEST_MODULE_BASE, &headers);
+        memory.write(TEST_MODULE_BASE + 0x1000, &text_bytes);
+        (memory, text_bytes)
+    }
+
+    struct TransientSectionReadFailures {
+        memory: crate::memory::FakeMemory,
+        section_address: u64,
+        failures_remaining: AtomicUsize,
+    }
+
+    impl MemoryReader for TransientSectionReadFailures {
+        fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            if address == self.section_address
+                && self
+                    .failures_remaining
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                        remaining.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                anyhow::bail!("transient section read failure");
+            }
+            self.memory.read_bytes(address, size)
+        }
+    }
+
+    #[test]
+    fn section_capture_retries_a_transient_batch_failure_without_omitting_executable_bytes() {
+        let (memory, text_bytes) = data_section_test_image();
+        let memory = TransientSectionReadFailures {
+            memory,
+            section_address: TEST_MODULE_BASE + 0x1000,
+            failures_remaining: AtomicUsize::new(3),
+        };
+
+        let captured = capture_executable_sections_with_policy(
+            &memory,
+            TEST_MODULE_BASE,
+            SectionCapturePolicy::SkipDataSections,
+        )
+        .expect("a strict direct retry must recover a transient executable-section read");
+
+        assert_eq!(captured.sections[0].bytes, text_bytes);
+        assert_eq!(memory.failures_remaining.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn data_skip_policy_omits_named_and_unnamed_data_without_relaxing_default_capture() {
+        let (memory, text_bytes) = data_section_test_image();
+
+        let captured = capture_executable_sections_with_policy(
+            &memory,
+            TEST_MODULE_BASE,
+            SectionCapturePolicy::SkipDataSections,
+        )
+        .expect("explicit data skip must not read an unavailable .data section");
+
+        assert_eq!(captured.sections.len(), 1);
+        assert_eq!(captured.sections[0].name, ".text");
+        assert_eq!(captured.sections[0].bytes, text_bytes);
+        assert!(captured.writable_sections.is_empty());
+
+        let error = capture_executable_sections(&memory, TEST_MODULE_BASE)
+            .expect_err("default capture must remain strict for unavailable .data")
+            .to_string();
+        assert!(error.contains("capture module section .data"));
+    }
 
     fn materialize(locator: LocatorDefinition, section_rva: u32, target_rva: u32) -> Vec<u8> {
         let pattern = AobPattern::parse(locator.pattern).unwrap();

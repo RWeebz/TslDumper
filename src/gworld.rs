@@ -7,7 +7,6 @@ use crate::sdk_snapshot::{
     DiscoveryDebugCandidate, DiscoveryDebugPointerStep, DiscoveryReference, RuntimeOffsetId,
     RuntimePointerRecipe,
 };
-#[cfg(test)]
 use anyhow::Context;
 #[cfg(test)]
 use std::collections::BTreeSet;
@@ -100,6 +99,23 @@ fn section_qword(sections: &[WritableSection], rva: u32) -> Option<u64> {
             section.bytes.get(offset..offset + 8)?.try_into().ok()?,
         ))
     })
+}
+
+fn catalog_storage_qword(
+    memory: &impl crate::memory::MemoryReader,
+    module_base: u64,
+    sections: &[WritableSection],
+    rva: u32,
+) -> anyhow::Result<u64> {
+    if let Some(raw) = section_qword(sections, rva) {
+        return Ok(raw);
+    }
+    let address = module_base
+        .checked_add(u64::from(rva))
+        .context("catalog GWorld storage address overflow")?;
+    memory
+        .read_u64(address)
+        .with_context(|| format!("read catalog-authorized GWorld storage at 0x{address:016X}"))
 }
 
 /// Finds GWorld from the union of two reproducible current-invocation sources:
@@ -216,8 +232,12 @@ pub fn discover(
 /// store decoder exposes every RIP-relative target; retained exact World
 /// identity after one current-invocation Xe transition determines viability.
 /// Raw values remain diagnostic evidence, never a production UWORLD recipe.
-/// A writable scan is intentionally not a fallback on this route.
+/// A writable scan is intentionally not a fallback on this route. When bulk
+/// writable-section capture is explicitly skipped, only the decoded eight-byte
+/// storage candidates are read through the live memory transport.
 pub(crate) fn discover_from_catalog(
+    memory: &impl crate::memory::MemoryReader,
+    module_base: u64,
     objects: &ObjectSnapshot,
     decrypt: &impl PointerDecrypt,
     sections: &[WritableSection],
@@ -251,8 +271,10 @@ pub(crate) fn discover_from_catalog(
     let mut candidates = BTreeMap::<(u32, RuntimePointerRecipe), u64>::new();
     let mut debug_candidates = Vec::with_capacity(targets.len());
     for (candidate_index, target) in targets.iter().enumerate() {
-        let Some(raw) = section_qword(sections, *target) else {
-            debug_candidates.push(DiscoveryDebugCandidate {
+        let raw = match catalog_storage_qword(memory, module_base, sections, *target) {
+            Ok(raw) => raw,
+            Err(error) => {
+                debug_candidates.push(DiscoveryDebugCandidate {
                 discovery: DiscoveryReference::Runtime(RuntimeOffsetId::GWorld),
                 candidate_index: candidate_index.try_into().unwrap_or(u32::MAX),
                 storage_rva: Some(*target),
@@ -266,12 +288,12 @@ pub(crate) fn discover_from_catalog(
                     selected_values: Vec::new(),
                 }],
                 accepted: false,
-                rejection_predicates: vec![
-                    "catalog-decoded storage is outside the captured readable writable sections"
-                        .into(),
-                ],
+                rejection_predicates: vec![format!(
+                    "catalog-decoded storage was not captured and its bounded live read failed: {error:#}"
+                )],
             });
-            continue;
+                continue;
+            }
         };
         let xe_decoded = decrypt.decrypt_ptr(raw);
         let raw_is_world = worlds.contains(&raw);
@@ -386,6 +408,7 @@ mod tests {
     use super::*;
     use crate::bootstrap::ExecutableSection;
     use crate::engine::ModuleIdentity;
+    use crate::memory::MemoryReader;
     use crate::objects::{ObjectInfo, ObjectSnapshot};
     use crate::pattern_catalog::{
         PatternCatalog, PatternDecoderKind, PatternEntry, PatternTargetKind,
@@ -404,6 +427,30 @@ mod tests {
     impl PointerDecrypt for XorDecrypt {
         fn decrypt_ptr(&self, value: u64) -> u64 {
             value ^ 0xA5A5_5A5A
+        }
+    }
+
+    #[derive(Default)]
+    struct SparseMemory(BTreeMap<u64, u8>);
+
+    impl SparseMemory {
+        fn write_u64(&mut self, address: u64, value: u64) {
+            for (offset, byte) in value.to_le_bytes().into_iter().enumerate() {
+                self.0.insert(address + offset as u64, byte);
+            }
+        }
+    }
+
+    impl MemoryReader for SparseMemory {
+        fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            (0..size)
+                .map(|offset| {
+                    self.0
+                        .get(&(address + offset as u64))
+                        .copied()
+                        .ok_or_else(|| anyhow::anyhow!("unreadable test address"))
+                })
+                .collect()
         }
     }
 
@@ -574,8 +621,15 @@ mod tests {
             bytes,
         };
 
-        let discovery =
-            discover_from_catalog(&objects(), &XorDecrypt, &[section], &catalog).unwrap();
+        let discovery = discover_from_catalog(
+            &SparseMemory::default(),
+            0,
+            &objects(),
+            &XorDecrypt,
+            &[section],
+            &catalog,
+        )
+        .unwrap();
         assert_eq!(discovery.rva, target_rva);
         assert_eq!(
             discovery.pointer_recipe,
@@ -602,6 +656,8 @@ mod tests {
         let mut raw_world_bytes = vec![0u8; 0x40];
         raw_world_bytes[0x08..0x10].copy_from_slice(&0x4000u64.to_le_bytes());
         let raw_world = discover_from_catalog(
+            &SparseMemory::default(),
+            0,
             &objects(),
             &XorDecrypt,
             &[WritableSection {
@@ -625,8 +681,15 @@ mod tests {
             rva: 0x5000,
             bytes: vec![0u8; 0x40],
         };
-        let error = discover_from_catalog(&objects(), &XorDecrypt, &[missing_section], &catalog)
-            .expect_err("an authorized store without a retained World must fail closed");
+        let error = discover_from_catalog(
+            &SparseMemory::default(),
+            0,
+            &objects(),
+            &XorDecrypt,
+            &[missing_section],
+            &catalog,
+        )
+        .expect_err("an authorized store without a retained World must fail closed");
         let failure = error;
         assert_eq!(failure.accounting().examined, 1);
         assert_eq!(failure.accounting().viable, 0);
@@ -674,6 +737,8 @@ mod tests {
         two_world_slots[0x08..0x10].copy_from_slice(&encrypted_world.to_le_bytes());
         two_world_slots[0x18..0x20].copy_from_slice(&encrypted_world.to_le_bytes());
         let error = discover_from_catalog(
+            &SparseMemory::default(),
+            0,
             &objects(),
             &XorDecrypt,
             &[WritableSection {
@@ -695,5 +760,54 @@ mod tests {
                     .iter()
                     .any(|reason| reason.contains("another storage"))
         }));
+    }
+
+    #[test]
+    fn catalog_route_reads_only_authorized_store_when_bulk_data_capture_is_skipped() {
+        let module_base = 0x0001_4000_0000_u64;
+        let instruction_rva = 0x100u32;
+        let target_rva = 0x5008u32;
+        let mut instruction = vec![0x48, 0x89, 0x05, 0, 0, 0, 0, 0xC3];
+        let displacement = target_rva as i64 - (instruction_rva + 7) as i64;
+        instruction[3..7].copy_from_slice(&(displacement as i32).to_le_bytes());
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x10_000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: instruction_rva,
+                bytes: instruction,
+            }],
+            writable_sections: Vec::new(),
+        };
+        let catalog = PatternCatalog {
+            schema_version: crate::pattern_catalog::PATTERN_CATALOG_SCHEMA_VERSION,
+            patterns: vec![PatternEntry {
+                id: "world-direct-store".into(),
+                target: PatternTargetKind::GWorld,
+                aob: "48 89 05 ?? ?? ?? ?? C3".into(),
+                decoder: PatternDecoderKind::GWorldDirectStoreV1,
+                max_matches: 1,
+            }],
+        }
+        .validate()
+        .unwrap()
+        .decode_all(&module)
+        .unwrap();
+        let mut memory = SparseMemory::default();
+        memory.write_u64(module_base + u64::from(target_rva), 0x4000 ^ 0xA5A5_5A5A);
+
+        let discovery =
+            discover_from_catalog(&memory, module_base, &objects(), &XorDecrypt, &[], &catalog)
+                .unwrap();
+
+        assert_eq!(discovery.rva, target_rva);
+        assert_eq!(discovery.world_address, 0x4000);
+        assert_eq!(
+            discovery.pointer_recipe,
+            RuntimePointerRecipe::CurrentInvocationXe
+        );
     }
 }

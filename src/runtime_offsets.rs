@@ -4,10 +4,11 @@ use crate::objects::ObjectSnapshot;
 use crate::sdk_snapshot::{
     AggregateIdentity, AggregateKind, BoundaryKind, BuildIdentity, CandidateAccounting, CaptureId,
     DiscoveryDebugCandidate, DiscoveryDebugPointerStep, DiscoveryDependency, DiscoveryOutcome,
-    DiscoveryReference, RuntimeArrayGeometry, RuntimeArrayOwner, RuntimeDiscoveryRecord,
-    RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathEdge, RuntimePathLocation,
-    RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe, RuntimeTransitionKind, SdkSelector,
-    SdkSnapshot, SemanticAnchor, ValidationEvidence, ValidationPredicate,
+    DiscoveryReference, ResolvedProperty, RuntimeArrayGeometry, RuntimeArrayOwner,
+    RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathEdge,
+    RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
+    RuntimeTransitionKind, SdkSelector, SdkSnapshot, SemanticAnchor, ValidationEvidence,
+    ValidationPredicate,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2641,13 +2642,54 @@ pub fn discover_selected_pointer_member(
     source_addresses: &[u64],
     spec: SelectedPointerMemberSpec<'_>,
 ) -> SelectedPointerMemberDiscovery {
-    let selector = SdkSelector {
+    let mut selector = SdkSelector {
         package: "Engine".into(),
         owner_kind: AggregateKind::Class,
         owner: spec.declaration_owner.into(),
         property: spec.property.into(),
     };
-    let matches = snapshot.exact_matches(&selector);
+    let mut matches = snapshot.exact_matches(&selector);
+    let used_acknowledged_pawn_fingerprint = matches.is_empty()
+        && spec.id == RuntimeOffsetId::AcknowledgedPawn
+        && spec.declaration_owner == "PlayerController"
+        && spec.target_class == "Pawn";
+    if used_acknowledged_pawn_fingerprint {
+        let owner = AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: spec.declaration_owner.into(),
+        };
+        matches = snapshot
+            .aggregate(&owner)
+            .into_iter()
+            .flat_map(|aggregate| {
+                aggregate
+                    .properties
+                    .iter()
+                    .filter(|property| {
+                        property.property_class == "EncryptedObjectProperty"
+                            && property.cpp_type == "TEncryptedObjectPtr<APawn>"
+                            && property.element_size == 16
+                            && property.size == 16
+                            && property.array_dim == 1
+                            && property.normalized_type.boundary == BoundaryKind::UObjectReference
+                            && property
+                                .normalized_type
+                                .target
+                                .as_ref()
+                                .is_some_and(|target| {
+                                    target.package == "Engine"
+                                        && target.owner_kind == AggregateKind::Class
+                                        && target.owner == spec.target_class
+                                })
+                    })
+                    .map(|property| ResolvedProperty { property })
+            })
+            .collect();
+        if let [resolved] = matches.as_slice() {
+            selector.property = resolved.property.name.clone();
+        }
+    }
     let unresolved = |outcome| SelectedPointerMemberDiscovery {
         record: RuntimeDiscoveryRecord {
             id: spec.id,
@@ -2674,10 +2716,15 @@ pub fn discover_selected_pointer_member(
     };
     if matches.len() != 1 {
         let diagnostic = format!(
-            "selected pointer role Engine.{}::{} resolved to {} exact directly declaring SDK declarations",
+            "selected pointer role Engine.{}::{} resolved to {} exact directly declaring SDK declarations{}",
             spec.declaration_owner,
             spec.property,
-            matches.len()
+            matches.len(),
+            if used_acknowledged_pawn_fingerprint {
+                " after the canonical name was absent and the complete encrypted Engine.Pawn-reference fingerprint was applied"
+            } else {
+                ""
+            }
         );
         if matches.is_empty() {
             return unresolved(DiscoveryOutcome::Missing { diagnostic });
@@ -7692,6 +7739,67 @@ mod tests {
                 RuntimePointerRecipe::Raw
             );
         }
+    }
+
+    #[test]
+    fn acknowledged_pawn_uses_unique_encrypted_pawn_fingerprint_when_name_is_raw() {
+        let (memory, objects, mut snapshot, controllers, pawns) = selected_pointer_fixture(0x40);
+        let property = &mut snapshot.packages.get_mut("Engine").unwrap().classes[0].properties[0];
+        property.name = "*f354dd8dab".into();
+        property.property_class = "EncryptedObjectProperty".into();
+        property.cpp_type = "TEncryptedObjectPtr<APawn>".into();
+        property.element_size = 16;
+        property.size = 16;
+
+        let discovery = discover_selected_pointer_member(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            &controllers,
+            acknowledged_pawn_spec(),
+        );
+
+        assert!(matches!(
+            discovery.record.outcome,
+            DiscoveryOutcome::Unique { .. }
+        ));
+        assert_eq!(discovery.terminal_addresses, pawns);
+        assert!(matches!(
+            &discovery.record.dependencies[0].discovery,
+            DiscoveryReference::ExactDeclaration(selector)
+                if selector.property == "*f354dd8dab"
+        ));
+    }
+
+    #[test]
+    fn duplicate_encrypted_pawn_fingerprints_remain_ambiguous() {
+        let (memory, objects, mut snapshot, controllers, _) = selected_pointer_fixture(0x40);
+        let properties = &mut snapshot.packages.get_mut("Engine").unwrap().classes[0].properties;
+        properties[0].name = "*f354dd8dab".into();
+        properties[0].property_class = "EncryptedObjectProperty".into();
+        properties[0].cpp_type = "TEncryptedObjectPtr<APawn>".into();
+        properties[0].element_size = 16;
+        properties[0].size = 16;
+        let mut duplicate = properties[0].clone();
+        duplicate.name = "*anotherraw".into();
+        properties.push(duplicate);
+
+        let discovery = discover_selected_pointer_member(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            &controllers,
+            acknowledged_pawn_spec(),
+        );
+
+        assert!(matches!(
+            discovery.record.outcome,
+            DiscoveryOutcome::Ambiguous { .. }
+        ));
+        assert_eq!(discovery.record.accounting.viable, 2);
+        assert!(discovery.record.dependencies.is_empty());
     }
 
     #[test]
