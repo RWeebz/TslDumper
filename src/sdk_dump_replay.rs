@@ -695,10 +695,7 @@ fn write_object(
     name_index: u32,
     outer: u64,
 ) {
-    memory.write_u64(
-        GOBJECTS_ARRAY + slot as u64 * layout.fuobject_item_size,
-        address,
-    );
+    memory.write_u64(GOBJECTS_ARRAY + slot as u64 * GOBJECT_ITEM_SIZE, address);
     let object_read_size = layout
         .uobject_size
         .max(layout.ufield_next.saturating_add(8) as usize)
@@ -742,7 +739,7 @@ fn current_build_fixture(mode: DriverBatchMode) -> CurrentBuildFixture {
 
     let chunk_size = engine.gnames.chunk_size as u64;
     assert_eq!(chunk_size, CURRENT_BUILD_GNAMES_CHUNK_SIZE);
-    assert_eq!(engine.layout.fuobject_item_size, GOBJECT_ITEM_SIZE);
+    assert_eq!(engine.item_layout.stride, GOBJECT_ITEM_SIZE);
     assert_eq!(
         (CURRENT_BUILD_GNAMES_ELEMENTS as u64).div_ceil(chunk_size),
         CURRENT_BUILD_GNAMES_CHUNKS as u64
@@ -854,7 +851,7 @@ fn current_build_fixture(mode: DriverBatchMode) -> CurrentBuildFixture {
         6,
         actor,
     );
-    memory.write_u64(GOBJECTS_ARRAY + 6 * engine.layout.fuobject_item_size, 0);
+    memory.write_u64(GOBJECTS_ARRAY + 6 * engine.item_layout.stride, 0);
 
     memory.write_u64(actor + engine.layout.ustruct_child_properties, property);
     memory.write_u32(actor + engine.layout.ustruct_properties_size, 0x10);
@@ -868,7 +865,7 @@ fn current_build_fixture(mode: DriverBatchMode) -> CurrentBuildFixture {
         memory: DriverReplayMemory {
             inner: memory,
             mode,
-            gobjects_end: GOBJECTS_ARRAY + GOBJECTS_COUNT as u64 * engine.layout.fuobject_item_size,
+            gobjects_end: GOBJECTS_ARRAY + GOBJECTS_COUNT as u64 * engine.item_layout.stride,
             changed_once: parking_lot::Mutex::new(Default::default()),
         },
         engine,
@@ -921,7 +918,7 @@ fn compact_driver_fixture(mode: DriverBatchMode) -> CurrentBuildFixture {
         COMPACT_GOBJECTS_COUNT,
     );
     fixture.memory.gobjects_end =
-        GOBJECTS_ARRAY + COMPACT_GOBJECTS_COUNT as u64 * fixture.engine.layout.fuobject_item_size;
+        GOBJECTS_ARRAY + COMPACT_GOBJECTS_COUNT as u64 * fixture.engine.item_layout.stride;
     install_module_image(&mut fixture.memory.inner, &fixture.module);
     fixture
 }
@@ -980,6 +977,7 @@ fn capture_and_emit_from_module(
             index_path: Some(output.join("sdk-index.json")),
         },
         Some(&result.capture.registries),
+        &crate::canonical_names::ValidatedCanonicalCatalog::load_reviewed()?,
     )?;
     Ok(result.summary)
 }
@@ -1091,6 +1089,14 @@ fn emitted_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                         }
                     }
                     output.insert(relative, serde_json::to_vec(&snapshot).unwrap());
+                } else if relative == Path::new("canonical-name-overlay.json") {
+                    let mut overlay: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(&path).expect("read replay canonical overlay"),
+                    )
+                    .expect("parse replay canonical overlay");
+                    overlay["capture_id"] =
+                        serde_json::Value::String("normalized-replay-capture".into());
+                    output.insert(relative, serde_json::to_vec(&overlay).unwrap());
                 } else {
                     output.insert(
                         relative,

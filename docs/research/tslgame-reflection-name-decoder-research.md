@@ -667,3 +667,15 @@ encoded Offset_Internal, type references, BoolProperty masks, Enum names/index,
 and FunctionFlags) against the retained fake-memory cohort. The live `ArrayDim`/
 `ElementSize` zero-ElementSize regression test also passes under the V3
 program-based decoder.
+
+## 2026-07-27 FunctionFlags locator correction
+
+The `+0x124` FunctionFlags conclusion above is superseded. The stricter
+role-specific refresh proved that the member-zeroer was unrelated code and that
+`+0x124` is consumed as small parameter-buffer metadata in the relevant
+function. A genuine Native-dispatch consumer nominates `UFunction + 0xE8`, and
+the varied retained function cohort selects it uniquely. The member-zeroer was
+removed from the production catalog. See
+[tslgame-reflection-function-flags-refresh-20260727.md](tslgame-reflection-function-flags-refresh-20260727.md)
+for the exact static/live match accounting, AOB rationale, semantic probes, and
+remaining live-acceptance boundary.

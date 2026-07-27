@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted; identity fingerprint amended by ADR 0021 and the no-index/no-TUI
+clause amended by ADR 0022
 
 ## Date
 
@@ -25,9 +26,10 @@ milestone, however, operators explicitly accept manual maintenance on every
 build change. Keeping the default SDK behind the unresolved generalized selector
 would make that research dependency part of the product contract.
 
-The reviewed target has PE timestamp `0x6A59CC87`, `SizeOfImage = 0x19CE9000`,
-and reconstructed-image SHA-256
-`17F13F0B9E100CEC5A02150604FFCC97477C7CBFCDCE606F62BCBD86045D9F20`.
+The reviewed target has PE timestamp `0x6A59CC87` and
+`SizeOfImage = 0x19CE9000`. ADR 0021 replaces this ADR's original full mapped
+image hash gate with the stable reviewed `.text` identity because runtime
+decryption and writable state make whole reconstructed images invocation-local.
 Current-build research also records narrow locators and the complete registry,
 UObject, and V3 reflection recipes required by the existing traversal and
 renderer.
@@ -45,10 +47,10 @@ closed 50-case address-selected `UProperty::SetupOffset` program. Comments cite
 the reviewed current-build research. The archived engine definition remains a
 test fixture and is not used by this route.
 
-Pinned authority becomes usable only after all three module identity fields
-match. The identity check precedes locator resolution, pinned registry/layout
-reads, and artifact writes. A mismatch reports expected and observed timestamp,
-image size, and SHA-256.
+Pinned authority becomes usable only after the complete stable code identity
+matches: timestamp, image size, and reviewed `.text` name/RVA/size/SHA-256. The
+identity check precedes locator resolution, pinned registry/layout reads, and
+artifact writes. A mismatch reports every expected and observed field.
 
 After that gate, the operation:
 
@@ -113,8 +115,8 @@ SDK publication boundary.
   production run could silently become a long research capture and obscure the
   real pinned-definition failure.
 - **Match only timestamp and image size** — rejected because distinct binaries
-  can share coarse PE metadata; all three reviewed identity fields are a
-  conjunction.
+  can share coarse PE metadata; the stable `.text` fingerprint remains part of
+  the conjunction.
 - **Copy the archived fixture or sibling TslDumper numbers** — rejected because
   they target other code and are behavioral/output references only.
 - **Persist a build-pinned SDK index using semantic record kinds** — rejected

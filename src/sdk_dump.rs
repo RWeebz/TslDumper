@@ -204,10 +204,11 @@ where
         if let Some(cached) = cache.get(&current) {
             break cached.clone();
         }
-        if path.len() >= 128 {
-            break MetaclassResolution::Invalid(
-                "UStruct.SuperStruct chain exceeded 128 retained objects".into(),
-            );
+        if path.len() >= generator.snapshot.max_link_walk_nodes() {
+            break MetaclassResolution::Invalid(format!(
+                "UStruct.SuperStruct chain exceeded the capture safety limit of {} retained objects",
+                generator.snapshot.max_link_walk_nodes()
+            ));
         }
         if !seen.insert(current) {
             break MetaclassResolution::Invalid(format!(
@@ -271,7 +272,7 @@ where
 {
     let mut current = object.addr;
     let mut seen = HashSet::new();
-    for _ in 0..128 {
+    for _ in 0..generator.snapshot.max_link_walk_nodes() {
         if !seen.insert(current) {
             anyhow::bail!("UStruct.SuperStruct cycle reached 0x{current:016X}");
         }
@@ -820,7 +821,8 @@ where
             None
         };
         Ok(SdkProperty {
-            name: sanitize_identifier(&info.name),
+            name: info.name.clone(),
+            property_class: class_name.to_owned(),
             cpp_type,
             offset,
             element_size,
@@ -1006,7 +1008,7 @@ where
             }
         }
         params.sort_by_key(|param| param.property.offset);
-        let function_name = sanitize_identifier(&info.name);
+        let function_name = info.name.clone();
         let source = SdkDeclarationIdentity::Function(SdkFunctionIdentity {
             owner: owner.clone(),
             name: function_name.clone(),
@@ -1090,7 +1092,7 @@ where
                     owner_kind: owner_type.kind,
                     owner: owner_info.name.clone(),
                 },
-                name: sanitize_identifier(&super_function.name),
+                name: super_function.name.clone(),
             }),
         )
     }
@@ -1121,7 +1123,7 @@ where
                 let name = self.names.cached(name_index).with_context(|| {
                     format!("UEnum name index {name_index} is absent from the GNames cache")
                 })?;
-                variants.push((sanitize_identifier(enum_leaf_name(&name)), value));
+                variants.push((enum_leaf_name(&name).to_owned(), value));
             }
         }
         Ok(SdkEnum {
@@ -1200,7 +1202,7 @@ pub fn emit_snapshot(
     );
     let result = (|| -> anyhow::Result<()> {
         std::fs::create_dir_all(output_dir).context("create SDK output directory")?;
-        write_model(&output_dir.join("DUMP"), snapshot)?;
+        write_model(&output_dir.join("DUMP"), snapshot, None)?;
         pipeline_stage.progress(snapshot.packages.len().saturating_add(2) as u64);
         if let Some(registries) = registries {
             let mut names = String::new();
@@ -1243,7 +1245,21 @@ pub fn emit_snapshot(
     }
 }
 
-fn write_model(output_dir: &Path, model: &SdkModel) -> anyhow::Result<()> {
+pub fn emit_canonical_snapshot(
+    snapshot: &SdkSnapshot,
+    resolved: &crate::canonical_names::ResolvedCanonicalNames,
+    output_dir: &Path,
+) -> anyhow::Result<()> {
+    let canonical = resolved.materialize(snapshot);
+    write_model(output_dir, &canonical, Some(resolved))
+        .context("render mandatory canonical companion SDK from the detached snapshot")
+}
+
+fn write_model(
+    output_dir: &Path,
+    model: &SdkModel,
+    canonical: Option<&crate::canonical_names::ResolvedCanonicalNames>,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(output_dir)?;
     let mut planned_files = HashMap::<String, (&str, String)>::new();
     for (package_name, package) in &model.packages {
@@ -1272,7 +1288,7 @@ fn write_model(output_dir: &Path, model: &SdkModel) -> anyhow::Result<()> {
             let file_name = format!("{file_stem}_struct.h");
             std::fs::write(
                 output_dir.join(&file_name),
-                render_struct_header(package_name, package, model),
+                render_struct_header(package_name, package, model, canonical),
             )?;
             tracing::debug!(
                 package = package_name,
@@ -1291,7 +1307,7 @@ fn write_model(output_dir: &Path, model: &SdkModel) -> anyhow::Result<()> {
         let file_name = format!("{file_stem}_classes.h");
         std::fs::write(
             output_dir.join(&file_name),
-            render_class_header(package_name, package, model),
+            render_class_header(package_name, package, model, canonical),
         )?;
         tracing::debug!(
             package = package_name,
@@ -1304,21 +1320,31 @@ fn write_model(output_dir: &Path, model: &SdkModel) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn render_struct_header(_package_name: &str, package: &SdkPackage, _model: &SdkModel) -> String {
+fn render_struct_header(
+    _package_name: &str,
+    package: &SdkPackage,
+    _model: &SdkModel,
+    canonical: Option<&crate::canonical_names::ResolvedCanonicalNames>,
+) -> String {
     let mut output = String::new();
     for sdk_enum in &package.enums {
-        render_enum(&mut output, sdk_enum);
+        render_enum(&mut output, sdk_enum, canonical);
     }
     for sdk_struct in &package.structs {
-        render_aggregate(&mut output, sdk_struct);
+        render_aggregate(&mut output, sdk_struct, canonical);
     }
     output
 }
 
-fn render_class_header(_package_name: &str, package: &SdkPackage, _model: &SdkModel) -> String {
+fn render_class_header(
+    _package_name: &str,
+    package: &SdkPackage,
+    _model: &SdkModel,
+    canonical: Option<&crate::canonical_names::ResolvedCanonicalNames>,
+) -> String {
     let mut output = String::new();
     for class in &package.classes {
-        render_aggregate(&mut output, class);
+        render_aggregate(&mut output, class, canonical);
     }
     output
 }
@@ -1380,22 +1406,45 @@ fn cpp_identifiers(value: &str) -> impl Iterator<Item = &str> {
         .filter(|part| !part.is_empty())
 }
 
-fn render_enum(output: &mut String, sdk_enum: &SdkEnum) {
+fn render_enum(
+    output: &mut String,
+    sdk_enum: &SdkEnum,
+    canonical: Option<&crate::canonical_names::ResolvedCanonicalNames>,
+) {
     writeln!(output, "// Enum {}.{}", sdk_enum.package, sdk_enum.name).unwrap();
+    if canonical.is_some_and(|canonical| {
+        canonical
+            .display(&crate::canonical_names::CanonicalIdentity::Enum {
+                package: sdk_enum.package.clone(),
+                raw_name: sdk_enum.name.clone(),
+            })
+            .is_some()
+    }) {
+        writeln!(output, "// Raw reflected name: {}", sdk_enum.name).unwrap();
+    }
     writeln!(output, "enum class {} : uint8_t {{", sdk_enum.cpp_name).unwrap();
     let mut used = HashSet::new();
     for (index, (name, value)) in sdk_enum.variants.iter().enumerate() {
-        let mut unique = name.clone();
+        let mut unique = sanitize_identifier(name);
         if !used.insert(unique.clone()) {
             unique = format!("{unique}_{index}");
             used.insert(unique.clone());
+        }
+        if let Some(raw) = canonical.and_then(|canonical| {
+            canonical.raw_variant_name(&sdk_enum.package, &sdk_enum.name, *value, name)
+        }) {
+            writeln!(output, "\t// Raw reflected name: {raw}").unwrap();
         }
         writeln!(output, "\t{unique} = {value},").unwrap();
     }
     output.push_str("};\n\n");
 }
 
-fn render_aggregate(output: &mut String, aggregate: &SdkAggregate) {
+fn render_aggregate(
+    output: &mut String,
+    aggregate: &SdkAggregate,
+    canonical: Option<&crate::canonical_names::ResolvedCanonicalNames>,
+) {
     writeln!(
         output,
         "// {} {}.{}",
@@ -1404,6 +1453,15 @@ fn render_aggregate(output: &mut String, aggregate: &SdkAggregate) {
         aggregate.name
     )
     .unwrap();
+    if canonical.is_some_and(|canonical| {
+        canonical
+            .display(&crate::canonical_names::CanonicalIdentity::Aggregate {
+                identity: aggregate.identity(),
+            })
+            .is_some()
+    }) {
+        writeln!(output, "// Raw reflected name: {}", aggregate.name).unwrap();
+    }
     writeln!(
         output,
         "// Size: 0x{:04X} (Inherited: 0x{:04X})",
@@ -1417,14 +1475,16 @@ fn render_aggregate(output: &mut String, aggregate: &SdkAggregate) {
     output.push_str(" {");
     render_properties(
         output,
+        &aggregate.identity(),
         &aggregate.properties,
         aggregate.super_size,
         aggregate.size,
+        canonical,
     );
     if !aggregate.functions.is_empty() {
         output.push('\n');
         for function in &aggregate.functions {
-            render_function(output, function);
+            render_function(output, &aggregate.identity(), function, canonical);
         }
     }
     output.push_str("\n};\n\n");
@@ -1453,13 +1513,23 @@ fn sdk_object_display_name(full_name: &str) -> String {
     )
 }
 
-fn render_properties(output: &mut String, properties: &[SdkProperty], start: u32, total_size: u32) {
+fn render_properties(
+    output: &mut String,
+    owner: &crate::sdk_snapshot::AggregateIdentity,
+    properties: &[SdkProperty],
+    start: u32,
+    total_size: u32,
+    canonical: Option<&crate::canonical_names::ResolvedCanonicalNames>,
+) {
     let mut cursor = start.min(total_size);
     let mut bit_cursor = 0u32;
     let mut padding_index = 0usize;
     let mut used_names = HashSet::new();
 
     for property in properties {
+        let raw_reflected_name = canonical.and_then(|canonical| {
+            canonical.raw_property_name(owner, property.offset, &property.name)
+        });
         if property.offset > cursor {
             if bit_cursor > 0 {
                 cursor = cursor.saturating_add(1);
@@ -1472,7 +1542,7 @@ fn render_properties(output: &mut String, properties: &[SdkProperty], start: u32
             }
         }
 
-        let mut name = property.name.clone();
+        let mut name = sanitize_identifier(&property.name);
         if !used_names.insert(name.clone()) {
             name = format!("{}_0x{:X}", name, property.offset);
             used_names.insert(name.clone());
@@ -1481,6 +1551,9 @@ fn render_properties(output: &mut String, properties: &[SdkProperty], start: u32
         if let Some(mask) = property.bool_mask {
             let bit = mask.trailing_zeros().min(7);
             if property.offset < cursor.saturating_sub((bit_cursor > 0) as u32) {
+                if let Some(raw) = raw_reflected_name {
+                    write!(output, "\n\t// Raw reflected name: {raw}").unwrap();
+                }
                 write!(
                     output,
                     "\n\t// uint8_t {name} : 1; // 0x{:04X}(0x01) overlapping bool",
@@ -1501,6 +1574,9 @@ fn render_properties(output: &mut String, properties: &[SdkProperty], start: u32
                 .unwrap();
             }
             let width = mask.count_ones().max(1);
+            if let Some(raw) = raw_reflected_name {
+                write!(output, "\n\t// Raw reflected name: {raw}").unwrap();
+            }
             write!(
                 output,
                 "\n\t{} {name} : {width}; // 0x{:04X}(0x01) mask 0x{mask:02X}",
@@ -1526,6 +1602,9 @@ fn render_properties(output: &mut String, properties: &[SdkProperty], start: u32
         } else {
             String::new()
         };
+        if let Some(raw) = raw_reflected_name {
+            write!(output, "\n\t// Raw reflected name: {raw}").unwrap();
+        }
         write!(
             output,
             "\n\t{} {}{}; // 0x{:04X}(0x{:04X})",
@@ -1553,7 +1632,34 @@ fn write_padding(output: &mut String, offset: u32, size: u32, _index: usize) {
     .unwrap();
 }
 
-fn render_function(output: &mut String, function: &SdkFunction) {
+fn render_function(
+    output: &mut String,
+    owner: &crate::sdk_snapshot::AggregateIdentity,
+    function: &SdkFunction,
+    canonical: Option<&crate::canonical_names::ResolvedCanonicalNames>,
+) {
+    if let Some(raw) =
+        canonical.and_then(|canonical| canonical.raw_function_name(owner, &function.name))
+    {
+        write!(output, "\n\t// Raw reflected name: {raw}").unwrap();
+    }
+    for param in &function.params {
+        if let Some(raw) = canonical.and_then(|canonical| {
+            canonical.raw_parameter_name(
+                owner,
+                &function.name,
+                param.property.offset,
+                &param.property.name,
+            )
+        }) {
+            write!(
+                output,
+                "\n\t// Raw reflected parameter name: {raw} -> {}",
+                sanitize_identifier(&param.property.name)
+            )
+            .unwrap();
+        }
+    }
     let return_property = function
         .params
         .iter()
@@ -1569,7 +1675,7 @@ fn render_function(output: &mut String, function: &SdkFunction) {
     write!(
         output,
         "\n\t{static_prefix}{return_type} {}(",
-        function.name
+        sanitize_identifier(&function.name)
     )
     .unwrap();
     let mut first = true;
@@ -1591,7 +1697,7 @@ fn render_function(output: &mut String, function: &SdkFunction) {
         {
             output.push('&');
         }
-        write!(output, " {}", property.name).unwrap();
+        write!(output, " {}", sanitize_identifier(&property.name)).unwrap();
     }
     output.push(')');
     if function.flags & FUNC_CONST != 0 {
@@ -1600,7 +1706,8 @@ fn render_function(output: &mut String, function: &SdkFunction) {
     write!(
         output,
         "; // Function {} // flags 0x{:08X}",
-        function.name, function.flags
+        sanitize_identifier(&function.name),
+        function.flags
     )
     .unwrap();
 }
@@ -1627,7 +1734,7 @@ fn enum_leaf_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 
-fn sanitize_identifier(value: &str) -> String {
+pub(crate) fn sanitize_identifier(value: &str) -> String {
     let mut output = String::with_capacity(value.len().max(1));
     for (index, character) in value.chars().enumerate() {
         let valid = character == '_' || character.is_ascii_alphanumeric();
@@ -1938,6 +2045,7 @@ mod tests {
     fn property(name: &str, cpp_type: &str, offset: u32, size: u32) -> SdkProperty {
         SdkProperty {
             name: name.into(),
+            property_class: "FixtureProperty".into(),
             cpp_type: cpp_type.into(),
             offset,
             element_size: size,
@@ -1966,13 +2074,69 @@ mod tests {
         properties.sort_by_key(|value| (value.offset, value.bool_mask.unwrap_or(0)));
         let mut output = String::new();
 
-        render_properties(&mut output, &properties, 0, 0x10);
+        render_properties(
+            &mut output,
+            &AggregateIdentity {
+                package: "Test".into(),
+                owner_kind: AggregateKind::Struct,
+                owner: "Test".into(),
+            },
+            &properties,
+            0,
+            0x10,
+            None,
+        );
 
         assert!(output.contains("char pad_0[0x4]; // 0x0000(0x0004)"));
         assert!(output.contains("bool Visible : 1; // 0x0008(0x01)"));
         assert!(output.contains("char pad_8_1 : 1;"));
         assert!(output.contains("bool Enabled : 1; // 0x0008(0x01)"));
         assert!(output.contains("char pad_9[0x3]; // 0x0009(0x0003)"));
+    }
+
+    #[test]
+    fn rendering_sanitizes_member_spellings_without_mutating_raw_identities() {
+        let owner = AggregateIdentity {
+            package: "Test".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Owner".into(),
+        };
+        let raw_property = property("*raw-member", "int32_t", 0, 4);
+        let mut output = String::new();
+        render_properties(
+            &mut output,
+            &owner,
+            std::slice::from_ref(&raw_property),
+            0,
+            4,
+            None,
+        );
+        assert!(output.contains("int32_t _raw_member;"));
+        assert_eq!(raw_property.name, "*raw-member");
+
+        let raw_function = SdkFunction {
+            name: "do-work".into(),
+            flags: 0,
+            params: vec![SdkParam {
+                property: property("class", "int32_t", 0, 4),
+            }],
+        };
+        output.clear();
+        render_function(&mut output, &owner, &raw_function, None);
+        assert!(output.contains("void do_work(int32_t class_)"));
+        assert_eq!(raw_function.name, "do-work");
+        assert_eq!(raw_function.params[0].property.name, "class");
+
+        let raw_enum = SdkEnum {
+            package: "Test".into(),
+            name: "Mode".into(),
+            cpp_name: "EMode".into(),
+            variants: vec![("bad-value".into(), 7)],
+        };
+        output.clear();
+        render_enum(&mut output, &raw_enum, None);
+        assert!(output.contains("bad_value = 7"));
+        assert_eq!(raw_enum.variants[0].0, "bad-value");
     }
 
     #[test]
@@ -2149,7 +2313,16 @@ mod tests {
         };
         let mut output = String::new();
 
-        render_function(&mut output, &function);
+        render_function(
+            &mut output,
+            &AggregateIdentity {
+                package: "Test".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "Test".into(),
+            },
+            &function,
+            None,
+        );
 
         assert!(output.contains("static bool GetThing(const FThing& Input) const;"));
     }
@@ -2232,14 +2405,61 @@ mod tests {
             }],
         };
 
+        const EXPECTED_STRUCT: &str = "// Enum Test.Mode\nenum class EMode : uint8_t {\n\tOff = 0,\n\tOn = 1,\n};\n\n// ScriptStruct Test.Vector\n// Size: 0x000C (Inherited: 0x0000)\nstruct FVector {\n\tfloat X; // 0x0000(0x0004)\n\tfloat Y; // 0x0004(0x0004)\n\tfloat Z; // 0x0008(0x0004)\n};\n\n";
+        const EXPECTED_CLASS: &str = "// Class Test.Base\n// Size: 0x0004 (Inherited: 0x0000)\nstruct UBase {\n\tint32_t Id; // 0x0000(0x0004)\n};\n\n// Class Test.Child\n// Size: 0x0018 (Inherited: 0x0004)\nstruct UChild : UBase {\n\tFVector Position; // 0x0004(0x000C)\n\tbool Visible : 1; // 0x0010(0x01) mask 0x01\n\tchar pad_10_1 : 1; // 0x0010(0x01)\n\tbool Enabled : 1; // 0x0010(0x01) mask 0x04\n\tchar pad_11[0x3]; // 0x0011(0x0003)\n\tuint32_t Tail; // 0x0014(0x0004)\n\n\tstatic bool IsReady() const; // Function IsReady // flags 0x10002000\n};\n\n";
+
         assert_eq!(
-            render_struct_header("Test", &package, &SdkModel::default()),
-            "// Enum Test.Mode\nenum class EMode : uint8_t {\n\tOff = 0,\n\tOn = 1,\n};\n\n// ScriptStruct Test.Vector\n// Size: 0x000C (Inherited: 0x0000)\nstruct FVector {\n\tfloat X; // 0x0000(0x0004)\n\tfloat Y; // 0x0004(0x0004)\n\tfloat Z; // 0x0008(0x0004)\n};\n\n"
+            render_struct_header("Test", &package, &SdkModel::default(), None),
+            EXPECTED_STRUCT
         );
         assert_eq!(
-            render_class_header("Test", &package, &SdkModel::default()),
-            "// Class Test.Base\n// Size: 0x0004 (Inherited: 0x0000)\nstruct UBase {\n\tint32_t Id; // 0x0000(0x0004)\n};\n\n// Class Test.Child\n// Size: 0x0018 (Inherited: 0x0004)\nstruct UChild : UBase {\n\tFVector Position; // 0x0004(0x000C)\n\tbool Visible : 1; // 0x0010(0x01) mask 0x01\n\tchar pad_10_1 : 1; // 0x0010(0x01)\n\tbool Enabled : 1; // 0x0010(0x01) mask 0x04\n\tchar pad_11[0x3]; // 0x0011(0x0003)\n\tuint32_t Tail; // 0x0014(0x0004)\n\n\tstatic bool IsReady() const; // Function IsReady // flags 0x10002000\n};\n\n"
+            render_class_header("Test", &package, &SdkModel::default(), None),
+            EXPECTED_CLASS
         );
+
+        let snapshot = SdkSnapshot {
+            packages: [("Test".into(), package)].into_iter().collect(),
+            ..SdkSnapshot::default()
+        };
+        let retained_snapshot = snapshot.clone();
+        let output_dir = std::env::temp_dir().join(format!(
+            "dumper_mandatory_canonical_raw_golden_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        snapshot
+            .emit_with_registries(
+                crate::sdk_snapshot::RequestedOutputs {
+                    cpp_directory: Some(output_dir.clone()),
+                    index_path: None,
+                },
+                None,
+                &crate::canonical_names::ValidatedCanonicalCatalog::empty_for(&snapshot),
+            )
+            .unwrap();
+
+        assert_eq!(snapshot, retained_snapshot);
+        assert_eq!(
+            std::fs::read(output_dir.join("DUMP/Test_struct.h")).unwrap(),
+            EXPECTED_STRUCT.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(output_dir.join("DUMP/Test_classes.h")).unwrap(),
+            EXPECTED_CLASS.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(output_dir.join("DUMP_CANONICAL/Test_struct.h")).unwrap(),
+            EXPECTED_STRUCT.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(output_dir.join("DUMP_CANONICAL/Test_classes.h")).unwrap(),
+            EXPECTED_CLASS.as_bytes()
+        );
+        assert!(output_dir.join("canonical-name-overlay.json").is_file());
+        std::fs::remove_dir_all(output_dir).unwrap();
     }
 
     #[test]
@@ -2326,7 +2546,7 @@ mod tests {
             },
         );
 
-        write_model(&output_dir, &model).expect("write SDK model");
+        write_model(&output_dir, &model, None).expect("write SDK model");
 
         assert!(output_dir.join("Engine_classes.h").exists());
         assert!(output_dir.join("Engine_struct.h").exists());
@@ -2375,7 +2595,7 @@ mod tests {
             .as_nanos();
         let output_dir = std::env::temp_dir().join(format!("dumper_sdk_display_collision_{nanos}"));
 
-        let error = write_model(&output_dir, &model).unwrap_err();
+        let error = write_model(&output_dir, &model, None).unwrap_err();
 
         assert!(error.to_string().contains("SDK display package collision"));
         assert!(!output_dir.join("Shared_classes.h").exists());

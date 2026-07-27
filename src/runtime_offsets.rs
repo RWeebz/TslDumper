@@ -4828,6 +4828,7 @@ mod tests {
     fn property(name: &str, offset: u32) -> SdkProperty {
         SdkProperty {
             name: name.into(),
+            property_class: "ObjectProperty".into(),
             cpp_type: "class ULevel*".into(),
             offset,
             element_size: 8,
@@ -4849,6 +4850,7 @@ mod tests {
     ) -> SdkProperty {
         SdkProperty {
             name: name.into(),
+            property_class: "FixtureProperty".into(),
             cpp_type: cpp_type.into(),
             offset,
             element_size: size,
@@ -4870,6 +4872,7 @@ mod tests {
         let (build, capture_id) = provenance();
         let mut snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -5326,6 +5329,7 @@ mod tests {
         let (build, capture_id) = provenance();
         SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -5742,6 +5746,7 @@ mod tests {
         let (build, capture_id) = provenance();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -5873,6 +5878,7 @@ mod tests {
         generated_actor.metaclass = "BlueprintGeneratedClass".into();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([
@@ -6086,6 +6092,7 @@ mod tests {
         let (build, capture_id) = provenance();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -6223,6 +6230,7 @@ mod tests {
         let (build, capture_id) = provenance();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -7435,6 +7443,7 @@ mod tests {
         let (build, capture_id) = provenance();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -7505,6 +7514,7 @@ mod tests {
         let (build, capture_id) = provenance();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([
@@ -7552,6 +7562,7 @@ mod tests {
         let (build, capture_id) = provenance();
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -7610,6 +7621,7 @@ mod tests {
         };
         let snapshot = SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -7798,6 +7810,7 @@ mod tests {
             let (build, capture_id) = provenance();
             let snapshot = SdkSnapshot {
                 schema_version: SDK_INDEX_SCHEMA_VERSION,
+                authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
                 provenance: SdkProvenance { build, capture_id },
                 declaration_relationships: Vec::new(),
                 packages: BTreeMap::from([(

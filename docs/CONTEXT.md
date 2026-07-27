@@ -3,7 +3,8 @@
 This document is the normative domain and production-authority guide for the
 Dumper workspace. ADRs record why the architecture changed; this document states
 the rules contributors must apply now. If historical documentation conflicts
-with this guide, follow ADR 0009 as scoped by ADR 0014 and this guide.
+with this guide, follow ADR 0009 as scoped by ADRs 0014, 0021, and 0022 and this
+guide.
 
 ## Production authority models
 
@@ -11,11 +12,16 @@ Production has two explicit, non-fallback authority models:
 
 1. **Reviewed Build-Pinned SDK Authority** is used only by implicit execution
    and `run` without `--semantic-discovery`. It applies to one source-defined
-   current build only after PE timestamp, `SizeOfImage`, and SHA-256 all match.
+   current build only after PE timestamp, `SizeOfImage`, and the reviewed
+   `.text` name/RVA/size/SHA-256 all match. The runtime image base and full
+   reconstructed-image hash are not identity gates because mutable/decrypted
+   mapped state varies by invocation.
    It may supply the reviewed XeDecrypt, GNames, GObjects, UObject, and V3
-   reflection recipes needed to emit C++ SDK headers, NamesDump, and ObjectsDump.
-   It emits no semantic SDK index, performs no Runtime Semantic Discovery, and
-   stops after transactional SDK publication.
+   reflection recipes needed to emit C++ SDK headers, NamesDump, ObjectsDump,
+   and a schema-13 SDK index with a distinct pinned authority binding. It
+   performs no Runtime Semantic Discovery and stops after transactional SDK
+   publication. A later explicit detached Offset Generator session may consume
+   the pinned index only for exact reflected-property workflows.
 2. **Current-Invocation Semantic Authority** is used by
    `run --semantic-discovery` and the existing research pipeline. It retains the
    closed authority model from ADR 0009 and the Pattern Catalog rules from ADR
@@ -25,6 +31,16 @@ There is no automatic fallback between these models. A pinned identity,
 locator, sanity, capture, or render failure leaves the prior artifact set
 unchanged. A future build requires an intentional definition update or a
 separate semantic-discovery investigation.
+
+Every successful SDK-producing operation in either authority model publishes
+one managed artifact set containing the unchanged raw SDK, a Canonical Name
+Overlay companion SDK, its machine-readable mapping sidecar, and the SDK index.
+Canonical
+processing is mandatory presentation after capture: it cannot generate, rank,
+select, validate, or repair an address, decoder, pointer recipe, reflection
+layout, declaration identity, relationship, or provenance. A missing,
+malformed, contradictory, or build-incompatible required Canonical Name Catalog
+fails publication and preserves the preceding complete artifact set.
 
 ### Current-invocation semantic invariant
 
@@ -64,7 +80,8 @@ candidate:
 No further static exception may be introduced through a comment, manifest,
 profile, fixture copied into production, fallback branch, or `src/engine.rs`.
 Build-Pinned SDK Authority exists only behind ADR 0014's complete identity gate,
-fixed sanity suite, limited outputs, and transactional publication boundary.
+fixed sanity suite, authority-gated output capabilities, and transactional
+publication boundary.
 Renaming a number as evidence, a default, or a bootstrap definition does not
 extend that authority.
 
@@ -75,9 +92,12 @@ extend that authority.
 The default, one-build production operation authorized by ADR 0014. It verifies
 the complete pinned module identity before resolving narrow locators or reading
 registries with reviewed layouts, performs one complete GNames Walk and one
-complete GObjects Walk, renders only from retained records, transactionally publishes
-the SDK/dumps, and stops. It is not Bootstrap Semantic Discovery and must never
-claim semantic provenance.
+complete GObjects Walk, renders only from retained records, transactionally
+publishes the SDK/dumps and its authority-discriminated SDK index, and stops. It
+is not Bootstrap Semantic Discovery and must never claim semantic provenance.
+Its index may later support detached canonical browsing and exact reflected
+Property Offset publication under the same reviewed-build binding; it cannot
+authorize semantic aliases, native values, GWorld, or runtime paths.
 
 ### Operational SDK Baseline
 
@@ -94,9 +114,10 @@ _Avoid_: last good known state, ADR 0007 rollback, profile-driven baseline.
 A captured representation of the target module's PE metadata and available
 image sections. A PE Dump is evidence about one image, not authority for an
 offset, and writing a reconstructed PE Dump is never required for capture.
-Build-Pinned SDK Capture does reconstruct the mapped image in memory because
-its SHA-256 is one mandatory identity field; writing those bytes remains
-optional.
+Build-Pinned SDK Capture reconstructs the mapped image in memory to parse the PE
+and fingerprint the reviewed `.text` section; writing the reconstructed image
+remains optional. Runtime-decrypted or writable sections may vary without
+changing the reviewed code identity.
 Authorized pattern discovery does require its bounded live search regions to be
 readable through the chosen Memory Transport. If those bytes or a selected
 decrypt target cannot be read, that bootstrap capability is unsupported and
@@ -209,17 +230,42 @@ one complete GObjects Walk.
 ### GObjects Registry Recipe
 
 The detached facts required to locate and walk GObjects, including storage,
-pointer decoding, count relation, item stride, and the UObject pointer's item
-location. A GObjects storage RVA alone is not a complete registry recipe. The
-Core Offset Catalog publishes this typed recipe directly as `GOBJECTS`.
+root-pointer decoding, count relation, and a complete GObjects Item Layout. The
+decoding applied to the registry root and the decoding applied to an item's
+UObject pointer are separate roles and must be recorded separately even when
+they happen to use the same transform. A GObjects storage RVA alone is not a
+complete registry recipe. The Core Offset Catalog publishes this typed recipe
+directly as `GOBJECTS`.
 
-_Avoid_: GObjects offset, object-array pointer.
+_Avoid_: GObjects offset, object-array pointer, GObjects encoding.
+
+### GObjects Item Layout
+
+The item stride, UObject-pointer member location and decoding, plus any
+explicitly consumed slot-identity member such as a serial number. It is nested
+inside the GObjects Registry Recipe. A slot-identity member may support
+before/after stability checks during a walk, but it is not a generated SDK
+offset unless a consumer contract independently requires it.
+
+_Avoid_: FUObjectItem constants, item encoding, serial offset as a top-level
+output.
 
 ### GObjects Walk
 
 The single complete, accounted traversal of every reported GObjects slot. It
 produces a retained Object Snapshot used by later discovery. Candidate probes
 are not a GObjects Walk, and later modules must not rescan the registry.
+
+### Capture Safety Policy
+
+Source-owned operational limits on untrusted live-memory work, such as maximum
+registry cardinality, maximum name payload, checked allocation, batch size, and
+link-walk limits. These values bound resource use and corruption exposure; they
+are not engine layout, discovery evidence, build identity, or generated
+offsets. Raising a policy limit requires resource and failure-path tests, not a
+layout-schema change.
+
+_Avoid_: MaximumObjects layout, MaximumNameLength layout, SDK ABI limit.
 
 ### GWorld
 
@@ -420,6 +466,19 @@ The reflection layout needed to read that graph is a bootstrap fact and must be
 proved independently; the resulting declarations are GObjects Reflection
 evidence.
 
+### Reflection Layout Role
+
+A member meaning consumed while traversing or rendering reflection, accepted by
+invariants specific to that meaning. Equal or nearby numeric offsets never make
+roles interchangeable: `UStruct.Children` and `UStruct.PropertyLink`, or
+`UFunction.FunctionFlags` and an unrelated small integer field, remain distinct
+facts. A code site may nominate a role candidate only when its instruction
+semantics are relevant to that role; bounded live validation must still accept
+exactly one candidate in the semantic-discovery route.
+
+_Avoid_: reflection metadata offset, closest known field, numerically plausible
+role.
+
 ### Generated Type Completeness
 
 The SDK contains every retained aggregate whose reflection metaclass derives
@@ -428,6 +487,52 @@ the aggregate's reflection-derived C++ presentation. It does not infer or
 replace obfuscated reflected identifiers with semantic names.
 
 _Avoid_: functional completeness, filter widening, semantic deobfuscation.
+
+### Canonical Name Catalog
+
+A closed, versioned, engine- and build-scoped presentation input containing
+reviewed alias proposals, exact raw declaration selectors, structural
+predicates, and human-readable presentation evidence. Catalog resolution has
+typed unique, missing, ambiguous, and conflicting outcomes; only a unique
+structural match may receive an alias. The catalog contains no accepted runtime
+address, RVA, decoder, pointer recipe, reflection offset, candidate priority, or
+fallback and is never capture or discovery authority.
+
+The retained SDK index stores member, function, parameter, and enum-variant
+spellings exactly as reflected and stores each property's reflection class as a
+separate structural fact from its rendered C++ type. Identifier sanitization
+and C++ keyword handling occur only after catalog resolution while rendering.
+
+_Avoid_: deobfuscation database, known-layout authority, offset-name source.
+
+### Canonical Name Overlay
+
+The mandatory, non-authoritative companion projection of a retained raw SDK
+Snapshot through one validated Canonical Name Catalog. It applies aliases only
+to display symbols after exact raw identities and relationships have been
+resolved, uses one symbol table for declarations and references, and records
+every catalog outcome in a capture-bound sidecar. Applied aliases retain the raw
+reflected spelling in deterministic comments. Each record includes its exact
+typed selector so the structural evidence is machine-readable. Missing,
+ambiguous, conflicting, or colliding aliases fall back to the raw sanitized
+symbol.
+
+The overlay performs no live-memory reads and cannot mutate NamesDump,
+ObjectsDump, the raw SDK tree, the raw SDK index, numeric layout, provenance, or
+candidate accounting. The primary raw SDK continues to satisfy Generated Type
+Completeness; the overlay is an additional presentation product, not a fourth
+authority model and not the sole SDK output.
+
+For a pinned Offset Generator session, the overlay is located beside the SDK
+index and must match its schema-supported catalog version, build provenance,
+and capture ID. Canonical aliases are primary TUI labels and search terms only;
+details and persisted selectors retain raw reflected spelling. A missing,
+malformed, mismatched, or colliding overlay blocks pinned TUI construction or
+falls back exactly as recorded by the validated resolver; it never repairs a
+selector.
+
+_Avoid_: canonical capture, corrected SDK, semantic SDK authority, optional
+pretty-name output.
 
 ### SDK Declaration Tree
 
@@ -459,15 +564,21 @@ _Avoid_: inherited offset, child-owned declaration, implicit selector fallback.
 
 ### Property Offset
 
-A member offset obtained from one exact reflected declaration in the current
-capture. Exact identity includes package, directly declaring owner kind and
-name, and reflected property name. Inheritance is not an implicit fallback.
-Duplicate matching declarations are ambiguity, not permission to choose one.
+A member offset obtained from one exact reflected declaration in an admissible
+SDK Snapshot. Under Current-Invocation Semantic Authority it is GObjects
+Reflection from that invocation. Under Reviewed Build-Pinned SDK Authority it
+is restricted to the exact retained declaration structurally validated for the
+accepted reviewed build and carries distinct pinned provenance. Exact identity
+includes package, directly declaring owner kind and name, and reflected
+property name. Inheritance is not an implicit fallback. Duplicate matching
+declarations are ambiguity, not permission to choose one.
 
 A controlled Semantic Alias may use typed structural predicates and a live
-runtime validator when obfuscation or renaming prevents an exact textual
-selector. It must still resolve exactly once. The manifest persists the
-semantic selector, never the resulting number.
+runtime validator under Current-Invocation Semantic Authority when obfuscation
+or renaming prevents an exact textual selector. It must still resolve exactly
+once. Reviewed Build-Pinned SDK Authority cannot resolve or publish Semantic
+Aliases. The manifest persists the semantic selector, never the resulting
+number.
 
 ### Native Offset
 
@@ -484,6 +595,11 @@ Discovery Targets, stable consumer aliases, explicit compatibility options,
 and the Selected Offset Layout. It may describe what to discover and how to
 present it, but it must not contain an accepted number, resolved value, AOB,
 production RVA, profile fallback, or manual authority.
+
+An Offset Manifest is authority-independent intent. Loading it under a weaker
+authority never deletes or converts unsupported semantic selectors, Runtime
+Discovery Targets, compatibility options, or layout entries. Those records
+remain visible and save losslessly, while capability checks block publication.
 
 ### Selected Offset Layout
 
@@ -515,9 +631,14 @@ _Avoid_: source comment, origin guess, external-reference source.
 
 The transactional consumer artifact produced by the selector workflow from one
 verified SDK index, one Offset Manifest, and the accepted results of its Runtime
-Discovery Request. It may contain Property Offset Aliases plus complete accepted
-Runtime Path Recipes and their Runtime Offset Aliases, plus the two accepted
-FName decoder functions derived from `UObjectLayout` bootstrap evidence. It is
+Discovery Request. Under Current-Invocation Semantic Authority it may contain
+Property Offset Aliases plus complete accepted Runtime Path Recipes and their
+Runtime Offset Aliases, plus the two accepted FName decoder functions derived
+from `UObjectLayout` bootstrap evidence. Under Reviewed Build-Pinned SDK
+Authority it may contain only exact reflected Property Offset Aliases with a
+typed reviewed-definition binding, capture ID, and exact raw selector path; its
+request and runtime availability are empty. Mixed unsupported intent blocks the
+entire selected publication rather than emitting a subset. The catalog is
 separate from the fixed Core Offset Catalog and cannot add fields to or
 implicitly replace that production contract.
 
@@ -568,12 +689,20 @@ _Avoid_: bootstrap offsets, runtime path, essential offsets.
 
 ### SDK index
 
-The detached, versioned, machine-readable result of a capture. It may carry
-complete typed discovery evidence into offline rendering or generation. A
-number loaded from the index is not independently authoritative: its discovery
-record must be admissible, internally complete, and bound to the index's build
-identity and capture ID. An old-schema or old-build index cannot be upgraded by
-labeling its stored numbers as semantic evidence.
+The detached, versioned, machine-readable result of a capture. Schema 13 has a
+required closed `authority_model`: `current_invocation_semantic` carries the
+existing complete typed discovery-evidence contract, while
+`reviewed_build_pinned` carries a reviewed definition ID/version and the exact
+timestamp, `SizeOfImage`, and `.text` name/RVA/size/SHA-256 binding. Pinned
+indexes retain declarations and relationships but contain no bootstrap/runtime
+records, Runtime Discovery Request, or runtime outcomes.
+
+A number loaded from an index is not independently authoritative. Semantic
+records must be admissible, internally complete, and bound to the root build
+and capture. Pinned reflected values must resolve uniquely through their exact
+raw selector and retain the root pinned binding and capture ID. Schema-12,
+missing-authority, unknown-authority, stale-definition, and old-build documents
+cannot be promoted or relabeled; they require recapture.
 
 ## Semantic-discovery stages and dependencies
 
@@ -706,9 +835,11 @@ or silently call a static engine definition.
 
 Build-Pinned SDK Capture fails before publication on identity mismatch, locator
 failure or ambiguity, unreadable roots, implausible registry metadata, a failed
-fixed UObject/reflection sample, registry traversal failure, or render failure.
-It never invokes semantic discovery as fallback. The outcome vocabulary below
-applies to the semantic-discovery detectors.
+fixed UObject/reflection sample, registry traversal failure, render failure, or
+staged index/overlay validation failure. It never invokes semantic discovery as
+fallback. Detached pinned selected publication validates exact selectors and
+all capability blockers before replacing Rust, provenance, or report files.
+The outcome vocabulary below applies to the semantic-discovery detectors.
 
 Every detector has explicit `unique`, `missing`, `ambiguous`, `unsupported`, or
 `read_failed` semantics. Equivalent typed names are acceptable, but their
@@ -740,7 +871,8 @@ must not be reported as newly generated or current.
 
 Every emitted constant must have a typed machine-readable provenance record.
 Free-form comments or an evidence string alone are insufficient. The schema is
-closed and versioned, rejects unknown fields, and records at least:
+closed and versioned and rejects unknown fields. In the semantic route it
+records at least:
 
 - output name and typed value;
 - one of `bootstrap_semantic`, `gobjects_reflection`, or `runtime_semantic`;
@@ -751,6 +883,12 @@ closed and versioned, rejects unknown fields, and records at least:
 - dependencies on earlier discovery records;
 - for reflection, the complete exact declaration path or typed Semantic Alias;
 - for an omission, its status and diagnostic with no selected value.
+
+A pinned Selected Offset Catalog uses `reviewed_build_pinned` only for an exact
+reflected Property Offset. That record contains the reviewed definition and
+module/code binding, root capture ID, exact raw selector path, and component
+offsets. It contains no semantic status, anchors, candidate accounting,
+bootstrap/runtime record, or GObjects Reflection claim.
 
 An accepted record must have `unique` status, exactly one accepted candidate,
 nonempty semantic anchors and validation evidence, an allowed typed value, and
@@ -764,6 +902,7 @@ kind:
 - `Bootstrap semantic discovery:`
 - `GObjects reflection:`
 - `Runtime semantic discovery:`
+- `Reviewed build-pinned SDK authority:`
 
 The generated number is an output of its evidence. It must never be read back as
 a future discovery input.
@@ -799,8 +938,11 @@ the module interface.
 Build-pinned tests additionally cover the complete identity conjunction before
 memory reads, bounded locator cardinality/extraction, fixed corruption cases,
 one complete walk per registry, the reviewed V3 address-selected decoder,
-retained-only rendering, transactional publication, the absence of semantic and
-post-SDK work, and byte-identical output across Memory Transports.
+retained-only rendering, transactional publication of the schema-13 index and
+canonical companion set, the absence of semantic and post-SDK work, and
+byte-identical output across Memory Transports. Detached tests bind the sibling
+overlay, derive TUI capabilities from authority, preserve unsupported manifest
+intent, and enforce all-or-nothing pinned reflected publication.
 
 ### Candidate accounting and ambiguity
 
@@ -844,7 +986,8 @@ explicitly test-only oracle fixtures remain legal.
 Before adding or changing an emitted constant, first identify whether it belongs
 to the narrowly scoped Build-Pinned SDK Capture or the semantic-discovery route.
 For build-pinned facts, document the exact identity, reviewed evidence, bounded
-locator/sanity failure, limited output consumer, and frozen regression fixture.
+locator/sanity failure, authority-gated output consumer, and frozen regression
+fixture.
 For semantic-discovery facts, answer all of the following:
 
 1. Which of the three allowed authorities produces it?

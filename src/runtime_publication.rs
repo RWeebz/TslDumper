@@ -202,8 +202,24 @@ pub struct GObjectsRegistryRecipe {
     pub count_storage_rva: HexU32,
     pub count_relation: StorageRelation,
     pub array_pointer: PointerDecoding,
-    pub item_stride: HexU32,
-    pub item_object_offset: HexU32,
+    pub item_layout: GObjectsItemLayoutRecipe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GObjectsSlotIdentityRecipe {
+    pub member_offset: HexU32,
+    pub width: crate::engine::SlotIdentityWidth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GObjectsItemLayoutRecipe {
+    pub stride: HexU32,
+    pub object_pointer_offset: HexU32,
+    pub object_pointer: PointerDecoding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_identity: Option<GObjectsSlotIdentityRecipe>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -738,6 +754,13 @@ fn gobjects_recipe(
     {
         anyhow::bail!("GOBJECTS count relation resolves outside the captured module");
     }
+    let pointer = |value: crate::sdk_snapshot::PointerDecodingValue| match value {
+        crate::sdk_snapshot::PointerDecodingValue::Raw => PointerDecoding::Raw,
+        crate::sdk_snapshot::PointerDecodingValue::Xe { key, secondary } => PointerDecoding::Xe {
+            key: key.map(HexU32),
+            secondary,
+        },
+    };
     Ok(GObjectsRegistryRecipe {
         array_storage_rva: HexU32(value.array_storage_rva),
         count_storage_rva: HexU32(count_storage as u32),
@@ -751,12 +774,18 @@ fn gobjects_recipe(
             },
             distance: HexU32(value.count_delta.unsigned_abs()),
         },
-        array_pointer: PointerDecoding::Xe {
-            key: Some(HexU32(value.array_xe_key)),
-            secondary: value.array_xe_secondary,
+        array_pointer: pointer(value.array_pointer),
+        item_layout: GObjectsItemLayoutRecipe {
+            stride: HexU32(value.item_layout.stride),
+            object_pointer_offset: HexU32(value.item_layout.object_pointer_offset),
+            object_pointer: pointer(value.item_layout.object_pointer),
+            slot_identity: value.item_layout.slot_identity.map(|identity| {
+                GObjectsSlotIdentityRecipe {
+                    member_offset: HexU32(identity.member_offset),
+                    width: identity.width,
+                }
+            }),
         },
-        item_stride: HexU32(value.item_stride),
-        item_object_offset: HexU32(value.item_object_offset),
     })
 }
 
@@ -1259,22 +1288,37 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
     ) {
         anyhow::bail!("GOBJECTS array storage must retain Xe decoding");
     }
+    validate_pointer_decoding(
+        "GOBJECTS item UObject pointer",
+        document.gobjects.value.item_layout.object_pointer,
+    )?;
+    if document.gobjects.value.item_layout.slot_identity.is_some() {
+        anyhow::bail!("GOBJECTS slot identity is unsupported until serial semantics are proven");
+    }
     if document.chunk_size.value.0 == 0
-        || document.gobjects.value.item_stride.0 == 0
-        || !document.gobjects.value.item_stride.0.is_multiple_of(8)
+        || document.gobjects.value.item_layout.stride.0 == 0
         || !document
             .gobjects
             .value
-            .item_object_offset
+            .item_layout
+            .stride
+            .0
+            .is_multiple_of(8)
+        || !document
+            .gobjects
+            .value
+            .item_layout
+            .object_pointer_offset
             .0
             .is_multiple_of(8)
         || document
             .gobjects
             .value
-            .item_object_offset
+            .item_layout
+            .object_pointer_offset
             .0
             .saturating_add(8)
-            > document.gobjects.value.item_stride.0
+            > document.gobjects.value.item_layout.stride.0
     {
         anyhow::bail!("core registry recipe geometry is incomplete");
     }
@@ -1540,7 +1584,12 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub struct GObjectsRegistryRecipe {{ pub array_storage_rva: u32, pub count_storage_rva: u32, pub count_relation: StorageRelation, pub array_pointer: PointerDecoding, pub item_stride: u32, pub item_object_offset: u32 }}"
+        "pub struct GObjectsItemLayout {{ pub stride: u32, pub object_pointer_offset: u32, pub object_pointer: PointerDecoding }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub struct GObjectsRegistryRecipe {{ pub array_storage_rva: u32, pub count_storage_rva: u32, pub count_relation: StorageRelation, pub array_pointer: PointerDecoding, pub item_layout: GObjectsItemLayout }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
@@ -1632,14 +1681,15 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     )?;
     writeln!(
         output,
-        "pub const GOBJECTS: GObjectsRegistryRecipe = GObjectsRegistryRecipe {{ array_storage_rva: 0x{:X}, count_storage_rva: 0x{:X}, count_relation: StorageRelation {{ direction: RelativeDirection::{:?}, distance: 0x{:X} }}, array_pointer: {}, item_stride: 0x{:X}, item_object_offset: 0x{:X} }};",
+        "pub const GOBJECTS: GObjectsRegistryRecipe = GObjectsRegistryRecipe {{ array_storage_rva: 0x{:X}, count_storage_rva: 0x{:X}, count_relation: StorageRelation {{ direction: RelativeDirection::{:?}, distance: 0x{:X} }}, array_pointer: {}, item_layout: GObjectsItemLayout {{ stride: 0x{:X}, object_pointer_offset: 0x{:X}, object_pointer: {} }} }};",
         catalog.gobjects.array_storage_rva.0,
         catalog.gobjects.count_storage_rva.0,
         catalog.gobjects.count_relation.direction,
         catalog.gobjects.count_relation.distance.0,
         rust_pointer(catalog.gobjects.array_pointer),
-        catalog.gobjects.item_stride.0,
-        catalog.gobjects.item_object_offset.0
+        catalog.gobjects.item_layout.stride.0,
+        catalog.gobjects.item_layout.object_pointer_offset.0,
+        rust_pointer(catalog.gobjects.item_layout.object_pointer)
     )?;
     match &catalog.runtime_enrichment {
         Some(enrichment) => writeln!(
@@ -2241,6 +2291,7 @@ mod tests {
         }
         SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
             packages: BTreeMap::new(),

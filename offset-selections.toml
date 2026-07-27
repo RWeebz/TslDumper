@@ -1,29 +1,10 @@
-schema_version = 4
+schema_version = 6
 profile = "first_milestone"
-
-[[reflection]]
-name = "CURRENT_LEVEL"
-
-[reflection.selector]
-kind = "exact_path"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "class"
-owner = "World"
-property = "CurrentLevel"
-
-[[reflection]]
-name = "ROOT_COMPONENT"
-
-[reflection.selector]
-kind = "exact_path"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "class"
-owner = "Actor"
-property = "RootComponent"
+runtime_targets = [
+    "local_pawn",
+    "camera_manager",
+    "root_component",
+]
 
 [[reflection]]
 name = "SPECTATED_COUNT"
@@ -36,42 +17,6 @@ package = "TslGame"
 owner_kind = "class"
 owner = "TslCharacter"
 property = "_1eb4cd735f"
-
-[[reflection]]
-name = "PLAYER_CAMERA_MANAGER"
-
-[reflection.selector]
-kind = "exact_path"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "class"
-owner = "PlayerController"
-property = "PlayerCameraManager"
-
-[[reflection]]
-name = "LOCAL_PAWN"
-
-[reflection.selector]
-kind = "exact_path"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "class"
-owner = "PlayerController"
-property = "_f354dd8dab"
-
-[[reflection]]
-name = "CONTROLLER_PAWN"
-
-[reflection.selector]
-kind = "exact_path"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "class"
-owner = "Controller"
-property = "Pawn"
 
 [[reflection]]
 name = "TEAM_ID"
@@ -174,30 +119,6 @@ package = "TslGame"
 owner_kind = "class"
 owner = "VehicleRiderComponent"
 property = "SeatIndex"
-
-[[reflection]]
-name = "CAMERA_CACHE_FOV"
-
-[reflection.selector]
-kind = "exact_path"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "class"
-owner = "PlayerCameraManager"
-property = "_6335449dc4"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "struct"
-owner = "*9d56dd3f63"
-property = "_46fa0679ed"
-
-[[reflection.selector.path]]
-package = "Engine"
-owner_kind = "struct"
-owner = "*3fa18c2864"
-property = "FOV"
 
 [[reflection]]
 name = "CAMERA_CACHE_LOCATION"
@@ -402,3 +323,188 @@ package = "Engine"
 owner_kind = "struct"
 owner = "RichCurve"
 property = "Keys"
+
+[[reflection]]
+name = "ACKNOWLEDGED_PAWN"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PlayerController"
+property = "_f354dd8dab"
+
+[[reflection]]
+name = "PLAYER_STATE"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "Pawn"
+property = "PlayerState"
+
+[[reflection]]
+name = "CHARACTER_MOVEMENT"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "Character"
+property = "CharacterMovement"
+
+[[reflection]]
+name = "RELATIVE_LOCATION"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "SceneComponent"
+property = "RelativeLocation"
+
+[[reflection]]
+name = "TEAM_NUMBER"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslPlayerStateBase"
+property = "TeamNumber"
+
+[[reflection]]
+name = "CHARACTER_NAME"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslCharacter"
+property = "CharacterName"
+
+[[reflection]]
+name = "DBNO_HEALTH"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslCharacter"
+property = "DBNOHealth"
+
+[[reflection]]
+name = "GAMESTATE_PLAYER_ARRAY"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "GameStateBase"
+property = "PlayerArray"
+
+[[reflection]]
+name = "PLAYER_NAME"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PlayerState"
+property = "PlayerName"
+
+[[reflection]]
+name = "ACCOUNT_ID"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslPlayerStateBase"
+property = "AccountId"
+
+[compatibility]
+local_player_alias = false
+
+[[layout.groups]]
+name = "Name Decoders"
+items = [
+    "DecryptNameIndex",
+    "DecryptNameNumber",
+]
+
+[[layout.groups]]
+name = "nt"
+items = []
+
+[[layout.groups]]
+name = "Unassigned"
+items = [
+    "ACCOUNT_ID",
+    "ACKNOWLEDGED_PAWN",
+    "ACTORS_ARRAY",
+    "ACTOR_CONTAINER",
+    "ANIM_SCRIPT_INSTANCE",
+    "BALLISTIC_CURVE",
+    "CAMERA_CACHE_LOCATION",
+    "CAMERA_CACHE_ROTATION",
+    "CAMERA_MANAGER_RECIPE",
+    "CHARACTER_MOVEMENT",
+    "CHARACTER_NAME",
+    "CONTROLLER_PAWN",
+    "CURRENT_LEVEL",
+    "CURRENT_WEAPON_INDEX",
+    "DBNO_HEALTH",
+    "EQUIPPED_WEAPONS",
+    "FIRING_ATTACH_POINT",
+    "FLOAT_CURVES",
+    "GAMESTATE_PLAYER_ARRAY",
+    "GAME_INSTANCE",
+    "GENDER",
+    "KEYS",
+    "LAST_VEHICLE_PAWN",
+    "LOCAL_PAWN",
+    "LOCAL_PAWN_RECIPE",
+    "LOCAL_PLAYERS",
+    "MESH",
+    "MESH_3P",
+    "PLAYER_CAMERA_MANAGER",
+    "PLAYER_CONTROLLER",
+    "PLAYER_NAME",
+    "PLAYER_STATE",
+    "RELATIVE_LOCATION",
+    "REPLICATED_MOVEMENT",
+    "ROOT_COMPONENT",
+    "ROOT_COMPONENT_RECIPE",
+    "SCOPING_ATTACH_POINT",
+    "SEAT_INDEX",
+    "SPECTATED_COUNT",
+    "TEAM_ID",
+    "TEAM_NUMBER",
+    "TRAJECTORY_CONFIG",
+    "VEHICLE_RIDER_COMPONENT",
+    "WEAPON_CONFIG_WEAPON_CLASS",
+    "WEAPON_PROCESSOR",
+    "WEAPON_TRAJECTORY_DATA",
+]

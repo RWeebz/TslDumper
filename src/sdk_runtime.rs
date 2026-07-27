@@ -96,6 +96,7 @@ pub fn complete_gnames_stage<M, D>(
     module_base: u64,
     bootstrap: crate::bootstrap_discovery::PreGNamesBootstrap,
     tuning: MemoryTuning,
+    safety: crate::capture_profile::CaptureSafetyPolicy,
 ) -> anyhow::Result<CompletedGNamesStage>
 where
     M: MemoryReader,
@@ -104,8 +105,14 @@ where
     let (provenance, decrypt_recipe, gnames_recipe, bootstrap_records) = bootstrap.into_parts();
     crate::sdk_snapshot::validate_pre_gnames_bootstrap(&provenance, &bootstrap_records)
         .context("validate pre-GNames bootstrap evidence before consuming the GNames recipe")?;
-    let names = GNames::initialize_from_discovery(memory, decrypt, module_base, &gnames_recipe)
-        .context("initialize GNames from accepted pre-walk semantic evidence")?;
+    let names = GNames::initialize_from_discovery_with_policy(
+        memory,
+        decrypt,
+        module_base,
+        &gnames_recipe,
+        safety,
+    )
+    .context("initialize GNames from accepted pre-walk semantic evidence")?;
     let entries = names
         .walk(memory, decrypt, tuning.walk_batch_slots)
         .context("complete the single GNames Walk before GObjects/UObject discovery")?;
@@ -132,6 +139,7 @@ pub(crate) fn complete_gobjects_stage<M, D>(
     completed_names: CompletedGNamesStage,
     tuple: crate::bootstrap_discovery::SemanticUObjectTuple,
     tuning: MemoryTuning,
+    safety: crate::capture_profile::CaptureSafetyPolicy,
 ) -> anyhow::Result<CompletedGObjectsStage>
 where
     M: MemoryReader,
@@ -150,12 +158,25 @@ where
     crate::sdk_snapshot::validate_pre_gobjects_bootstrap(&provenance, &bootstrap_records)
         .context("validate GObjects/UObject evidence before consuming the accepted tuple")?;
     let gobjects_recipe = tuple.gobjects.clone();
+    let item_layout = tuple.item_layout;
     let layout = tuple.layout;
-    let objects =
-        GObjects::initialize_from_discovery(memory, decrypt, module_base, &gobjects_recipe)
-            .context("initialize GObjects from the accepted semantic tuple")?;
+    let objects = GObjects::initialize_from_discovery_with_policy(
+        memory,
+        decrypt,
+        module_base,
+        &gobjects_recipe,
+        safety,
+    )
+    .context("initialize GObjects from the accepted semantic tuple")?;
     let snapshot = objects
-        .snapshot_windowed(memory, decrypt, &names, &layout, tuning.walk_batch_slots)
+        .snapshot_windowed(
+            memory,
+            decrypt,
+            &names,
+            &item_layout,
+            &layout,
+            tuning.walk_batch_slots,
+        )
         .context("complete the single GObjects Walk before reflection-layout discovery")?;
     summary.record_objects(&snapshot.entries);
     summary.require_usable_objects(&snapshot.entries)?;
@@ -177,16 +198,24 @@ where
 /// class/struct/property identities without another registry walk.
 pub(crate) fn complete_reflection_layout_stage<M: MemoryReader>(
     memory: &M,
+    module_base: u64,
     captured_module: &crate::bootstrap::CapturedModule,
     catalog: &crate::pattern_catalog::DecodedPatternCatalog,
     completed: CompletedGObjectsStage,
 ) -> anyhow::Result<CompletedReflectionStage> {
-    let selected = crate::reflection_layout::select_from_catalog(
+    let fname_name_index_offset = if completed.layout.uobject_decrypt.name_index_high {
+        4
+    } else {
+        0
+    };
+    let selected = crate::reflection_layout::select_from_catalog_with_runtime_module(
         memory,
         captured_module,
+        module_base,
         catalog,
         &completed.names,
         &completed.objects,
+        fname_name_index_offset,
     )
     .context("select one complete reflection ABI/layout from retained snapshots")?;
     let crate::reflection_layout::SelectedReflectionLayout {
@@ -329,7 +358,9 @@ impl TraversalSummary {
                 ObjectWalkStatus::MappingChanged => self.objects_mapping_changed += 1,
                 ObjectWalkStatus::TransportFailed => self.objects_transport_failed += 1,
                 ObjectWalkStatus::ReadFailed => self.objects_unreadable += 1,
-                ObjectWalkStatus::DecodeFailed => self.objects_undecodable += 1,
+                ObjectWalkStatus::DecodeFailed
+                | ObjectWalkStatus::ItemDecodeFailed
+                | ObjectWalkStatus::SlotUnstable => self.objects_undecodable += 1,
             }
         }
     }
@@ -496,7 +527,14 @@ where
     summary.require_usable_names(&name_entries)?;
 
     let object_snapshot = objects
-        .snapshot_windowed(memory, decrypt, &names, &layout, tuning.walk_batch_slots)
+        .snapshot_windowed(
+            memory,
+            decrypt,
+            &names,
+            &crate::engine::GObjectsItemLayout::raw(0x18, 0),
+            &layout,
+            tuning.walk_batch_slots,
+        )
         .context("complete the single GObjects Walk")?;
     summary.record_objects(&object_snapshot.entries);
     summary.require_usable_objects(&object_snapshot.entries)?;
@@ -670,6 +708,7 @@ mod tests {
         TargetExtraction,
     };
     use crate::memory::FakeMemory;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct IdentityDecrypt;
@@ -846,7 +885,8 @@ mod tests {
     }
 
     #[test]
-    fn successful_capture_visits_each_reported_registry_entry_once() {
+    fn successful_capture_walks_each_registry_entry_once_and_stability_reads_each_object_slot_twice()
+     {
         let (memory, engine, resolved, module_base) = fixture();
         let result = capture(&memory, &engine, resolved, module_base);
         assert_eq!(result.summary.names_reported, 1);
@@ -878,7 +918,7 @@ mod tests {
         assert_eq!(result.summary.objects_reported, 1);
         assert_eq!(result.summary.objects_accepted, 1);
         assert_eq!(memory.name_slot_visits.load(Ordering::Relaxed), 1);
-        assert_eq!(memory.object_slot_visits.load(Ordering::Relaxed), 1);
+        assert_eq!(memory.object_slot_visits.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -887,22 +927,59 @@ mod tests {
         let result = capture(&memory, &engine, resolved, module_base);
         let reads_before = memory.reads.load(Ordering::Relaxed);
         let output = temp_dir("snapshot_render");
+        let raw_baseline = output.join("raw-baseline");
+        let mandatory = output.join("mandatory");
+        let retained_snapshot = result.capture.snapshot.clone();
+        crate::sdk_dump::emit_snapshot(
+            &result.capture.snapshot,
+            Some(&result.capture.registries),
+            &raw_baseline,
+        )
+        .unwrap();
         result
             .capture
             .snapshot
             .emit_with_registries(
                 crate::sdk_snapshot::RequestedOutputs {
-                    cpp_directory: Some(output.clone()),
+                    cpp_directory: Some(mandatory.clone()),
                     index_path: None,
                 },
                 Some(&result.capture.registries),
+                &crate::canonical_names::ValidatedCanonicalCatalog::empty_for(
+                    &result.capture.snapshot,
+                ),
             )
             .unwrap();
         assert_eq!(memory.reads.load(Ordering::Relaxed), reads_before);
-        assert!(output.join("NamesDump.txt").exists());
-        assert!(output.join("ObjectsDump.txt").exists());
-        assert!(!output.join("DUMP").join("SDK.hpp").exists());
-        assert!(!output.join("DUMP").join("SDK_Basic.h").exists());
+        assert_eq!(result.capture.snapshot, retained_snapshot);
+        for relative in ["NamesDump.txt", "ObjectsDump.txt"] {
+            assert_eq!(
+                std::fs::read(raw_baseline.join(relative)).unwrap(),
+                std::fs::read(mandatory.join(relative)).unwrap()
+            );
+        }
+        assert_eq!(
+            std::fs::read(mandatory.join("NamesDump.txt")).unwrap(),
+            b"[000000] None\n"
+        );
+        assert_eq!(
+            std::fs::read(mandatory.join("ObjectsDump.txt")).unwrap(),
+            b"[000000] <0x0000000070000000> None None\n"
+        );
+        for entry in std::fs::read_dir(raw_baseline.join("DUMP")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let relative = path.strip_prefix(&raw_baseline).unwrap();
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    std::fs::read(mandatory.join(relative)).unwrap()
+                );
+            }
+        }
+        assert!(mandatory.join("DUMP_CANONICAL").is_dir());
+        assert!(mandatory.join("canonical-name-overlay.json").is_file());
+        assert!(!mandatory.join("DUMP").join("SDK.hpp").exists());
+        assert!(!mandatory.join("DUMP").join("SDK_Basic.h").exists());
         let _ = std::fs::remove_dir_all(output);
     }
 
@@ -960,24 +1037,57 @@ mod tests {
         let root = temp_dir("transport_artifacts");
         let process_output = root.join("process");
         let driver_output = root.join("driver");
-        crate::sdk_dump::emit_snapshot(
-            &process_result.capture.snapshot,
-            Some(&process_result.capture.registries),
-            &process_output,
-        )
-        .unwrap();
-        crate::sdk_dump::emit_snapshot(
-            &driver_result.capture.snapshot,
-            Some(&driver_result.capture.registries),
-            &driver_output,
-        )
-        .unwrap();
-        for relative in ["NamesDump.txt", "ObjectsDump.txt"] {
-            assert_eq!(
-                std::fs::read(process_output.join(relative)).unwrap(),
-                std::fs::read(driver_output.join(relative)).unwrap()
-            );
+        process_result
+            .capture
+            .snapshot
+            .emit_with_registries(
+                crate::sdk_snapshot::RequestedOutputs {
+                    cpp_directory: Some(process_output.clone()),
+                    index_path: None,
+                },
+                Some(&process_result.capture.registries),
+                &crate::canonical_names::ValidatedCanonicalCatalog::empty_for(
+                    &process_result.capture.snapshot,
+                ),
+            )
+            .unwrap();
+        driver_result
+            .capture
+            .snapshot
+            .emit_with_registries(
+                crate::sdk_snapshot::RequestedOutputs {
+                    cpp_directory: Some(driver_output.clone()),
+                    index_path: None,
+                },
+                Some(&driver_result.capture.registries),
+                &crate::canonical_names::ValidatedCanonicalCatalog::empty_for(
+                    &driver_result.capture.snapshot,
+                ),
+            )
+            .unwrap();
+        fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            fn visit(
+                root: &Path,
+                directory: &Path,
+                files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+            ) {
+                for entry in std::fs::read_dir(directory).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        visit(root, &path, files);
+                    } else {
+                        files.insert(
+                            path.strip_prefix(root).unwrap().to_path_buf(),
+                            std::fs::read(path).unwrap(),
+                        );
+                    }
+                }
+            }
+            let mut files = std::collections::BTreeMap::new();
+            visit(root, root, &mut files);
+            files
         }
+        assert_eq!(files(&process_output), files(&driver_output));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1059,10 +1169,9 @@ mod tests {
         memory.inner.write_u32(root + 0x100, 2);
         memory.inner.write_u64(memory.name_slot_address + 8, 0);
         memory.inner.write_u32(module_base + 0x2000, 2);
-        memory.inner.write_u64(
-            memory.object_slot_address + engine.layout.fuobject_item_size,
-            0,
-        );
+        memory
+            .inner
+            .write_u64(memory.object_slot_address + engine.item_layout.stride, 0);
 
         let result = capture(&memory, &engine, resolved, module_base);
 

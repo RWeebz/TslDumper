@@ -2,6 +2,7 @@
 name = "dumper"
 version = "0.1.0"
 edition = "2024"
+default-run = "dumper"
 
 [dependencies]
 anyhow = "1"

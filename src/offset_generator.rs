@@ -1498,6 +1498,7 @@ mod tests {
     ) -> SdkProperty {
         SdkProperty {
             name: name.into(),
+            property_class: "FixtureProperty".into(),
             cpp_type: "fixture".into(),
             offset,
             element_size: 8,
@@ -1551,6 +1552,7 @@ mod tests {
             );
         let mut snapshot = SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([

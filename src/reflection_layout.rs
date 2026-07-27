@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 const MAX_REFLECTION_MEMBER_OFFSET: u32 = 0x400;
 const INSTRUCTION_WINDOW: usize = 0xB00;
 const MAX_SEMANTIC_SAMPLES: usize = 1_024;
-const MAX_LINKED_FIELDS: usize = 16_384;
 const CPF_PARM: u64 = 0x80;
 const SETUP_OFFSET_WINDOW: usize = 0x1400;
 const MAX_OFFSET_PROGRAM_STEPS: usize = 256;
@@ -66,6 +65,7 @@ struct SiteMemberFacts {
 #[derive(Debug, Default)]
 struct DecodedReflectionFacts {
     offsets: BTreeSet<u32>,
+    function_flag_offsets: BTreeSet<u32>,
     property_offset_programs: Vec<DecodedPropertyOffsetProgram>,
 }
 
@@ -546,6 +546,45 @@ fn site_member_facts(module: &CapturedModule, site_rva: u32) -> SiteMemberFacts 
     SiteMemberFacts { offsets }
 }
 
+fn function_flag_member_facts(module: &CapturedModule, site_rva: u32) -> BTreeSet<u32> {
+    const ROLE_BITS: u64 = 0x0000_0400 | 0x0000_2000 | 0x0010_0000 | 0x4000_0000;
+    let Some((ip, bytes)) = section_window(module, site_rva) else {
+        return BTreeSet::new();
+    };
+    let mut decoder = Decoder::with_ip(64, bytes, u64::from(ip), DecoderOptions::NONE);
+    let mut offsets = BTreeSet::new();
+    while decoder.can_decode() && decoder.position() < INSTRUCTION_WINDOW {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            break;
+        }
+        if instruction.op_kind(0) != OpKind::Memory
+            || matches!(
+                instruction.memory_base(),
+                Register::None | Register::RIP | Register::RSP | Register::RBP
+            )
+            || instruction.memory_index() != Register::None
+            || instruction.memory_displ_size() == 0
+            || instruction.memory_displacement64() > u64::from(MAX_REFLECTION_MEMBER_OFFSET)
+        {
+            continue;
+        }
+        let role_mask = match instruction.mnemonic() {
+            Mnemonic::Test | Mnemonic::And | Mnemonic::Or => {
+                OffsetProgramVm::immediate(&instruction, 1)
+            }
+            Mnemonic::Bt => OffsetProgramVm::immediate(&instruction, 1)
+                .filter(|bit| *bit < 32)
+                .map(|bit| 1u64 << bit),
+            _ => None,
+        };
+        if role_mask.is_some_and(|mask| mask & ROLE_BITS != 0) {
+            offsets.insert(instruction.memory_displacement64() as u32);
+        }
+    }
+    offsets
+}
+
 fn executable_window(
     module: &CapturedModule,
     start_rva: u32,
@@ -925,6 +964,11 @@ fn decoded_reflection_facts(
         .flat_map(|entry| entry.decoded.raw_site_rvas.iter())
         .flat_map(|site| site_member_facts(module, *site).offsets)
         .collect::<BTreeSet<_>>();
+    let function_flag_offsets = entries
+        .iter()
+        .flat_map(|entry| entry.decoded.raw_site_rvas.iter())
+        .flat_map(|site| function_flag_member_facts(module, *site))
+        .collect::<BTreeSet<_>>();
     if offsets.is_empty() {
         anyhow::bail!(
             "catalog-authorized reflection-layout sites produced no bounded member-displacement candidates"
@@ -943,6 +987,7 @@ fn decoded_reflection_facts(
     }
     Ok(DecodedReflectionFacts {
         offsets,
+        function_flag_offsets,
         property_offset_programs,
     })
 }
@@ -1014,10 +1059,16 @@ fn semantic_outlier_budget(sample_count: usize) -> usize {
 }
 
 fn acyclic(edges: &BTreeMap<u64, u64>) -> bool {
+    let max_nodes = crate::capture_profile::CaptureSafetyPolicy::current().max_link_walk_nodes;
     for start in edges.keys() {
         let mut seen = HashSet::from([*start]);
         let mut cursor = *start;
+        let mut traversed = 0usize;
         while let Some(next) = edges.get(&cursor).copied() {
+            traversed = traversed.saturating_add(1);
+            if traversed > max_nodes {
+                return false;
+            }
             if next == 0 {
                 break;
             }
@@ -1172,11 +1223,12 @@ fn walk_fields(
     head_offset: u32,
     next_offset: u32,
 ) -> Option<Vec<u64>> {
+    let max_nodes = crate::capture_profile::CaptureSafetyPolicy::current().max_link_walk_nodes;
     let mut current = memory.read_u64(owner.addr + u64::from(head_offset)).ok()?;
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     while current != 0 {
-        if result.len() >= MAX_LINKED_FIELDS || !seen.insert(current) {
+        if result.len() >= max_nodes || !seen.insert(current) {
             return None;
         }
         let field = objects.get(current)?;
@@ -1733,16 +1785,18 @@ fn select_enum_roles(
     objects: &ObjectSnapshot,
     names: &crate::names::GNames,
     candidates: &BTreeSet<u32>,
+    name_index_offset: u32,
 ) -> anyhow::Result<(u32, u32)> {
     let enums = cohort(objects, |object| objects.class_name(object) == Some("Enum"));
     if enums.is_empty() {
         anyhow::bail!("reflection selection requires a retained UEnum cohort");
     }
     let mut pairs = BTreeSet::new();
-    // The supported build stores the UEnum entry's plain GNames index in the
-    // second FName word. The first word is its companion and may coincidentally
-    // resolve as a valid GNames ID, so it is not an independent role candidate.
-    let name_index_offset = 4u32;
+    if !matches!(name_index_offset, 0 | 4) {
+        anyhow::bail!(
+            "accepted UObject/FName orientation supplied invalid UEnum name-word offset 0x{name_index_offset:X}"
+        );
+    }
     for offset in candidates.iter().copied().filter(|offset| offset % 8 == 0) {
         let mut supported = 0usize;
         let mut invalid = 0usize;
@@ -1808,37 +1862,141 @@ fn select_function_flags(
     properties_size: u32,
     min_alignment: u32,
 ) -> anyhow::Result<u32> {
+    let flag_candidates =
+        function_flag_candidates(memory, objects, candidates, properties_size, min_alignment)?;
+    require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())
+}
+
+fn function_flag_candidates(
+    memory: &impl crate::memory::MemoryReader,
+    objects: &ObjectSnapshot,
+    candidates: &BTreeSet<u32>,
+    properties_size: u32,
+    min_alignment: u32,
+) -> anyhow::Result<BTreeSet<u32>> {
     let functions = cohort(objects, |object| {
         objects.class_name(object) == Some("Function")
     });
     if functions.is_empty() {
         anyhow::bail!("reflection selection requires a retained UFunction cohort");
     }
-    // The supported build pins FunctionFlags at +0x124. Keep the catalog and
-    // retained-cohort checks so a missing code-derived member or implausible
-    // live values still fail closed.
-    let function_flags_offset = 0x124u32;
-    let flag_candidates = [function_flags_offset]
-        .into_iter()
+    const FUNC_NATIVE: u32 = 0x0000_0400;
+    const FUNC_STATIC: u32 = 0x0000_2000;
+    const FUNC_DELEGATE: u32 = 0x0010_0000;
+    const FUNC_CONST: u32 = 0x4000_0000;
+
+    Ok(candidates
+        .iter()
+        .copied()
+        .filter(|offset| *offset % 4 == 0 && *offset != properties_size && *offset != min_alignment)
         .filter(|offset| {
-            candidates.contains(offset) && *offset != properties_size && *offset != min_alignment
-        })
-        .filter(|offset| {
-            let mut nonzero = 0usize;
-            let mut invalid = 0usize;
+            let mut values = BTreeSet::new();
             for function in &functions {
-                match memory.read_u32(function.addr + u64::from(*offset)) {
-                    Ok(value) if value <= 0x0FFF_FFFF => {
-                        nonzero += usize::from(value != 0);
+                let Ok(value) = memory.read_u32(function.addr + u64::from(*offset)) else {
+                    return false;
+                };
+                values.insert(value);
+            }
+            let native = values.iter().any(|value| value & FUNC_NATIVE != 0);
+            let non_native = values.iter().any(|value| value & FUNC_NATIVE == 0);
+            let varied_role = values
+                .iter()
+                .any(|value| value & (FUNC_STATIC | FUNC_DELEGATE | FUNC_CONST) != 0);
+            values.len() >= 2 && native && non_native && varied_role
+        })
+        .collect())
+}
+
+fn is_executable_module_pointer(module: &CapturedModule, module_base: u64, pointer: u64) -> bool {
+    module.sections.iter().any(|section| {
+        let Some(start) = module_base.checked_add(u64::from(section.rva)) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(section.bytes.len() as u64) else {
+            return false;
+        };
+        (start..end).contains(&pointer)
+    })
+}
+
+fn native_pointer_closure_offsets(
+    memory: &impl crate::memory::MemoryReader,
+    functions: &[&ObjectInfo],
+    flags_offset: u32,
+    module: &CapturedModule,
+    module_base: u64,
+) -> BTreeSet<u32> {
+    const FUNC_NATIVE: u32 = 0x0000_0400;
+    (0..=MAX_REFLECTION_MEMBER_OFFSET)
+        .step_by(std::mem::size_of::<u64>())
+        .filter(|native_offset| {
+            let mut executable_native = 0usize;
+            for function in functions {
+                let (Some(flags_address), Some(native_address)) = (
+                    function.addr.checked_add(u64::from(flags_offset)),
+                    function.addr.checked_add(u64::from(*native_offset)),
+                ) else {
+                    return false;
+                };
+                let (Ok(flags), Ok(native)) = (
+                    memory.read_u32(flags_address),
+                    memory.read_u64(native_address),
+                ) else {
+                    return false;
+                };
+                if flags & FUNC_NATIVE != 0 {
+                    if !is_executable_module_pointer(module, module_base, native) {
+                        return false;
                     }
-                    _ => invalid += 1,
+                    executable_native += 1;
+                } else if native != 0 {
+                    return false;
                 }
             }
-            let plausible = functions.len().saturating_sub(invalid);
-            invalid <= semantic_outlier_budget(functions.len()) && nonzero * 2 >= plausible
+            executable_native > 0
         })
-        .collect();
-    require_one("UFunction.FunctionFlags", flag_candidates, 1)
+        .collect()
+}
+
+fn select_function_flags_with_native_evidence(
+    memory: &impl crate::memory::MemoryReader,
+    objects: &ObjectSnapshot,
+    candidates: &BTreeSet<u32>,
+    properties_size: u32,
+    min_alignment: u32,
+    module: &CapturedModule,
+    module_base: u64,
+) -> anyhow::Result<u32> {
+    let flag_candidates =
+        function_flag_candidates(memory, objects, candidates, properties_size, min_alignment)?;
+    if flag_candidates.len() <= 1 {
+        return require_one("UFunction.FunctionFlags", flag_candidates, candidates.len());
+    }
+
+    let functions = cohort(objects, |object| {
+        objects.class_name(object) == Some("Function")
+    });
+    let strengthened = flag_candidates
+        .iter()
+        .copied()
+        .filter(|offset| {
+            // Native is ephemeral strengthening evidence. Discover its member
+            // from the current live cohort and require a unique closure; no
+            // observed or historical member number participates in selection.
+            native_pointer_closure_offsets(memory, &functions, *offset, module, module_base).len()
+                == 1
+        })
+        .collect::<BTreeSet<_>>();
+
+    if strengthened.is_empty() {
+        require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())
+    } else {
+        require_one(
+            "UFunction.FunctionFlags strengthened by executable Native pointers",
+            strengthened,
+            flag_candidates.len(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1975,12 +2133,65 @@ fn select_legacy_v1(
 
 /// Select one complete reflection ABI/layout from catalog-authorized code and
 /// retained state. Every role fails closed when absent or ambiguous.
+#[cfg(test)]
 pub(crate) fn select_from_catalog(
     memory: &impl crate::memory::MemoryReader,
     module: &CapturedModule,
     catalog: &DecodedPatternCatalog,
     names: &crate::names::GNames,
     objects: &ObjectSnapshot,
+) -> anyhow::Result<SelectedReflectionLayout> {
+    select_from_catalog_with_fname_orientation(memory, module, catalog, names, objects, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn select_from_catalog_with_fname_orientation(
+    memory: &impl crate::memory::MemoryReader,
+    module: &CapturedModule,
+    catalog: &DecodedPatternCatalog,
+    names: &crate::names::GNames,
+    objects: &ObjectSnapshot,
+    fname_name_index_offset: u32,
+) -> anyhow::Result<SelectedReflectionLayout> {
+    select_from_catalog_with_options(
+        memory,
+        module,
+        catalog,
+        names,
+        objects,
+        fname_name_index_offset,
+        None,
+    )
+}
+
+pub(crate) fn select_from_catalog_with_runtime_module(
+    memory: &impl crate::memory::MemoryReader,
+    module: &CapturedModule,
+    module_base: u64,
+    catalog: &DecodedPatternCatalog,
+    names: &crate::names::GNames,
+    objects: &ObjectSnapshot,
+    fname_name_index_offset: u32,
+) -> anyhow::Result<SelectedReflectionLayout> {
+    select_from_catalog_with_options(
+        memory,
+        module,
+        catalog,
+        names,
+        objects,
+        fname_name_index_offset,
+        Some(module_base),
+    )
+}
+
+fn select_from_catalog_with_options(
+    memory: &impl crate::memory::MemoryReader,
+    module: &CapturedModule,
+    catalog: &DecodedPatternCatalog,
+    names: &crate::names::GNames,
+    objects: &ObjectSnapshot,
+    fname_name_index_offset: u32,
+    module_base: Option<u64>,
 ) -> anyhow::Result<SelectedReflectionLayout> {
     let entries = catalog
         .entries_for(PatternTargetKind::ReflectionLayout)
@@ -2034,9 +2245,27 @@ pub(crate) fn select_from_catalog(
         )?;
     let (bool_byte_offset, bool_byte_mask, bool_field_mask) =
         select_bool_roles(memory, objects, candidates)?;
-    let (enum_names, enum_name_index) = select_enum_roles(memory, objects, names, candidates)?;
-    let function_flags =
-        select_function_flags(memory, objects, candidates, properties_size, min_alignment)?;
+    let (enum_names, enum_name_index) =
+        select_enum_roles(memory, objects, names, candidates, fname_name_index_offset)?;
+    let function_flags = if let Some(module_base) = module_base {
+        select_function_flags_with_native_evidence(
+            memory,
+            objects,
+            &facts.function_flag_offsets,
+            properties_size,
+            min_alignment,
+            module,
+            module_base,
+        )?
+    } else {
+        select_function_flags(
+            memory,
+            objects,
+            &facts.function_flag_offsets,
+            properties_size,
+            min_alignment,
+        )?
+    };
 
     let value = ReflectionLayoutValue {
         abi: ReflectionAbi::UObjectBacked,
@@ -2252,10 +2481,10 @@ mod tests {
                     )),
                 },
                 ExecutableSection {
-                    name: ".text.initializer".into(),
-                    rva: 0x6C_32F2,
+                    name: ".text.function-flags".into(),
+                    rva: 0x2D_0AA9,
                     bytes: parse_hex(include_str!(
-                        "../tests/fixtures/reflection_layout/current_build_20260724_initializer.hex"
+                        "../tests/fixtures/reflection_layout/current_build_20260727_function_flags.hex"
                     )),
                 },
             ],
@@ -2359,6 +2588,7 @@ mod tests {
             "DirectInvoke",
             struct_type.addr,
         );
+        let delegate_function = make(0x6300_3000, function_class.addr, "BoundInvoke", owner.addr);
         let parameter = make(0x6300_1000, int_property_class.addr, "Input", function.addr);
         let enumeration = make(0x6400_0000, enum_class.addr, "Mode", 0);
         let objects = vec![
@@ -2378,6 +2608,7 @@ mod tests {
             map_property.clone(),
             function.clone(),
             direct_function.clone(),
+            delegate_function.clone(),
             parameter.clone(),
             enumeration.clone(),
         ];
@@ -2430,15 +2661,19 @@ mod tests {
         memory.write_u64(map_property.addr + 0x98, bool_property.addr);
         memory.write_u32(function.addr + 0x50, 0x40);
         memory.write_u32(function.addr + 0xD0, 8);
-        memory.write_u32(function.addr + 0x124, 0x400);
-        memory.write_u32(direct_function.addr + 0x124, 0x400);
+        memory.write_u32(function.addr + 0xE8, 0x0000_0400);
+        memory.write_u32(direct_function.addr + 0xE8, 0x4000_2000);
+        memory.write_u32(delegate_function.addr + 0xE8, 0x0010_0000);
+        memory.write_u32(function.addr + 0x124, 1);
+        memory.write_u32(direct_function.addr + 0x124, 2);
+        memory.write_u32(delegate_function.addr + 0x124, 3);
 
         let enum_data = 0x7000_0000;
         memory.write_u64(enumeration.addr + 0x48, enum_data);
         memory.write_u32(enumeration.addr + 0x50, 1);
         memory.write_u32(enumeration.addr + 0x54, 1);
-        memory.write_u32(enum_data, 0);
-        memory.write_u32(enum_data + 4, 1);
+        memory.write_u32(enum_data, 1);
+        memory.write_u32(enum_data + 4, 0);
         memory.write_u64(enum_data + 8, 7);
         ObjectSnapshot::from_objects(objects)
     }
@@ -2480,8 +2715,8 @@ mod tests {
         assert_eq!(selected.value.bool_byte_mask, 0x92);
         assert_eq!(selected.value.bool_field_mask, 0x93);
         assert_eq!(selected.value.uenum_names, 0x48);
-        assert_eq!(selected.value.uenum_name_index, 4);
-        assert_eq!(selected.value.ufunction_flags, 0x124);
+        assert_eq!(selected.value.uenum_name_index, 0);
+        assert_eq!(selected.value.ufunction_flags, 0xE8);
     }
 
     #[test]
@@ -2519,7 +2754,28 @@ mod tests {
             .expect("the FName companion must not be interpreted as the UEnum name index");
 
         assert_eq!(selected.value.uenum_names, 0x48);
-        assert_eq!(selected.value.uenum_name_index, 4);
+        assert_eq!(selected.value.uenum_name_index, 0);
+    }
+
+    #[test]
+    fn accepted_first_fname_word_drives_uenum_entry_orientation() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+
+        // Both words are valid GNames IDs. The accepted UObject/FName layout
+        // says the first word carries the name index, so the local enum
+        // selector must not choose the plausible companion word.
+        memory.write_u32(0x7000_0000, 1);
+        memory.write_u32(0x7000_0000 + 4, 0);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("the accepted FName orientation must select the first UEnum entry word");
+
+        assert_eq!(selected.value.uenum_names, 0x48);
+        assert_eq!(selected.value.uenum_name_index, 0);
     }
 
     #[test]
@@ -2543,7 +2799,215 @@ mod tests {
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
             .expect("unrelated function metadata must not impersonate FunctionFlags");
 
-        assert_eq!(selected.value.ufunction_flags, 0x124);
+        assert_eq!(selected.value.ufunction_flags, 0xE8);
+    }
+
+    #[test]
+    fn varied_function_flags_reject_plausible_small_non_flag_words() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        let address = |name: &str| {
+            objects
+                .objects
+                .iter()
+                .find(|object| object.name == name)
+                .expect("function fixture")
+                .addr
+        };
+
+        // Native, non-native static/const, and delegate functions intentionally
+        // vary at the actual flags role. The unrelated small field remains
+        // numerically plausible but does not carry EFunctionFlags semantics.
+        memory.write_u32(address("Invoke") + 0xE8, 0x0000_0400);
+        memory.write_u32(address("DirectInvoke") + 0xE8, 0x4000_2000);
+        memory.write_u32(address("BoundInvoke") + 0xE8, 0x0010_0000);
+        memory.write_u32(address("Invoke") + 0x124, 1);
+        memory.write_u32(address("DirectInvoke") + 0x124, 2);
+        memory.write_u32(address("BoundInvoke") + 0x124, 3);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("varied EFunctionFlags semantics must reject the small non-flag member");
+
+        assert_eq!(selected.value.ufunction_flags, 0xE8);
+    }
+
+    #[test]
+    fn role_relevant_code_nominates_only_the_function_flags_member() {
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0,
+                bytes: vec![
+                    0xF7, 0x81, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x8B, 0x81, 0x24,
+                    0x01, 0x00, 0x00, 0xC3,
+                ],
+            }],
+            writable_sections: Vec::new(),
+        };
+
+        assert_eq!(
+            function_flag_member_facts(&module, 0),
+            BTreeSet::from([0xE8])
+        );
+    }
+
+    fn function_address(objects: &ObjectSnapshot, name: &str) -> u64 {
+        objects
+            .objects
+            .iter()
+            .find(|object| object.name == name)
+            .expect("retained function fixture")
+            .addr
+    }
+
+    fn write_competing_function_flags(memory: &mut FakeMemory, objects: &ObjectSnapshot) {
+        memory.write_u32(function_address(objects, "Invoke") + 0xEC, 0x4000_2000);
+        memory.write_u32(
+            function_address(objects, "DirectInvoke") + 0xEC,
+            0x0000_0400,
+        );
+        memory.write_u32(function_address(objects, "BoundInvoke") + 0xEC, 0x0010_0000);
+    }
+
+    #[test]
+    fn executable_native_pointer_strengthens_one_competing_flags_candidate() {
+        let module = current_build_module();
+        let module_base = 0x8000_0000;
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        write_competing_function_flags(&mut memory, &objects);
+        memory.write_u64(
+            function_address(&objects, "Invoke") + 0x108,
+            module_base + 0x20,
+        );
+
+        let selected = select_function_flags_with_native_evidence(
+            &memory,
+            &objects,
+            &BTreeSet::from([0xE8, 0xEC]),
+            0x50,
+            0xD0,
+            &module,
+            module_base,
+        )
+        .expect("executable Native closure should break the flags-role tie");
+
+        assert_eq!(selected, 0xE8);
+    }
+
+    #[test]
+    fn executable_native_strengthening_follows_the_live_member_when_relocated() {
+        let module = current_build_module();
+        let module_base = 0x8000_0000;
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        write_competing_function_flags(&mut memory, &objects);
+        memory.write_u64(
+            function_address(&objects, "Invoke") + 0x118,
+            module_base + 0x20,
+        );
+
+        let selected = select_function_flags_with_native_evidence(
+            &memory,
+            &objects,
+            &BTreeSet::from([0xE8, 0xEC]),
+            0x50,
+            0xD0,
+            &module,
+            module_base,
+        )
+        .expect("Native strengthening must follow the current live semantic closure");
+
+        assert_eq!(selected, 0xE8);
+    }
+
+    #[test]
+    fn null_native_member_on_non_native_functions_is_valid_evidence() {
+        let module = current_build_module();
+        let module_base = 0x8000_0000;
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        memory.write_u64(
+            function_address(&objects, "Invoke") + 0x108,
+            module_base + 0x20,
+        );
+
+        let selected = select_function_flags_with_native_evidence(
+            &memory,
+            &objects,
+            &BTreeSet::from([0xE8]),
+            0x50,
+            0xD0,
+            &module,
+            module_base,
+        )
+        .expect("null Native members on non-native functions should close");
+
+        assert_eq!(selected, 0xE8);
+    }
+
+    #[test]
+    fn readable_non_executable_native_pointer_does_not_become_required() {
+        let module = current_build_module();
+        let module_base = 0x8000_0000;
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        let readable_non_code = 0x7100_0000;
+        memory.write(readable_non_code, &[0u8; 16]);
+        memory.write_u64(
+            function_address(&objects, "Invoke") + 0x108,
+            readable_non_code,
+        );
+
+        let selected = select_function_flags_with_native_evidence(
+            &memory,
+            &objects,
+            &BTreeSet::from([0xE8]),
+            0x50,
+            0xD0,
+            &module,
+            module_base,
+        )
+        .expect("Native is optional strengthening, not a required layout role");
+
+        assert_eq!(selected, 0xE8);
+    }
+
+    #[test]
+    fn two_executable_native_closures_leave_competing_flags_candidates_ambiguous() {
+        let module = current_build_module();
+        let module_base = 0x8000_0000;
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        write_competing_function_flags(&mut memory, &objects);
+        memory.write_u64(
+            function_address(&objects, "Invoke") + 0x108,
+            module_base + 0x20,
+        );
+        memory.write_u64(
+            function_address(&objects, "DirectInvoke") + 0x108,
+            module_base + 0x30,
+        );
+
+        let error = select_function_flags_with_native_evidence(
+            &memory,
+            &objects,
+            &BTreeSet::from([0xE8, 0xEC]),
+            0x50,
+            0xD0,
+            &module,
+            module_base,
+        )
+        .expect_err("two strengthened identities must remain ambiguous");
+
+        assert!(format!("{error:#}").contains("ambiguous"));
     }
 
     #[test]
@@ -2860,7 +3324,7 @@ mod tests {
             .expect("isolated metadata outliers must not erase dominant semantic roles");
         assert_eq!(selected.value.uproperty_flags, 0x48);
         assert_eq!(selected.value.property_offset_storage, 0x88);
-        assert_eq!(selected.value.ufunction_flags, 0x124);
+        assert_eq!(selected.value.ufunction_flags, 0xE8);
     }
 
     #[test]
@@ -2957,8 +3421,8 @@ mod tests {
         memory.write_u64(extra.addr + 0x48, enum_data);
         memory.write_u32(extra.addr + 0x50, 1);
         memory.write_u32(extra.addr + 0x54, 1);
-        memory.write_u32(enum_data, 0);
-        memory.write_u32(enum_data + 4, 1);
+        memory.write_u32(enum_data, 1);
+        memory.write_u32(enum_data + 4, 0);
         memory.write_u64(enum_data + 8, 9);
         memory.write_u32(original.addr + 0x50, 2);
         memory.write_u32(original.addr + 0x54, 1);
@@ -2968,7 +3432,7 @@ mod tests {
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
             .expect("one enum array outlier must not erase the retained valid evidence");
         assert_eq!(selected.value.uenum_names, 0x48);
-        assert_eq!(selected.value.uenum_name_index, 4);
+        assert_eq!(selected.value.uenum_name_index, 0);
     }
 
     #[test]
@@ -3000,8 +3464,8 @@ mod tests {
             memory.write_u64(address + 0x48, enum_data);
             memory.write_u32(address + 0x50, 1);
             memory.write_u32(address + 0x54, 1);
-            memory.write_u32(enum_data, 0);
-            memory.write_u32(enum_data + 4, 1);
+            memory.write_u32(enum_data, 1);
+            memory.write_u32(enum_data + 4, 0);
             memory.write_u64(enum_data + 8, index + 8);
             retained.push(extra);
         }
@@ -3021,7 +3485,7 @@ mod tests {
         let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
             .expect("one sparse array-shaped member cannot close the UEnum Names role");
         assert_eq!(selected.value.uenum_names, 0x48);
-        assert_eq!(selected.value.uenum_name_index, 4);
+        assert_eq!(selected.value.uenum_name_index, 0);
     }
 
     #[test]

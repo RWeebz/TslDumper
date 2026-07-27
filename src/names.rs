@@ -10,6 +10,7 @@ pub struct GNames {
     chunk_count: u32,
     gnames_xe_keys: Vec<u32>,
     entry_header_xe_key: Option<crate::engine::GNamesXeKey>,
+    safety: crate::capture_profile::CaptureSafetyPolicy,
     initialization_evidence: GNamesInitializationEvidence,
     cache: parking_lot::Mutex<std::collections::HashMap<i32, String>>,
     complete_walk: parking_lot::Mutex<Option<Vec<NameWalkEntry>>>,
@@ -85,11 +86,28 @@ pub fn decompose_index(index: i32, chunk_size: u32) -> (u32, u32) {
 }
 
 impl GNames {
+    #[cfg(test)]
     pub fn initialize_from_discovery(
         memory: &impl MemoryReader,
         decrypt: &impl PointerDecrypt,
         module_base: u64,
         definition: &crate::bootstrap_discovery::DiscoveredGNames,
+    ) -> anyhow::Result<Self> {
+        Self::initialize_from_discovery_with_policy(
+            memory,
+            decrypt,
+            module_base,
+            definition,
+            crate::capture_profile::CaptureSafetyPolicy::current(),
+        )
+    }
+
+    pub fn initialize_from_discovery_with_policy(
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        module_base: u64,
+        definition: &crate::bootstrap_discovery::DiscoveredGNames,
+        safety: crate::capture_profile::CaptureSafetyPolicy,
     ) -> anyhow::Result<Self> {
         let mut names = Self::initialize_with_metadata_root_chain(
             memory,
@@ -107,6 +125,7 @@ impl GNames {
             &definition.root_xe_steps,
             &definition.root_steps,
         )?;
+        names.safety = safety;
         let read_count = |offset: u64,
                           xe_key: Option<crate::engine::GNamesXeKey>,
                           label: &str|
@@ -193,9 +212,7 @@ impl GNames {
         }
         let element_count = element_count as u32;
         let chunk_count = chunk_count as u32;
-        if element_count == 0 || element_count > 10_000_000 {
-            anyhow::bail!("live GNames element count is outside bounds: {element_count}");
-        }
+        safety.validate_name_count(element_count)?;
         let expected_chunks = element_count.div_ceil(definition.chunk_size);
         if chunk_count == 0 || chunk_count != expected_chunks {
             anyhow::bail!(
@@ -503,6 +520,7 @@ impl GNames {
             chunk_count,
             gnames_xe_keys: gnames_xe_keys.to_vec(),
             entry_header_xe_key,
+            safety: crate::capture_profile::CaptureSafetyPolicy::current(),
             initialization_evidence: GNamesInitializationEvidence {
                 global_address,
                 initial_global_value: encrypted_global,
@@ -549,16 +567,17 @@ impl GNames {
         if self.element_count == 0 || self.chunk_count == 0 {
             anyhow::bail!("complete GNames Walk requires configured element and chunk counts");
         }
-        if walk_batch_slots == 0 {
-            anyhow::bail!("GNames walk batch slots cannot be zero");
-        }
+        self.safety.validate_walk_batch(walk_batch_slots)?;
         let mut stage = crate::pipeline_debug::PipelineStage::measured(
             "sdk-snapshot",
             "complete-gnames-walk",
             "name_ids",
             self.element_count as u64,
         );
-        let mut output = Vec::with_capacity(self.element_count as usize);
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(self.element_count as usize)
+            .context("reserve terminal GNames accounting records within policy")?;
         for start in (0..self.element_count).step_by(walk_batch_slots) {
             let end = self
                 .element_count
@@ -668,22 +687,25 @@ impl GNames {
                 pending_payloads.push((index, entry_pointer));
             }
 
-            const ENTRY_READ_SIZE: usize = 16 + 512;
+            let initial_payload_size = self.safety.max_name_payload_bytes.min(256);
+            let entry_read_size = 16usize
+                .checked_add(initial_payload_size)
+                .context("initial GNames entry read size overflow")?;
             let payload_capture = CapturedRanges::capture(
                 memory,
                 &pending_payloads
                     .iter()
-                    .map(|(_, address)| (*address, ENTRY_READ_SIZE))
+                    .map(|(_, address)| (*address, entry_read_size))
                     .collect::<Vec<_>>(),
             );
             let mut accepted = Vec::new();
             for (index, address) in pending_payloads {
-                let bytes = match payload_capture.bytes(address, ENTRY_READ_SIZE) {
+                let bytes = match payload_capture.bytes(address, entry_read_size) {
                     Ok(bytes) => bytes,
                     Err(_) => {
                         window.insert(
                             index,
-                            name_read_failure(index, &payload_capture, address, ENTRY_READ_SIZE),
+                            name_read_failure(index, &payload_capture, address, entry_read_size),
                         );
                         continue;
                     }
@@ -700,7 +722,41 @@ impl GNames {
                     continue;
                 };
                 let wide = self.decode_entry_header(decrypt, encrypted_header) & 1 != 0;
-                match parse_name_bytes_checked(&bytes[16..], wide) {
+                let payload = if name_payload_has_terminator(&bytes[16..], wide)
+                    || initial_payload_size == self.safety.max_name_payload_bytes
+                {
+                    bytes[16..].to_vec()
+                } else {
+                    let string_address = match address.checked_add(16) {
+                        Some(address) => address,
+                        None => {
+                            window.insert(
+                                index,
+                                name_walk_entry(
+                                    index,
+                                    NameWalkStatus::Undecodable,
+                                    "GNames string address overflow",
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+                    match memory.read_bytes(string_address, self.safety.max_name_payload_bytes) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            window.insert(
+                                index,
+                                name_walk_entry(
+                                    index,
+                                    NameWalkStatus::Unreadable,
+                                    format!("extended GNames payload read failed: {error:#}"),
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                };
+                match parse_name_bytes_checked(&payload, wide, self.safety) {
                     Ok(name) if !name.is_empty() => {
                         accepted.push((index, name.clone()));
                         window.insert(
@@ -823,11 +879,9 @@ impl GNames {
         let string_address = entry_ptr
             .checked_add(16)
             .ok_or_else(|| anyhow::anyhow!("GNames string address overflow for index {index}"))?;
-        let value = if is_wide {
-            read_wide_string_lossy(memory, string_address, 256)?
-        } else {
-            read_ascii_string(memory, string_address, 256)?
-        };
+        let payload = read_name_payload_bounded(memory, string_address, is_wide, self.safety)?;
+        let value =
+            parse_name_bytes_checked(&payload, is_wide, self.safety).map_err(anyhow::Error::msg)?;
 
         self.cache.lock().insert(index, value.clone());
         Ok(value)
@@ -885,7 +939,17 @@ fn read_u64_prefix(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
 }
 
-fn parse_name_bytes_checked(bytes: &[u8], wide: bool) -> Result<String, String> {
+fn parse_name_bytes_checked(
+    bytes: &[u8],
+    wide: bool,
+    safety: crate::capture_profile::CaptureSafetyPolicy,
+) -> Result<String, String> {
+    safety
+        .validate_name_payload_bytes(bytes.len())
+        .map_err(|error| format!("{error:#}"))?;
+    if wide && !bytes.len().is_multiple_of(2) {
+        return Err("odd-sized UTF-16 GNames payload".into());
+    }
     if wide {
         let units = bytes
             .chunks_exact(2)
@@ -902,6 +966,33 @@ fn parse_name_bytes_checked(bytes: &[u8], wide: bool) -> Result<String, String> 
             .map(str::to_owned)
             .map_err(|error| format!("invalid UTF-8 GNames entry: {error}"))
     }
+}
+
+fn name_payload_has_terminator(bytes: &[u8], wide: bool) -> bool {
+    if wide {
+        bytes
+            .chunks_exact(2)
+            .any(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]) == 0)
+    } else {
+        bytes.contains(&0)
+    }
+}
+
+fn read_name_payload_bounded(
+    memory: &impl MemoryReader,
+    address: u64,
+    wide: bool,
+    safety: crate::capture_profile::CaptureSafetyPolicy,
+) -> anyhow::Result<Vec<u8>> {
+    let initial_size = safety.max_name_payload_bytes.min(256);
+    let initial = memory.read_bytes(address, initial_size)?;
+    if initial_size == safety.max_name_payload_bytes || name_payload_has_terminator(&initial, wide)
+    {
+        return Ok(initial);
+    }
+    memory
+        .read_bytes(address, safety.max_name_payload_bytes)
+        .context("extend unterminated GNames payload to the capture safety limit")
 }
 
 fn name_walk_entry(index: i32, status: NameWalkStatus, detail: impl Into<String>) -> NameWalkEntry {
@@ -922,36 +1013,6 @@ fn empty_name_walk_entry(index: i32) -> NameWalkEntry {
     }
 }
 
-fn read_ascii_string(
-    memory: &impl MemoryReader,
-    address: u64,
-    max_len: usize,
-) -> anyhow::Result<String> {
-    let bytes = memory.read_bytes(address, max_len)?;
-    let end = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    Ok(String::from_utf8_lossy(&bytes[..end]).to_string())
-}
-
-fn read_wide_string_lossy(
-    memory: &impl MemoryReader,
-    address: u64,
-    max_chars: usize,
-) -> anyhow::Result<String> {
-    let bytes = memory.read_bytes(address, max_chars * 2)?;
-    let mut output = String::new();
-    for chunk in bytes.chunks_exact(2) {
-        let value = u16::from_le_bytes([chunk[0], chunk[1]]);
-        if value == 0 {
-            break;
-        }
-        output.push(char::from_u32(value as u32).unwrap_or('?'));
-    }
-    Ok(output)
-}
-
 fn is_valid_heap_address(addr: u64) -> bool {
     (0x10000..=0x7FFFFFFFFFFF).contains(&addr)
 }
@@ -960,6 +1021,55 @@ fn is_valid_heap_address(addr: u64) -> bool {
 mod tests {
     use super::*;
     use crate::memory::FakeMemory;
+
+    #[test]
+    fn name_parser_accepts_the_policy_limit_and_rejects_one_byte_over() {
+        let policy = crate::capture_profile::CaptureSafetyPolicy::current();
+        let at_limit = vec![b'A'; policy.max_name_payload_bytes];
+        let over_limit = vec![b'A'; policy.max_name_payload_bytes + 1];
+
+        assert_eq!(
+            parse_name_bytes_checked(&at_limit, false, policy)
+                .unwrap()
+                .len(),
+            1_024
+        );
+        assert!(parse_name_bytes_checked(&over_limit, false, policy).is_err());
+    }
+
+    #[test]
+    fn complete_walk_extends_to_a_1024_byte_name_without_truncation() {
+        let mut memory = FakeMemory::new();
+        let module_base = 0x1000_0000;
+        let root = 0x5000_0000;
+        let chunks = 0x5000_1000;
+        let block = 0x5000_2000;
+        let entry = 0x5000_3000;
+        memory.write_u64(module_base + 0x2000, root);
+        memory.write_u64(root + 0x10, chunks);
+        memory.write_u64(chunks, block);
+        memory.write_u64(block, entry);
+        let mut payload = vec![0u8; 16 + 1_024];
+        payload[16..].fill(b'A');
+        memory.write(entry, &payload);
+        let names = GNames::initialize_with_metadata(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            0x2000,
+            4,
+            &[],
+            0x10,
+            1,
+            1,
+        )
+        .unwrap();
+
+        let entries = names.walk(&memory, &IdentityDecrypt, 1).unwrap();
+
+        assert_eq!(entries[0].status, NameWalkStatus::Accepted);
+        assert_eq!(entries[0].name.as_ref().unwrap().len(), 1_024);
+    }
 
     struct IdentityDecrypt;
 

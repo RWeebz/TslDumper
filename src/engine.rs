@@ -141,7 +141,7 @@ pub struct GObjectsDefinition {
     pub array_xe_secondary: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BitMix32 {
     pub xor_key: u32,
     pub rotate_right: u32,
@@ -162,7 +162,7 @@ impl BitMix32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BitMix64 {
     pub xor_key: u64,
     pub rotate_right: u32,
@@ -211,11 +211,97 @@ pub enum PropertyOffsetEncoding {
     AddressSelectedCodeV1,
 }
 
+/// A typed pointer transition. Root and nested-item transitions carry their
+/// own value so an accepted Xenuine registry root can never imply that an
+/// `FUObjectItem::Object` member is encrypted the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PointerDecoding {
+    Raw,
+    Xe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<u32>,
+        secondary: bool,
+    },
+}
+
+impl PointerDecoding {
+    pub fn decode(self, decrypt: &impl crate::decrypt::PointerDecrypt, raw: u64) -> u64 {
+        match self {
+            Self::Raw => raw,
+            Self::Xe {
+                key: Some(key),
+                secondary,
+            } => decrypt.decrypt_ptr_with_key_slot(u64::from(key), raw, secondary),
+            Self::Xe {
+                key: None,
+                secondary: _,
+            } => decrypt.decrypt_ptr(raw),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotIdentityWidth {
+    U32,
+    U64,
+}
+
+/// Optional item identity evidence. The current accepted build deliberately
+/// leaves this absent until serial lifecycle semantics are proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GObjectsSlotIdentity {
+    pub member_offset: u64,
+    pub width: SlotIdentityWidth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GObjectsItemLayout {
+    pub stride: u64,
+    pub object_pointer_offset: u64,
+    pub object_pointer: PointerDecoding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_identity: Option<GObjectsSlotIdentity>,
+}
+
+impl GObjectsItemLayout {
+    pub const fn raw(stride: u64, object_pointer_offset: u64) -> Self {
+        Self {
+            stride,
+            object_pointer_offset,
+            object_pointer: PointerDecoding::Raw,
+            slot_identity: None,
+        }
+    }
+
+    pub fn validate(self) -> anyhow::Result<Self> {
+        if self.stride < 8
+            || self
+                .object_pointer_offset
+                .checked_add(8)
+                .is_none_or(|end| end > self.stride)
+        {
+            anyhow::bail!(
+                "invalid GObjects item geometry: stride=0x{:X}, object pointer offset=0x{:X}",
+                self.stride,
+                self.object_pointer_offset,
+            );
+        }
+        if self.slot_identity.is_some() {
+            anyhow::bail!(
+                "GObjects slot identity is unsupported until serial width and lifecycle semantics are proven"
+            );
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ue4Layout {
     pub gnames_chunks: u64,
-    pub fuobject_item_size: u64,
-    pub fuobject_item_object: u64,
     pub uobject_size: usize,
     pub uobject_internal_index: u64,
     pub uobject_class: u64,
@@ -249,8 +335,6 @@ impl Default for Ue4Layout {
     fn default() -> Self {
         Self {
             gnames_chunks: 0x10,
-            fuobject_item_size: 0x18,
-            fuobject_item_object: 0,
             uobject_size: 0x30,
             uobject_internal_index: 0x08,
             uobject_class: 0x10,
@@ -288,6 +372,7 @@ pub struct EngineDefinition {
     pub xe_decrypt: XeDecryptDefinition,
     pub gnames: GNamesDefinition,
     pub gobjects: GObjectsDefinition,
+    pub item_layout: GObjectsItemLayout,
     pub layout: Ue4Layout,
 }
 
@@ -367,6 +452,7 @@ pub fn current_engine() -> EngineDefinition {
             array_xe_key: 0x483E_C499,
             array_xe_secondary: false,
         },
+        item_layout: GObjectsItemLayout::raw(0x18, 0),
         layout: verified_tsl_uobject_layout(),
     }
 }
@@ -377,10 +463,6 @@ pub fn current_engine() -> EngineDefinition {
 pub(crate) fn verified_tsl_uobject_layout() -> Ue4Layout {
     Ue4Layout {
         gnames_chunks: 0,
-        fuobject_item_size: 0x18,
-        // Live current-build FUObjectItem entries store the UObject pointer at
-        // +0x00; the flag/metadata words follow it within the 0x18-byte item.
-        fuobject_item_object: 0,
         uobject_size: 0x40,
         uobject_internal_index: 0x18,
         uobject_class: 0x08,
@@ -480,15 +562,15 @@ mod tests {
 
     #[test]
     fn current_fuobject_item_reads_live_pointer_at_offset_zero() {
-        let layout = current_engine().layout;
+        let item = current_engine().item_layout;
         let live_item = [
             0x00, 0x00, 0xA3, 0x92, 0x49, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
-        let offset = layout.fuobject_item_object as usize;
+        let offset = item.object_pointer_offset as usize;
         let pointer = u64::from_le_bytes(live_item[offset..offset + 8].try_into().unwrap());
 
-        assert_eq!(layout.fuobject_item_size, 0x18);
+        assert_eq!(item.stride, 0x18);
         assert_eq!(offset, 0);
         assert_eq!(pointer, 0x0000_0249_92A3_0000);
     }

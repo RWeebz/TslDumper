@@ -3,9 +3,18 @@
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
-const SDK_REQUIRED: &[&str] = &["DUMP", "NamesDump.txt", "ObjectsDump.txt", "sdk-index.json"];
+const SDK_REQUIRED: &[&str] = &[
+    "DUMP",
+    "DUMP_CANONICAL",
+    "canonical-name-overlay.json",
+    "NamesDump.txt",
+    "ObjectsDump.txt",
+    "sdk-index.json",
+];
 const SDK_MANAGED: &[&str] = &[
     "DUMP",
+    "DUMP_CANONICAL",
+    "canonical-name-overlay.json",
     "NamesDump.txt",
     "ObjectsDump.txt",
     "sdk-index.json",
@@ -236,7 +245,10 @@ mod tests {
     fn write_set(root: &Path, marker: &str) {
         std::fs::create_dir_all(root.join("DUMP")).unwrap();
         std::fs::write(root.join("DUMP").join("Game_classes.h"), marker).unwrap();
+        std::fs::create_dir_all(root.join("DUMP_CANONICAL")).unwrap();
+        std::fs::write(root.join("DUMP_CANONICAL").join("Game_classes.h"), marker).unwrap();
         for relative in [
+            "canonical-name-overlay.json",
             "NamesDump.txt",
             "ObjectsDump.txt",
             "sdk-index.json",

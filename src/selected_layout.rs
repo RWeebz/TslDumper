@@ -50,6 +50,14 @@ pub struct SelectedOffsetGroupProjection<T> {
 }
 
 impl SelectedOffsetLayout {
+    pub fn project(&self, allowed: &BTreeSet<String>) -> Self {
+        let mut projected = self.clone();
+        for group in &mut projected.groups {
+            group.items.retain(|item| allowed.contains(item));
+        }
+        projected
+    }
+
     fn validate_structure_for_save(&self) -> anyhow::Result<()> {
         if self.groups.is_empty() {
             anyhow::bail!("Selected Offset Layout must contain at least one group");

@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Schema 10 preserves exact, typed SDK Declaration Relationships in addition
-/// to schema 9's reflection metaclass identity.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 10;
+/// Schema 13 makes the capture authority explicit. Semantic indexes retain the
+/// schema-12 declaration and evidence contract, while reviewed build-pinned
+/// indexes carry a separate exact-build binding and no semantic evidence.
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -333,11 +334,71 @@ pub struct GNamesValue {
 #[serde(deny_unknown_fields)]
 pub struct GObjectsValue {
     pub array_storage_rva: u32,
-    pub item_stride: u32,
-    pub item_object_offset: u32,
     pub count_delta: i32,
-    pub array_xe_key: u32,
-    pub array_xe_secondary: bool,
+    pub array_pointer: PointerDecodingValue,
+    pub item_layout: GObjectsItemLayoutValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PointerDecodingValue {
+    Raw,
+    Xe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<u32>,
+        secondary: bool,
+    },
+}
+
+impl From<crate::engine::PointerDecoding> for PointerDecodingValue {
+    fn from(value: crate::engine::PointerDecoding) -> Self {
+        match value {
+            crate::engine::PointerDecoding::Raw => Self::Raw,
+            crate::engine::PointerDecoding::Xe { key, secondary } => Self::Xe { key, secondary },
+        }
+    }
+}
+
+impl From<PointerDecodingValue> for crate::engine::PointerDecoding {
+    fn from(value: PointerDecodingValue) -> Self {
+        match value {
+            PointerDecodingValue::Raw => Self::Raw,
+            PointerDecodingValue::Xe { key, secondary } => Self::Xe { key, secondary },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GObjectsSlotIdentityValue {
+    pub member_offset: u32,
+    pub width: crate::engine::SlotIdentityWidth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GObjectsItemLayoutValue {
+    pub stride: u32,
+    pub object_pointer_offset: u32,
+    pub object_pointer: PointerDecodingValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_identity: Option<GObjectsSlotIdentityValue>,
+}
+
+impl GObjectsItemLayoutValue {
+    pub fn runtime(&self) -> crate::engine::GObjectsItemLayout {
+        crate::engine::GObjectsItemLayout {
+            stride: u64::from(self.stride),
+            object_pointer_offset: u64::from(self.object_pointer_offset),
+            object_pointer: self.object_pointer.into(),
+            slot_identity: self
+                .slot_identity
+                .map(|identity| crate::engine::GObjectsSlotIdentity {
+                    member_offset: u64::from(identity.member_offset),
+                    width: identity.width,
+                }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,8 +578,6 @@ impl ReflectionLayoutValue {
     pub fn apply_to_uobject(&self, uobject: &UObjectLayoutValue) -> crate::engine::Ue4Layout {
         crate::engine::Ue4Layout {
             gnames_chunks: 0,
-            fuobject_item_size: 0,
-            fuobject_item_object: 0,
             uobject_size: uobject.object_size as usize,
             uobject_internal_index: uobject.internal_index_offset.into(),
             uobject_class: uobject.class_offset.into(),
@@ -1722,16 +1781,23 @@ impl BootstrapDiscoveryRecord {
                         value.array_storage_rva,
                         &record.build,
                     )?;
-                    if value.item_stride == 0 {
+                    if value.item_layout.stride == 0 {
                         anyhow::bail!("GObjects discovery item stride cannot be zero");
                     }
-                    if value.item_object_offset.saturating_add(8) > value.item_stride {
+                    if value.item_layout.object_pointer_offset.saturating_add(8)
+                        > value.item_layout.stride
+                    {
                         anyhow::bail!(
                             "GObjects object member offset 0x{:X} lies outside item stride 0x{:X}",
-                            value.item_object_offset,
-                            value.item_stride
+                            value.item_layout.object_pointer_offset,
+                            value.item_layout.stride
                         );
                     }
+                    value
+                        .item_layout
+                        .runtime()
+                        .validate()
+                        .context("validate detached GObjects item layout")?;
                 }
             }
             Self::UObjectLayout(record) => {
@@ -2229,6 +2295,7 @@ pub struct NormalizedType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdkProperty {
     pub name: String,
+    pub property_class: String,
     pub cpp_type: String,
     pub offset: u32,
     pub element_size: u32,
@@ -2367,6 +2434,99 @@ pub struct SdkProvenance {
     pub capture_id: CaptureId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedCodeIdentity {
+    pub section_name: String,
+    pub rva: u32,
+    pub size: u32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedModuleIdentity {
+    pub timestamp: u32,
+    pub image_size: u32,
+    pub code: ReviewedCodeIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedBuildPinnedAuthority {
+    pub definition_id: String,
+    pub definition_version: u32,
+    pub module: ReviewedModuleIdentity,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SdkAuthorityModel {
+    #[default]
+    CurrentInvocationSemantic,
+    ReviewedBuildPinned {
+        binding: ReviewedBuildPinnedAuthority,
+    },
+}
+
+impl SdkAuthorityModel {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::CurrentInvocationSemantic => "Current-Invocation Semantic Authority",
+            Self::ReviewedBuildPinned { .. } => "Reviewed Build-Pinned SDK Authority",
+        }
+    }
+
+    pub fn reviewed_build_binding(&self) -> Option<&ReviewedBuildPinnedAuthority> {
+        match self {
+            Self::CurrentInvocationSemantic => None,
+            Self::ReviewedBuildPinned { binding } => Some(binding),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdkCapabilities {
+    pub browse_declarations: bool,
+    pub canonical_presentation: bool,
+    pub select_reflected_properties: bool,
+    pub edit_selected_layout: bool,
+    pub save_manifest: bool,
+    pub publish_reflected_properties: bool,
+    pub publish_bootstrap_outputs: bool,
+    pub select_runtime_targets: bool,
+    pub publish_runtime_outputs: bool,
+}
+
+impl From<&SdkAuthorityModel> for SdkCapabilities {
+    fn from(authority: &SdkAuthorityModel) -> Self {
+        match authority {
+            SdkAuthorityModel::CurrentInvocationSemantic => Self {
+                browse_declarations: true,
+                canonical_presentation: false,
+                select_reflected_properties: true,
+                edit_selected_layout: true,
+                save_manifest: true,
+                publish_reflected_properties: true,
+                publish_bootstrap_outputs: true,
+                select_runtime_targets: true,
+                publish_runtime_outputs: true,
+            },
+            SdkAuthorityModel::ReviewedBuildPinned { .. } => Self {
+                browse_declarations: true,
+                canonical_presentation: true,
+                select_reflected_properties: true,
+                edit_selected_layout: true,
+                save_manifest: true,
+                publish_reflected_properties: true,
+                publish_bootstrap_outputs: false,
+                select_runtime_targets: false,
+                publish_runtime_outputs: false,
+            },
+        }
+    }
+}
+
 impl Default for SdkProvenance {
     fn default() -> Self {
         Self {
@@ -2386,6 +2546,7 @@ impl Default for SdkProvenance {
 #[serde(deny_unknown_fields)]
 pub struct SdkSnapshot {
     pub schema_version: u32,
+    pub authority_model: SdkAuthorityModel,
     pub provenance: SdkProvenance,
     pub packages: BTreeMap<String, SdkPackage>,
     pub declaration_relationships: Vec<SdkDeclarationRelationship>,
@@ -2403,6 +2564,7 @@ impl Default for SdkSnapshot {
     fn default() -> Self {
         Self {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: SdkAuthorityModel::default(),
             provenance: SdkProvenance::default(),
             packages: BTreeMap::new(),
             declaration_relationships: Vec::new(),
@@ -2497,6 +2659,7 @@ impl SdkSnapshot {
         let declaration_relationships = default_declaration_relationships(&input.packages);
         let mut snapshot = Self {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
+            authority_model: SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: input.provenance,
             packages: input.packages,
             declaration_relationships,
@@ -2853,14 +3016,21 @@ impl SdkSnapshot {
     pub fn load(index: &Path) -> anyhow::Result<Self> {
         let contents =
             std::fs::read(index).with_context(|| format!("read SDK index {}", index.display()))?;
-        let schema_version = serde_json::from_slice::<serde_json::Value>(&contents)
-            .with_context(|| format!("parse SDK index {}", index.display()))?
+        let document = serde_json::from_slice::<serde_json::Value>(&contents)
+            .with_context(|| format!("parse SDK index {}", index.display()))?;
+        let schema_version = document
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .context("SDK index does not contain a numeric schema_version")?;
-        if matches!(schema_version, 2..=9) {
+        if matches!(schema_version, 2..=11) {
             anyhow::bail!(
-                "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence, lacks required reflection metaclass identities, or lacks exact SDK declaration relationships; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
+                "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence and lacks mandatory exact SDK declaration relationships, complete GObjects item pointer decoding, or exact reflected property names/classes; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
+                index.display()
+            );
+        }
+        if schema_version == 12 {
+            anyhow::bail!(
+                "SDK index schema 12 predates the required authority_model discriminator and cannot be promoted; recapture with the current Dumper before offline generation (semantic: dumper sdk-dump --sdk-index \"{}\", pinned: dumper run --output <DIRECTORY>)",
                 index.display()
             );
         }
@@ -2869,6 +3039,26 @@ impl SdkSnapshot {
                 "unsupported SDK index schema {} (expected {})",
                 schema_version,
                 SDK_INDEX_SCHEMA_VERSION
+            );
+        }
+        let authority = document.get("authority_model").with_context(|| {
+            format!(
+                "SDK index schema {SDK_INDEX_SCHEMA_VERSION} is missing the required authority_model discriminator; recapture the managed artifact set"
+            )
+        })?;
+        let authority_kind = authority
+            .as_object()
+            .and_then(|authority| authority.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .context(
+                "SDK index authority_model must be a tagged object with kind current_invocation_semantic or reviewed_build_pinned; recapture the managed artifact set",
+            )?;
+        if !matches!(
+            authority_kind,
+            "current_invocation_semantic" | "reviewed_build_pinned"
+        ) {
+            anyhow::bail!(
+                "SDK index authority_model kind `{authority_kind}` is unsupported; recapture with a Dumper that emits schema {SDK_INDEX_SCHEMA_VERSION}"
             );
         }
         let mut snapshot: Self = serde_json::from_slice(&contents)
@@ -2883,10 +3073,15 @@ impl SdkSnapshot {
     }
 
     pub fn verify(&self) -> anyhow::Result<()> {
-        if matches!(self.schema_version, 2..=9) {
+        if matches!(self.schema_version, 2..=11) {
             anyhow::bail!(
-                "SDK index schema {} contains legacy or post-hoc bootstrap evidence, lacks required reflection metaclass identities, or lacks exact SDK declaration relationships and cannot be promoted; a new live semantic capture is required",
+                "SDK index schema {} contains legacy or post-hoc bootstrap evidence and lacks mandatory exact SDK declaration relationships, complete GObjects item pointer decoding, or exact reflected property names/classes; it cannot be promoted and a new live semantic capture is required",
                 self.schema_version
+            );
+        }
+        if self.schema_version == 12 {
+            anyhow::bail!(
+                "SDK index schema 12 predates the required authority_model discriminator; it cannot be promoted and a new capture is required"
             );
         }
         if self.schema_version != SDK_INDEX_SCHEMA_VERSION {
@@ -2899,6 +3094,22 @@ impl SdkSnapshot {
         self.verify_declaration_relationships()?;
         self.provenance.build.validate()?;
         self.provenance.capture_id.validate()?;
+        match &self.authority_model {
+            SdkAuthorityModel::CurrentInvocationSemantic => {}
+            SdkAuthorityModel::ReviewedBuildPinned { binding } => {
+                crate::pinned_sdk::validate_index_authority_binding(binding, &self.provenance)?;
+                if !self.bootstrap_discoveries.is_empty()
+                    || !self.runtime_discoveries.is_empty()
+                    || self.runtime_request
+                        != crate::runtime_selection::RuntimeDiscoveryRequest::empty()
+                    || !self.runtime_target_outcomes.is_empty()
+                {
+                    anyhow::bail!(
+                        "reviewed_build_pinned SDK index contains forbidden Bootstrap Discovery, Runtime Discovery, runtime request, or runtime outcome records; recapture the pinned managed artifact set"
+                    );
+                }
+            }
+        }
         let mut bootstrap_ids = BTreeSet::new();
         for discovery in &self.bootstrap_discoveries {
             if bootstrap_ids.contains(&discovery.id()) {
@@ -3046,6 +3257,7 @@ impl SdkSnapshot {
                 for property in &aggregate.properties {
                     let property_identity = (identity.clone(), property.name.clone());
                     if property.name.trim().is_empty()
+                        || property.property_class.trim().is_empty()
                         || property.cpp_type.trim().is_empty()
                         || property.array_dim == 0
                         || property.element_size == 0
@@ -3053,6 +3265,17 @@ impl SdkSnapshot {
                     {
                         anyhow::bail!(
                             "SDK index contains a malformed property {property_identity:?}"
+                        );
+                    }
+                    let property_end = property.offset.checked_add(property.size).with_context(|| {
+                        format!(
+                            "SDK index property layout overflows its exact owner for {property_identity:?}"
+                        )
+                    })?;
+                    if property_end > aggregate.size {
+                        anyhow::bail!(
+                            "SDK index property {property_identity:?} ends at 0x{property_end:X}, beyond exact owner size 0x{:X}",
+                            aggregate.size
                         );
                     }
                     if property.normalized_type.boundary == BoundaryKind::InlineStruct
@@ -3073,15 +3296,33 @@ impl SdkSnapshot {
         Ok(())
     }
 
+    pub fn capabilities(&self) -> SdkCapabilities {
+        SdkCapabilities::from(&self.authority_model)
+    }
+
     pub fn emit_with_registries(
         &self,
         requested: RequestedOutputs,
         registries: Option<&CapturedRegistries>,
+        canonical_catalog: &crate::canonical_names::ValidatedCanonicalCatalog,
     ) -> anyhow::Result<Artifacts> {
+        let resolved_canonical = canonical_catalog
+            .resolve(self)
+            .context("resolve required Canonical Name Overlay before artifact emission")?;
         let mut artifacts = Artifacts::default();
         if let Some(directory) = requested.cpp_directory {
             crate::sdk_dump::emit_snapshot(self, registries, &directory)?;
+            crate::sdk_dump::emit_canonical_snapshot(
+                self,
+                &resolved_canonical,
+                &directory.join("DUMP_CANONICAL"),
+            )?;
+            resolved_canonical.write_sidecar(&directory.join("canonical-name-overlay.json"))?;
             artifacts.cpp_directory = Some(directory);
+        } else {
+            anyhow::bail!(
+                "SDK artifact emission requires the raw and canonical C++ directories; index-only publication is unsupported"
+            );
         }
         if let Some(path) = requested.index_path {
             self.write_index(&path)?;
@@ -3463,11 +3704,17 @@ pub(crate) fn test_required_discoveries(
         outcome: DiscoveryOutcome::Unique {
             value: GObjectsValue {
                 array_storage_rva: gobjects_rva,
-                item_stride: 8,
-                item_object_offset: 0,
                 count_delta: -0x10,
-                array_xe_key: 0,
-                array_xe_secondary: false,
+                array_pointer: PointerDecodingValue::Xe {
+                    key: Some(0),
+                    secondary: false,
+                },
+                item_layout: GObjectsItemLayoutValue {
+                    stride: 8,
+                    object_pointer_offset: 0,
+                    object_pointer: PointerDecodingValue::Raw,
+                    slot_identity: None,
+                },
             },
         },
         build: provenance.build.clone(),
@@ -3680,6 +3927,7 @@ mod tests {
     fn property(name: &str, cpp_type: &str, offset: u32) -> SdkProperty {
         SdkProperty {
             name: name.into(),
+            property_class: "FixtureProperty".into(),
             cpp_type: cpp_type.into(),
             offset,
             element_size: 8,
@@ -4217,6 +4465,56 @@ mod tests {
     }
 
     #[test]
+    fn schema_ten_load_requires_item_pointer_decoder_recapture() {
+        let path = write_temp("schema10", br#"{"schema_version":10}"#);
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 10"));
+        assert!(error.contains("item pointer decoding"));
+        assert!(error.contains("new live semantic capture"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn schema_eleven_load_requires_exact_member_identity_recapture() {
+        let path = write_temp("schema11", br#"{"schema_version":11}"#);
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 11"));
+        assert!(error.contains("property names/classes"));
+        assert!(error.contains("new live semantic capture"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn gobjects_evidence_round_trips_mandatory_nested_item_decoding() {
+        let value = GObjectsValue {
+            array_storage_rva: 0x1234,
+            count_delta: 8,
+            array_pointer: PointerDecodingValue::Xe {
+                key: Some(1),
+                secondary: false,
+            },
+            item_layout: GObjectsItemLayoutValue {
+                stride: 0x18,
+                object_pointer_offset: 0,
+                object_pointer: PointerDecodingValue::Raw,
+                slot_identity: None,
+            },
+        };
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(
+            serde_json::from_value::<GObjectsValue>(json.clone()).unwrap(),
+            value
+        );
+
+        let mut missing = json;
+        missing["item_layout"]
+            .as_object_mut()
+            .unwrap()
+            .remove("object_pointer");
+        assert!(serde_json::from_value::<GObjectsValue>(missing).is_err());
+    }
+
+    #[test]
     fn uobject_evidence_round_trips_word_and_pointer_decoders() {
         let value = UObjectLayoutValue {
             object_size: 0x40,
@@ -4450,6 +4748,7 @@ mod tests {
         };
         let current_level = SdkProperty {
             name: "CurrentLevel".into(),
+            property_class: "EncryptedObjectProperty".into(),
             cpp_type: "TEncryptedObjectPtr<ULevel>".into(),
             offset: 0x70,
             element_size: 16,
@@ -4516,6 +4815,7 @@ mod tests {
                 alignment: 8,
                 properties: vec![SdkProperty {
                     name: "CurrentLevel".into(),
+                    property_class: "EncryptedObjectProperty".into(),
                     cpp_type: "TEncryptedObjectPtr<ULevel>".into(),
                     offset: 0x70,
                     element_size: 16,
@@ -4589,5 +4889,132 @@ mod tests {
                 .to_string()
                 .contains("duplicate owner identity")
         );
+    }
+
+    fn pinned_fixture() -> SdkSnapshot {
+        let binding = crate::pinned_sdk::reviewed_index_authority_binding();
+        let mut snapshot = fixture();
+        snapshot.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
+            binding: binding.clone(),
+        };
+        snapshot.provenance = SdkProvenance {
+            build: BuildIdentity {
+                game_version: "build-pinned-6A59CC87".into(),
+                module: crate::engine::ModuleIdentity {
+                    timestamp: binding.module.timestamp,
+                    image_size: binding.module.image_size,
+                },
+            },
+            capture_id: CaptureId::new("pinned-index-fixture").unwrap(),
+        };
+        snapshot.bootstrap_discoveries.clear();
+        snapshot.runtime_discoveries.clear();
+        snapshot.runtime_request = crate::runtime_selection::RuntimeDiscoveryRequest::empty();
+        snapshot.runtime_target_outcomes.clear();
+        snapshot
+    }
+
+    #[test]
+    fn schema_thirteen_round_trips_both_closed_authority_variants() {
+        let semantic = fixture();
+        let semantic_json = serde_json::to_value(&semantic).unwrap();
+        assert_eq!(
+            semantic_json["authority_model"]["kind"],
+            "current_invocation_semantic"
+        );
+
+        let pinned = pinned_fixture();
+        pinned.verify().unwrap();
+        let path = write_temp(
+            "pinned_authority_round_trip",
+            &serde_json::to_vec(&pinned).unwrap(),
+        );
+        let loaded = SdkSnapshot::load(&path).unwrap();
+        assert_eq!(loaded, pinned);
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap()["authority_model"]["kind"],
+            "reviewed_build_pinned"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn schema_thirteen_rejects_missing_unknown_and_schema_twelve_authority() {
+        let snapshot = fixture();
+        let mut document = serde_json::to_value(&snapshot).unwrap();
+        document.as_object_mut().unwrap().remove("authority_model");
+        let path = write_temp("missing_authority", &serde_json::to_vec(&document).unwrap());
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("missing the required authority_model"),
+            "{error}"
+        );
+
+        document["authority_model"] = serde_json::json!({"kind": "future_authority"});
+        let unknown = write_temp("unknown_authority", &serde_json::to_vec(&document).unwrap());
+        let error = SdkSnapshot::load(&unknown).unwrap_err().to_string();
+        assert!(error.contains("future_authority"), "{error}");
+
+        document["schema_version"] = serde_json::json!(12);
+        document.as_object_mut().unwrap().remove("authority_model");
+        let legacy = write_temp("schema_twelve", &serde_json::to_vec(&document).unwrap());
+        let error = SdkSnapshot::load(&legacy).unwrap_err().to_string();
+        assert!(error.contains("schema 12"), "{error}");
+        assert!(error.contains("recapture"), "{error}");
+        for path in [path, unknown, legacy] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn pinned_authority_rejects_binding_drift_and_forbidden_semantic_records() {
+        let mut snapshot = pinned_fixture();
+        let SdkAuthorityModel::ReviewedBuildPinned { binding } = &mut snapshot.authority_model
+        else {
+            unreachable!()
+        };
+        binding.definition_version += 1;
+        let error = snapshot.verify().unwrap_err().to_string();
+        assert!(error.contains("accepted reviewed definition"), "{error}");
+
+        let mut snapshot = pinned_fixture();
+        let SdkAuthorityModel::ReviewedBuildPinned { binding } = &mut snapshot.authority_model
+        else {
+            unreachable!()
+        };
+        binding.definition_id.clear();
+        let error = snapshot.verify().unwrap_err().to_string();
+        assert!(error.contains("accepted reviewed definition"), "{error}");
+
+        let mut snapshot = pinned_fixture();
+        snapshot.provenance.build.module.timestamp += 1;
+        let error = snapshot.verify().unwrap_err().to_string();
+        assert!(error.contains("reviewed module identity"), "{error}");
+
+        let mut snapshot = pinned_fixture();
+        snapshot.provenance.build.game_version = "wrong-build".into();
+        let error = snapshot.verify().unwrap_err().to_string();
+        assert!(error.contains("game version"), "{error}");
+
+        let mut snapshot = pinned_fixture();
+        snapshot.runtime_request.compatibility.local_player_alias = true;
+        let error = snapshot.verify().unwrap_err().to_string();
+        assert!(error.contains("forbidden Bootstrap Discovery"), "{error}");
+
+        let mut snapshot = pinned_fixture();
+        snapshot.runtime_discoveries.push(runtime_record(
+            &snapshot.provenance,
+            RuntimeOffsetId::ComponentVelocity,
+            DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::MemberOffset { offset: 0x20 },
+            },
+            CandidateAccounting {
+                examined: 1,
+                viable: 1,
+                accepted: 1,
+            },
+        ));
+        let error = snapshot.verify().unwrap_err().to_string();
+        assert!(error.contains("forbidden Bootstrap Discovery"), "{error}");
     }
 }

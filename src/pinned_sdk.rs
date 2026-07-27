@@ -2,15 +2,17 @@ use crate::bootstrap::{CapturedModule, decode_rip_relative_target, pattern_match
 use crate::bootstrap_discovery::{DiscoveredDecrypt, DiscoveredGNames, DiscoveredGObjects};
 use crate::decrypt::PointerDecrypt;
 use crate::engine::{
-    BitMix32, BitMix64, GNamesXeKey, GNamesXeStep, ModuleIdentity, PropertyOffsetEncoding,
-    UObjectTransforms, Ue4Layout,
+    BitMix32, BitMix64, GNamesXeKey, GNamesXeStep, GObjectsItemLayout, ModuleIdentity,
+    PropertyOffsetEncoding, UObjectTransforms, Ue4Layout,
 };
 use crate::memory::{MemoryReader, MemoryTuning};
 use crate::names::{GNames, NameWalkStatus};
 use crate::objects::{GObjects, ObjectSnapshot, ObjectWalkStatus};
 use crate::reflection_layout::{DecodedPropertyOffsetProgram, PropertyOffsetProgramShape};
 use crate::sdk_snapshot::{
-    BuildIdentity, CaptureId, CaptureResult, RequestedOutputs, SdkProvenance,
+    BuildIdentity, CaptureId, CaptureResult, RequestedOutputs, ReviewedBuildPinnedAuthority,
+    ReviewedCodeIdentity as IndexedCodeIdentity, ReviewedModuleIdentity, SdkAuthorityModel,
+    SdkProvenance,
 };
 use anyhow::Context;
 use std::collections::BTreeSet;
@@ -18,9 +20,13 @@ use std::path::Path;
 
 const CURRENT_TIMESTAMP: u32 = 0x6A59_CC87;
 const CURRENT_IMAGE_SIZE: u32 = 0x19CE_9000;
-const CURRENT_SHA256: [u8; 32] = [
-    0x17, 0xF1, 0x3F, 0x0B, 0x9E, 0x10, 0x0C, 0xEC, 0x5A, 0x02, 0x15, 0x06, 0x04, 0xFF, 0xCC, 0x97,
-    0x47, 0x7C, 0x7C, 0xBF, 0xCD, 0xCE, 0x60, 0x6F, 0x62, 0xBC, 0xBD, 0x86, 0x04, 0x5D, 0x9F, 0x20,
+const CURRENT_CODE_SECTION_RVA: u32 = 0x1000;
+const CURRENT_CODE_SECTION_SIZE: u32 = 0x0F13_7000;
+const CURRENT_DEFINITION_ID: &str = "tslgame-build-pinned-6a59cc87";
+const CURRENT_DEFINITION_VERSION: u32 = 1;
+const CURRENT_CODE_SHA256: [u8; 32] = [
+    0x2B, 0x52, 0x76, 0x4E, 0x4C, 0x4A, 0xC7, 0x05, 0x85, 0xE1, 0x42, 0x4B, 0xF7, 0xC4, 0x96, 0x1C,
+    0x0E, 0x92, 0x1B, 0xA8, 0x81, 0x07, 0x64, 0x37, 0xB1, 0xD5, 0x4C, 0x32, 0x4F, 0x09, 0x37, 0x16,
 ];
 
 // Reviewed against docs/research/tslgame-production-aob-research.md for the
@@ -32,7 +38,40 @@ const GOBJECTS_AOB: &str = "41 8B 51 20 81 F2 ?? ?? ?? ?? 8B C2 8B DA C1 E8 ?? 2
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CapturedModuleDescription<'a> {
     pub module: &'a CapturedModule,
-    pub image_sha256: [u8; 32],
+    code: ReviewedCodeIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReviewedCodeIdentity {
+    rva: u32,
+    size: u32,
+    sha256: [u8; 32],
+}
+
+impl<'a> CapturedModuleDescription<'a> {
+    pub(crate) fn from_module(module: &'a CapturedModule) -> anyhow::Result<Self> {
+        let text_sections = module
+            .sections
+            .iter()
+            .filter(|section| section.name == ".text")
+            .collect::<Vec<_>>();
+        let [section] = text_sections.as_slice() else {
+            anyhow::bail!(
+                "build-pinned identity requires exactly one .text section, observed {}",
+                text_sections.len()
+            );
+        };
+        let size = u32::try_from(section.bytes.len())
+            .context("build-pinned .text section exceeds the supported image geometry")?;
+        Ok(Self {
+            module,
+            code: ReviewedCodeIdentity {
+                rva: section.rva,
+                size,
+                sha256: crate::sha256::digest(&section.bytes),
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -166,21 +205,24 @@ impl RootLocator {
 #[derive(Debug, Clone)]
 struct CurrentBuild6A59Cc87Definition {
     module: ModuleIdentity,
-    sha256: [u8; 32],
+    code: ReviewedCodeIdentity,
     xe_decrypt: RootLocator,
     gnames: GNamesAccessorLocator,
     gobjects: RootLocator,
     reflection_setup_site_rva: u32,
     property_offset_shape: PropertyOffsetProgramShape,
     uobject_flags_offset: u64,
+    item_layout: GObjectsItemLayout,
     layout: Ue4Layout,
 }
 
 #[derive(Debug, Clone)]
 struct BoundCurrentBuild {
+    authority: ReviewedBuildPinnedAuthority,
     decrypt: DiscoveredDecrypt,
     gnames: DiscoveredGNames,
     gobjects: DiscoveredGObjects,
+    item_layout: GObjectsItemLayout,
     layout: Ue4Layout,
     uobject_flags_offset: u64,
     property_offset_program: DecodedPropertyOffsetProgram,
@@ -193,7 +235,11 @@ impl CurrentBuild6A59Cc87Definition {
                 timestamp: CURRENT_TIMESTAMP,
                 image_size: CURRENT_IMAGE_SIZE,
             },
-            sha256: CURRENT_SHA256,
+            code: ReviewedCodeIdentity {
+                rva: CURRENT_CODE_SECTION_RVA,
+                size: CURRENT_CODE_SECTION_SIZE,
+                sha256: CURRENT_CODE_SHA256,
+            },
             xe_decrypt: RootLocator {
                 name: "XeDecrypt",
                 pattern: XE_DECRYPT_AOB,
@@ -241,20 +287,42 @@ impl CurrentBuild6A59Cc87Definition {
                 element_size_offset: 0x64,
             },
             uobject_flags_offset: 0x08,
+            item_layout: GObjectsItemLayout::raw(0x18, 0),
             layout: reviewed_layout(),
         }
     }
 
+    fn index_authority_binding(&self) -> ReviewedBuildPinnedAuthority {
+        ReviewedBuildPinnedAuthority {
+            definition_id: CURRENT_DEFINITION_ID.into(),
+            definition_version: CURRENT_DEFINITION_VERSION,
+            module: ReviewedModuleIdentity {
+                timestamp: self.module.timestamp,
+                image_size: self.module.image_size,
+                code: IndexedCodeIdentity {
+                    section_name: ".text".into(),
+                    rva: self.code.rva,
+                    size: self.code.size,
+                    sha256: hex_sha256(&self.code.sha256),
+                },
+            },
+        }
+    }
+
     fn verify_identity(&self, observed: CapturedModuleDescription<'_>) -> anyhow::Result<()> {
-        if observed.module.identity != self.module || observed.image_sha256 != self.sha256 {
+        if observed.module.identity != self.module || observed.code != self.code {
             anyhow::bail!(
-                "current build-pinned definition does not apply: expected timestamp=0x{:08X}, SizeOfImage=0x{:08X}, SHA-256={}; observed timestamp=0x{:08X}, SizeOfImage=0x{:08X}, SHA-256={}. Update the reviewed pinned definition, or run `dumper run --semantic-discovery --pattern-catalog <PATH>` for research",
+                "current build-pinned definition does not apply: expected timestamp=0x{:08X}, SizeOfImage=0x{:08X}, .text RVA=0x{:08X}, size=0x{:08X}, SHA-256={}; observed timestamp=0x{:08X}, SizeOfImage=0x{:08X}, .text RVA=0x{:08X}, size=0x{:08X}, SHA-256={}. Update the reviewed pinned definition, or run `dumper run --semantic-discovery --pattern-catalog <PATH>` for research",
                 self.module.timestamp,
                 self.module.image_size,
-                hex_sha256(&self.sha256),
+                self.code.rva,
+                self.code.size,
+                hex_sha256(&self.code.sha256),
                 observed.module.identity.timestamp,
                 observed.module.identity.image_size,
-                hex_sha256(&observed.image_sha256),
+                observed.code.rva,
+                observed.code.size,
+                hex_sha256(&observed.code.sha256),
             );
         }
         Ok(())
@@ -277,13 +345,17 @@ impl CurrentBuild6A59Cc87Definition {
         }
 
         Ok(BoundCurrentBuild {
+            authority: self.index_authority_binding(),
             decrypt: DiscoveredDecrypt {
                 routine_storage_rva: decrypt_rva,
                 routine_storage_aliases: vec![decrypt_rva],
                 keyed_storage_rva: decrypt_rva,
                 secondary_keyed_storage_rva: decrypt_rva,
                 keyed_storage_pair_aliases: vec![[decrypt_rva, decrypt_rva]],
-                executable_extent: 35,
+                // Runtime-decrypted routines live outside the image and their
+                // addresses vary per invocation. Probe a bounded prefix; the
+                // execution copy is instruction-trimmed through its first RET.
+                executable_extent: 0x100,
             },
             gnames: DiscoveredGNames {
                 storage_rva: gnames_rva,
@@ -309,16 +381,52 @@ impl CurrentBuild6A59Cc87Definition {
             gobjects: DiscoveredGObjects {
                 array_storage_rva: gobjects_rva,
                 count_delta: 8,
-                array_xe_key: 1,
-                array_xe_secondary: false,
+                array_pointer: crate::engine::PointerDecoding::Xe {
+                    key: Some(1),
+                    secondary: false,
+                },
                 pattern_raw_site_count: 1,
                 pattern_decoded_candidate_count: 1,
             },
+            item_layout: self.item_layout,
             layout: self.layout.clone(),
             uobject_flags_offset: self.uobject_flags_offset,
             property_offset_program: programs.into_iter().next().expect("one program"),
         })
     }
+}
+
+pub(crate) fn validate_index_authority_binding(
+    binding: &ReviewedBuildPinnedAuthority,
+    provenance: &SdkProvenance,
+) -> anyhow::Result<()> {
+    let expected = reviewed_index_authority_binding();
+    if binding != &expected {
+        anyhow::bail!(
+            "reviewed_build_pinned SDK index binding does not match the accepted reviewed definition {} version {}; recapture the complete pinned managed artifact set",
+            expected.definition_id,
+            expected.definition_version
+        );
+    }
+    if provenance.build.module.timestamp != binding.module.timestamp
+        || provenance.build.module.image_size != binding.module.image_size
+    {
+        anyhow::bail!(
+            "reviewed_build_pinned SDK index provenance does not match its reviewed module identity; recapture the complete pinned managed artifact set"
+        );
+    }
+    if provenance.build.game_version != "build-pinned-6A59CC87" {
+        anyhow::bail!(
+            "reviewed_build_pinned SDK index game version `{}` does not match reviewed definition {}; recapture the complete pinned managed artifact set",
+            provenance.build.game_version,
+            binding.definition_id
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn reviewed_index_authority_binding() -> ReviewedBuildPinnedAuthority {
+    CurrentBuild6A59Cc87Definition::reviewed().index_authority_binding()
 }
 
 fn xe_key(key: u32) -> GNamesXeKey {
@@ -343,8 +451,6 @@ fn xe_step(key: u32, dereference_after: bool) -> GNamesXeStep {
 fn reviewed_layout() -> Ue4Layout {
     Ue4Layout {
         gnames_chunks: 0,
-        fuobject_item_size: 0x18,
-        fuobject_item_object: 0,
         uobject_size: 0x30,
         uobject_internal_index: 0x20,
         uobject_class: 0x10,
@@ -421,7 +527,7 @@ fn reviewed_layout() -> Ue4Layout {
         bool_field_mask: 0x93,
         uenum_names: 0x48,
         uenum_name_index: 0,
-        ufunction_flags: 0x124,
+        ufunction_flags: 0xE8,
     }
 }
 
@@ -494,8 +600,15 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
     bound: BoundCurrentBuild,
     tuning: MemoryTuning,
 ) -> anyhow::Result<PinnedCaptureResult> {
-    let names = GNames::initialize_from_discovery(memory, decrypt, module_base, &bound.gnames)
-        .context("pinned GNames root/metadata sanity check")?;
+    let safety = crate::capture_profile::CaptureSafetyPolicy::current();
+    let names = GNames::initialize_from_discovery_with_policy(
+        memory,
+        decrypt,
+        module_base,
+        &bound.gnames,
+        safety,
+    )
+    .context("pinned GNames root/metadata sanity check")?;
     let none = names
         .resolve(memory, decrypt, 0)
         .context("pinned GNames zero-name sanity check")?;
@@ -503,18 +616,33 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
         anyhow::bail!("pinned GNames zero-name sanity failed: expected `None`, observed `{none}`");
     }
 
-    let objects =
-        GObjects::initialize_from_discovery(memory, decrypt, module_base, &bound.gobjects)
-            .context("pinned GObjects root/metadata sanity check")?;
-    let sanity_snapshot =
-        capture_fixed_object_sample(memory, decrypt, &names, &objects, &bound.layout)?;
+    let objects = GObjects::initialize_from_discovery_with_policy(
+        memory,
+        decrypt,
+        module_base,
+        &bound.gobjects,
+        safety,
+    )
+    .context("pinned GObjects root/metadata sanity check")?;
+    let sanity_snapshot = capture_fixed_object_sample(
+        memory,
+        decrypt,
+        &names,
+        &objects,
+        &bound.item_layout,
+        &bound.layout,
+    )?;
     let sanity = run_fixed_sanity_suite(
         memory,
         &objects,
         &sanity_snapshot,
-        &bound.layout,
-        bound.uobject_flags_offset,
-        &bound.property_offset_program,
+        decrypt,
+        PinnedSanityLayout {
+            item: &bound.item_layout,
+            uobject: &bound.layout,
+            uobject_flags_offset: bound.uobject_flags_offset,
+            property_offset_program: &bound.property_offset_program,
+        },
     )?;
 
     let name_entries = names
@@ -533,6 +661,7 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
             memory,
             decrypt,
             &names,
+            &bound.item_layout,
             &bound.layout,
             tuning.walk_batch_slots,
         )
@@ -551,9 +680,12 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
             game_version: "build-pinned-6A59CC87".into(),
             module: module_identity,
         },
-        capture_id: CaptureId::for_current_invocation(),
+        capture_id: pinned_capture_id(),
     };
-    let capture = crate::sdk_dump::SdkGenerator::new(
+    let authority_model = SdkAuthorityModel::ReviewedBuildPinned {
+        binding: bound.authority.clone(),
+    };
+    let mut capture = crate::sdk_dump::SdkGenerator::new(
         memory,
         decrypt,
         &names,
@@ -563,6 +695,7 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
     .with_property_offset_program(Some(&bound.property_offset_program))
     .capture(provenance)
     .context("capture the pinned SDK model from retained registry records")?;
+    capture.snapshot.authority_model = authority_model;
     if capture.snapshot.packages.is_empty() {
         anyhow::bail!("pinned reflection capture produced no SDK packages");
     }
@@ -589,16 +722,59 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
     })
 }
 
+fn pinned_capture_id() -> CaptureId {
+    #[cfg(test)]
+    {
+        CaptureId::new("pinned-replay-capture").expect("valid deterministic replay capture id")
+    }
+    #[cfg(not(test))]
+    {
+        CaptureId::for_current_invocation()
+    }
+}
+
+fn walk_reflection_link_chain(
+    memory: &impl MemoryReader,
+    head: u64,
+    next_offset: u64,
+    max_nodes: usize,
+    mut visit: impl FnMut(u64, usize) -> anyhow::Result<()>,
+) -> anyhow::Result<usize> {
+    let mut address = head;
+    let mut seen = BTreeSet::new();
+    let mut traversed = 0usize;
+    while address != 0 {
+        if traversed >= max_nodes {
+            anyhow::bail!(
+                "pinned reflection link chain exceeded {max_nodes} Capture Safety Policy nodes"
+            );
+        }
+        if !seen.insert(address) {
+            anyhow::bail!("pinned reflection link chain contains a cycle at 0x{address:016X}");
+        }
+        visit(address, traversed)?;
+        traversed += 1;
+        address = memory
+            .read_u64(
+                address
+                    .checked_add(next_offset)
+                    .context("pinned reflection successor address overflow")?,
+            )
+            .with_context(|| format!("read pinned reflection successor at 0x{address:016X}"))?;
+    }
+    Ok(traversed)
+}
+
 fn capture_fixed_object_sample(
     memory: &impl MemoryReader,
     decrypt: &impl PointerDecrypt,
     names: &GNames,
     objects: &GObjects,
+    item_layout: &GObjectsItemLayout,
     layout: &Ue4Layout,
 ) -> anyhow::Result<ObjectSnapshot> {
     const FIXED_SLOT_LIMIT: usize = 4_096;
     const REFLECTION_OWNER_LIMIT: usize = 64;
-    const REFLECTION_LINK_LIMIT: usize = 4_096;
     // Reviewed current-build reflection-only link roles. See
     // docs/research/tslgame-reflection-name-decoder-research.md.
     const USTRUCT_PROPERTY_LINK_OFFSET: u64 = 0x58;
@@ -607,11 +783,13 @@ fn capture_fixed_object_sample(
     let object_read_size = layout
         .uobject_size
         .max(layout.ufield_next.saturating_add(8) as usize);
+    let reflection_link_limit =
+        crate::capture_profile::CaptureSafetyPolicy::current().max_link_walk_nodes;
     let mut entries = objects
         .sample_item_pointers(
             memory,
-            layout.fuobject_item_size,
-            layout.fuobject_item_object,
+            decrypt,
+            item_layout,
             FIXED_SLOT_LIMIT,
         )
         .into_iter()
@@ -651,7 +829,7 @@ fn capture_fixed_object_sample(
         .collect::<Vec<_>>();
 
     let initial = ObjectSnapshot::from_entries(entries.clone());
-    let mut pending = Vec::new();
+    let mut heads = Vec::new();
     for aggregate in initial
         .objects
         .iter()
@@ -680,7 +858,7 @@ fn capture_fixed_object_sample(
                     )
                 })?;
             if head != 0 {
-                pending.push((head, next_offset, label));
+                heads.push((aggregate.addr, head, next_offset, label));
             }
         }
     }
@@ -690,58 +868,55 @@ fn capture_fixed_object_sample(
         .iter()
         .map(|object| object.addr)
         .collect::<BTreeSet<_>>();
-    let mut visited = BTreeSet::new();
-    while let Some((address, next_offset, label)) = pending.pop() {
-        if !visited.insert((address, next_offset)) {
-            continue;
-        }
-        if visited.len() > REFLECTION_LINK_LIMIT {
-            anyhow::bail!(
-                "pinned reflection link expansion exceeded {REFLECTION_LINK_LIMIT} bounded nodes"
-            );
-        }
-        let slot = objects
-            .object_pointer_slot(memory, address, layout)
-            .with_context(|| {
-                format!(
-                    "pinned fixed-slot sanity {label} node 0x{address:016X} did not close through GObjects"
-                )
-            })?;
-        if known.insert(address) {
-            let raw = memory
-                .read_bytes(address, object_read_size)
-                .with_context(|| format!("read pinned {label} UObject at slot {slot}"))?;
-            let object = objects
-                .parse_object_raw(memory, decrypt, names, address, &raw, layout)
-                .with_context(|| format!("decode pinned {label} UObject at slot {slot}"))?;
-            if object.index != slot {
-                anyhow::bail!(
-                    "decoded pinned {label} UObject internal index {} does not match slot {slot}",
-                    object.index
-                );
-            }
-            entries.push(crate::objects::ObjectWalkEntry {
-                slot,
-                status: ObjectWalkStatus::Accepted,
-                object: Some(object),
-                detail: None,
-            });
-        }
-        let next = memory
-            .read_u64(
-                address
-                    .checked_add(next_offset)
-                    .context("pinned reflection successor address overflow")?,
+    for (owner, head, next_offset, head_label) in heads {
+        walk_reflection_link_chain(
+            memory,
+            head,
+            next_offset,
+            reflection_link_limit,
+            |address, depth| {
+                let label = if depth == 0 {
+                    head_label
+                } else if next_offset == layout.ufield_next {
+                    "next-link"
+                } else {
+                    "property-link successor"
+                };
+                let slot = objects
+                    .object_pointer_slot(memory, decrypt, address, item_layout, layout)
+                    .with_context(|| {
+                        format!(
+                            "pinned fixed-slot sanity {label} node 0x{address:016X} did not close through GObjects"
+                        )
+                    })?;
+                if known.insert(address) {
+                    let raw = memory
+                        .read_bytes(address, object_read_size)
+                        .with_context(|| format!("read pinned {label} UObject at slot {slot}"))?;
+                    let object = objects
+                        .parse_object_raw(memory, decrypt, names, address, &raw, layout)
+                        .with_context(|| format!("decode pinned {label} UObject at slot {slot}"))?;
+                    if object.index != slot {
+                        anyhow::bail!(
+                            "decoded pinned {label} UObject internal index {} does not match slot {slot}",
+                            object.index
+                        );
+                    }
+                    entries.push(crate::objects::ObjectWalkEntry {
+                        slot,
+                        status: ObjectWalkStatus::Accepted,
+                        object: Some(object),
+                        detail: None,
+                    });
+                }
+                Ok(())
+            },
+        )
+        .with_context(|| {
+            format!(
+                "walk pinned {head_label} chain for aggregate 0x{owner:016X}"
             )
-            .with_context(|| format!("read pinned {label} successor at 0x{address:016X}"))?;
-        if next != 0 {
-            let successor_label = if next_offset == layout.ufield_next {
-                "next-link"
-            } else {
-                "property-link successor"
-            };
-            pending.push((next, next_offset, successor_label));
-        }
+        })?;
     }
 
     Ok(ObjectSnapshot::from_entries(entries))
@@ -754,13 +929,20 @@ struct SanitySummary {
     properties: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PinnedSanityLayout<'a> {
+    item: &'a GObjectsItemLayout,
+    uobject: &'a Ue4Layout,
+    uobject_flags_offset: u64,
+    property_offset_program: &'a DecodedPropertyOffsetProgram,
+}
+
 fn run_fixed_sanity_suite(
     memory: &impl MemoryReader,
     registry: &GObjects,
     retained: &ObjectSnapshot,
-    layout: &Ue4Layout,
-    uobject_flags_offset: u64,
-    offset_program: &DecodedPropertyOffsetProgram,
+    decrypt: &impl PointerDecrypt,
+    layout: PinnedSanityLayout<'_>,
 ) -> anyhow::Result<SanitySummary> {
     const OBJECT_SAMPLES: usize = 16;
     const AGGREGATE_SAMPLES: usize = 8;
@@ -790,7 +972,13 @@ fn run_fixed_sanity_suite(
     }
     for object in &object_samples {
         registry
-            .object_pointer_slot(memory, object.class_ptr, layout)
+            .object_pointer_slot(
+                memory,
+                decrypt,
+                object.class_ptr,
+                layout.item,
+                layout.uobject,
+            )
             .with_context(|| {
                 format!(
                     "pinned UObject class-link sanity failed for slot {} at 0x{:016X}",
@@ -799,7 +987,13 @@ fn run_fixed_sanity_suite(
             })?;
         if object.outer_ptr != 0 {
             registry
-                .object_pointer_slot(memory, object.outer_ptr, layout)
+                .object_pointer_slot(
+                    memory,
+                    decrypt,
+                    object.outer_ptr,
+                    layout.item,
+                    layout.uobject,
+                )
                 .with_context(|| {
                     format!(
                         "pinned UObject outer-link sanity failed for slot {} at 0x{:016X}",
@@ -808,7 +1002,7 @@ fn run_fixed_sanity_suite(
                 })?;
         }
         let _flags = memory
-            .read_u32(object.addr + uobject_flags_offset)
+            .read_u32(object.addr + layout.uobject_flags_offset)
             .context("read pinned UObject flags sample")?;
     }
 
@@ -823,10 +1017,10 @@ fn run_fixed_sanity_suite(
     }
     for aggregate in &aggregates {
         let size = memory
-            .read_u32(aggregate.addr + layout.ustruct_properties_size)
+            .read_u32(aggregate.addr + layout.uobject.ustruct_properties_size)
             .context("read pinned UStruct properties size sample")?;
         let alignment = memory
-            .read_u32(aggregate.addr + layout.ustruct_min_alignment)
+            .read_u32(aggregate.addr + layout.uobject.ustruct_min_alignment)
             .context("read pinned UStruct minimum alignment sample")?;
         if size == 0 || size > 0x0100_0000 || alignment == 0 || !alignment.is_power_of_two() {
             anyhow::bail!(
@@ -837,16 +1031,16 @@ fn run_fixed_sanity_suite(
         for (label, link) in [
             (
                 "super",
-                memory.read_u64(aggregate.addr + layout.ustruct_super)?,
+                memory.read_u64(aggregate.addr + layout.uobject.ustruct_super)?,
             ),
             (
                 "children",
-                memory.read_u64(aggregate.addr + layout.ustruct_children)?,
+                memory.read_u64(aggregate.addr + layout.uobject.ustruct_children)?,
             ),
         ] {
             if link != 0 {
                 registry
-                    .object_pointer_slot(memory, link, layout)
+                    .object_pointer_slot(memory, decrypt, link, layout.item, layout.uobject)
                     .with_context(|| {
                         format!(
                             "pinned UStruct {label}-link sanity failed at 0x{:016X}: 0x{link:016X} did not close through GObjects",
@@ -872,7 +1066,13 @@ fn run_fixed_sanity_suite(
     }
     for property in &properties {
         registry
-            .object_pointer_slot(memory, property.outer_ptr, layout)
+            .object_pointer_slot(
+                memory,
+                decrypt,
+                property.outer_ptr,
+                layout.item,
+                layout.uobject,
+            )
             .with_context(|| {
                 format!(
                     "pinned property outer-link sanity failed at 0x{:016X}",
@@ -881,7 +1081,13 @@ fn run_fixed_sanity_suite(
             })?;
         if property.field_next != 0 {
             registry
-                .object_pointer_slot(memory, property.field_next, layout)
+                .object_pointer_slot(
+                    memory,
+                    decrypt,
+                    property.field_next,
+                    layout.item,
+                    layout.uobject,
+                )
                 .with_context(|| {
                     format!(
                         "pinned property next-link sanity failed at 0x{:016X}",
@@ -889,9 +1095,10 @@ fn run_fixed_sanity_suite(
                     )
                 })?;
         }
-        let array_dim = memory.read_u32(property.addr + layout.uproperty_array_dim)?;
-        let element_size = memory.read_u32(property.addr + layout.uproperty_element_size)?;
-        let _flags = memory.read_u64(property.addr + layout.uproperty_flags)?;
+        let array_dim = memory.read_u32(property.addr + layout.uobject.uproperty_array_dim)?;
+        let element_size =
+            memory.read_u32(property.addr + layout.uobject.uproperty_element_size)?;
+        let _flags = memory.read_u64(property.addr + layout.uobject.uproperty_flags)?;
         if array_dim == 0 || array_dim > 0x1000 || element_size > 0x0100_0000 {
             anyhow::bail!(
                 "pinned property shape sanity failed at 0x{:016X}: array_dim={array_dim}, element_size=0x{element_size:X}",
@@ -899,15 +1106,19 @@ fn run_fixed_sanity_suite(
             );
         }
         let encoded = memory
-            .read_bytes(property.addr, offset_program.required_read_size())
+            .read_bytes(
+                property.addr,
+                layout.property_offset_program.required_read_size(),
+            )
             .context("read pinned address-selected property offset sample")?;
-        let offset = offset_program
+        let offset = layout
+            .property_offset_program
             .decode(property.addr, &encoded)
             .context("decode pinned address-selected property offset sample")?;
         let owner_size = memory.read_u32(
             property
                 .outer_ptr
-                .checked_add(layout.ustruct_properties_size)
+                .checked_add(layout.uobject.ustruct_properties_size)
                 .context("pinned property owner size address overflow")?,
         )?;
         let span = array_dim.checked_mul(element_size).with_context(|| {
@@ -941,24 +1152,51 @@ pub(crate) fn publish(
     output: &Path,
     pe_image: Option<&[u8]>,
 ) -> anyhow::Result<()> {
+    publish_with_catalog_path(
+        result,
+        output,
+        pe_image,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("canonical-name-catalog.toml"),
+    )
+}
+
+fn publish_with_catalog_path(
+    result: &PinnedCaptureResult,
+    output: &Path,
+    pe_image: Option<&[u8]>,
+    canonical_catalog_path: &Path,
+) -> anyhow::Result<()> {
+    let canonical_catalog =
+        crate::canonical_names::ValidatedCanonicalCatalog::load(canonical_catalog_path)
+            .context("load the required Canonical Name Catalog before pinned publication")?;
     stage_and_publish(output, |stage| {
         result.capture.snapshot.emit_with_registries(
             RequestedOutputs {
                 cpp_directory: Some(stage.to_path_buf()),
-                index_path: None,
+                index_path: Some(stage.join("sdk-index.json")),
             },
             Some(&result.capture.registries),
+            &canonical_catalog,
         )?;
         if let Some(image) = pe_image {
             std::fs::write(stage.join("TslGame_dump.exe"), image)
                 .context("stage the optional pinned PE dump")?;
         }
-        validate_staged_artifacts(stage, pe_image.is_some())
+        validate_staged_artifacts(stage, &result.capture.snapshot, pe_image.is_some())
     })
 }
 
-fn validate_staged_artifacts(stage: &Path, expect_pe: bool) -> anyhow::Result<()> {
-    for required in ["NamesDump.txt", "ObjectsDump.txt"] {
+fn validate_staged_artifacts(
+    stage: &Path,
+    expected_snapshot: &crate::sdk_snapshot::SdkSnapshot,
+    expect_pe: bool,
+) -> anyhow::Result<()> {
+    for required in [
+        "NamesDump.txt",
+        "ObjectsDump.txt",
+        "canonical-name-overlay.json",
+        "sdk-index.json",
+    ] {
         if !stage.join(required).is_file() {
             anyhow::bail!("pinned renderer did not stage {required}");
         }
@@ -972,9 +1210,31 @@ fn validate_staged_artifacts(stage: &Path, expect_pe: bool) -> anyhow::Result<()
     if !has_header {
         anyhow::bail!("pinned renderer staged no C++ headers under DUMP");
     }
+    let canonical_dump = stage.join("DUMP_CANONICAL");
+    let has_canonical_header = canonical_dump.is_dir()
+        && std::fs::read_dir(&canonical_dump)
+            .context("inspect staged pinned DUMP_CANONICAL directory")?
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "h"));
+    if !has_canonical_header {
+        anyhow::bail!("pinned renderer staged no C++ headers under DUMP_CANONICAL");
+    }
     if expect_pe && !stage.join("TslGame_dump.exe").is_file() {
         anyhow::bail!("pinned renderer did not stage the requested PE dump");
     }
+    let index_path = stage.join("sdk-index.json");
+    let staged_snapshot = crate::sdk_snapshot::SdkSnapshot::load(&index_path)
+        .context("validate the staged reviewed_build_pinned SDK index")?;
+    if &staged_snapshot != expected_snapshot {
+        anyhow::bail!(
+            "staged reviewed_build_pinned SDK index does not match the retained SDK Snapshot"
+        );
+    }
+    crate::canonical_names::CanonicalDisplayProjection::load_for_index(
+        &index_path,
+        &staged_snapshot,
+    )
+    .context("validate the staged Canonical Name Overlay binding")?;
     Ok(())
 }
 
@@ -1079,6 +1339,58 @@ mod tests {
             instruction_end_offset: 7,
             companion: None,
         }
+    }
+
+    #[test]
+    fn reflection_link_limit_is_applied_to_each_chain_not_the_whole_sample() {
+        let mut memory = FakeMemory::new();
+        let first = 0x1000_0000;
+        let second = 0x2000_0000;
+        for (head, nodes) in [(first, 65usize), (second, 65usize)] {
+            for index in 0..nodes {
+                let address = head + (index as u64 * 0x100);
+                let next = if index + 1 == nodes {
+                    0
+                } else {
+                    address + 0x100
+                };
+                memory.write_u64(address + 0x30, next);
+            }
+        }
+
+        let first_walk =
+            walk_reflection_link_chain(&memory, first, 0x30, 128, |_, _| Ok(())).unwrap();
+        let second_walk =
+            walk_reflection_link_chain(&memory, second, 0x30, 128, |_, _| Ok(())).unwrap();
+
+        assert_eq!(first_walk + second_walk, 130);
+    }
+
+    #[test]
+    fn reflection_link_chain_rejects_cycles_and_per_chain_overflow() {
+        let mut cycle = FakeMemory::new();
+        cycle.write_u64(0x1000 + 0x30, 0x1100);
+        cycle.write_u64(0x1100 + 0x30, 0x1000);
+        assert!(
+            walk_reflection_link_chain(&cycle, 0x1000, 0x30, 128, |_, _| Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("cycle")
+        );
+
+        let mut oversized = FakeMemory::new();
+        let policy_limit =
+            crate::capture_profile::CaptureSafetyPolicy::current().max_link_walk_nodes;
+        for index in 0..=policy_limit as u64 {
+            let address = 0x2000 + index * 0x100;
+            oversized.write_u64(address + 0x30, address + 0x100);
+        }
+        assert!(
+            walk_reflection_link_chain(&oversized, 0x2000, 0x30, policy_limit, |_, _| Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("exceeded 256")
+        );
     }
 
     fn locator_module(targets: &[u32], image_size: u32) -> CapturedModule {
@@ -1446,7 +1758,7 @@ mod tests {
         memory.write_u64(MODULE_BASE + 0x11DB_ACE0, array);
         memory.write_u32(MODULE_BASE + 0x11DB_ACE8, objects.len() as u32);
         for (index, (address, class_ptr, name, outer, next)) in objects.iter().enumerate() {
-            memory.write_u64(array + index as u64 * layout.fuobject_item_size, *address);
+            memory.write_u64(array + index as u64 * 0x18, *address);
             write_current_object(
                 &mut memory,
                 &layout,
@@ -1488,8 +1800,10 @@ mod tests {
         memory.write_u64(map_property + 0x98, bool_property);
         memory.write_u32(function + 0x50, 0x40);
         memory.write_u32(function + 0xD0, 8);
-        memory.write_u32(function + 0x124, 0x400);
-        memory.write_u32(direct_function + 0x124, 0x400);
+        memory.write_u32(function + 0xE8, 0x400);
+        memory.write_u32(direct_function + 0xE8, 0x4000_2000);
+        memory.write_u32(function + 0x124, 1);
+        memory.write_u32(direct_function + 0x124, 2);
         let enum_data = 0x7000_0000;
         memory.write_u64(enumeration + 0x48, enum_data);
         memory.write_u32(enumeration + 0x50, 1);
@@ -1507,10 +1821,18 @@ mod tests {
             0x1000_0000,
             CapturedModuleDescription {
                 module: &module,
-                image_sha256: CURRENT_SHA256,
+                code: reviewed_fixture_code(CURRENT_CODE_SHA256),
             },
             MemoryTuning::default(),
         )
+    }
+
+    fn reviewed_fixture_code(sha256: [u8; 32]) -> ReviewedCodeIdentity {
+        ReviewedCodeIdentity {
+            rva: CURRENT_CODE_SECTION_RVA,
+            size: CURRENT_CODE_SECTION_SIZE,
+            sha256,
+        }
     }
 
     #[test]
@@ -1519,16 +1841,88 @@ mod tests {
         let error = CurrentBuild6A59Cc87Definition::reviewed()
             .verify_identity(CapturedModuleDescription {
                 module: &module,
-                image_sha256: [0xAB; 32],
+                code: ReviewedCodeIdentity {
+                    rva: 0x1234,
+                    size: 0x5678,
+                    sha256: [0xAB; 32],
+                },
             })
             .expect_err("mismatch must fail before locators");
         let message = format!("{error:#}");
         assert!(message.contains("0x6A59CC87"));
         assert!(message.contains("0x19CE9000"));
-        assert!(message.contains("17F13F0B"));
+        assert!(message.contains("0x00001000"));
+        assert!(message.contains("0x0F137000"));
+        assert!(message.contains("2B52764E"));
         assert!(message.contains("0x00000001"));
         assert!(message.contains("0x00002000"));
+        assert!(message.contains("0x00001234"));
+        assert!(message.contains("0x00005678"));
         assert!(message.contains("ABABABAB"));
+    }
+
+    #[test]
+    fn reviewed_code_fingerprint_ignores_runtime_sections_but_tracks_text_bytes() {
+        let mut module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: CURRENT_TIMESTAMP,
+                image_size: CURRENT_IMAGE_SIZE,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".text".into(),
+                    rva: CURRENT_CODE_SECTION_RVA,
+                    bytes: vec![0x90; 32],
+                },
+                ExecutableSection {
+                    name: ".runtime".into(),
+                    rva: 0x2000,
+                    bytes: vec![1, 2, 3, 4],
+                },
+            ],
+            writable_sections: vec![crate::bootstrap::WritableSection {
+                name: ".data".into(),
+                rva: 0x3000,
+                bytes: vec![5, 6, 7, 8],
+            }],
+        };
+        let first = CapturedModuleDescription::from_module(&module)
+            .unwrap()
+            .code;
+
+        module.sections[1].bytes.fill(0xAA);
+        module.writable_sections[0].bytes.fill(0xBB);
+        let runtime_changed = CapturedModuleDescription::from_module(&module).unwrap();
+        assert_eq!(first, runtime_changed.code);
+
+        module.sections[0].bytes[0] ^= 0xFF;
+        let text_changed = CapturedModuleDescription::from_module(&module).unwrap();
+        assert_ne!(first.sha256, text_changed.code.sha256);
+    }
+
+    #[test]
+    fn reviewed_code_fingerprint_requires_one_named_text_section() {
+        let mut module = locator_module(&[], CURRENT_IMAGE_SIZE);
+        module.sections.clear();
+        let missing = CapturedModuleDescription::from_module(&module)
+            .expect_err("missing .text must fail closed");
+        assert!(format!("{missing:#}").contains("exactly one .text"));
+
+        module.sections = vec![
+            ExecutableSection {
+                name: ".text".into(),
+                rva: 0x1000,
+                bytes: vec![0x90],
+            },
+            ExecutableSection {
+                name: ".text".into(),
+                rva: 0x2000,
+                bytes: vec![0x90],
+            },
+        ];
+        let duplicate = CapturedModuleDescription::from_module(&module)
+            .expect_err("duplicate .text must fail closed");
+        assert!(format!("{duplicate:#}").contains("exactly one .text"));
     }
 
     #[test]
@@ -1548,7 +1942,7 @@ mod tests {
             0x1000_0000,
             CapturedModuleDescription {
                 module: &module,
-                image_sha256: [0; 32],
+                code: reviewed_fixture_code([0; 32]),
             },
             MemoryTuning::default(),
         )
@@ -1680,10 +2074,131 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn invalid_required_canonical_catalogs_preserve_the_previous_complete_sdk_set() {
+        let result = capture_fixture(&current_frozen_memory()).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "dumper-pinned-catalog-transaction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output = root.join("output");
+        for directory in ["DUMP", "DUMP_CANONICAL"] {
+            std::fs::create_dir_all(output.join(directory)).unwrap();
+        }
+        let previous = [
+            ("NamesDump.txt", b"old names".as_slice()),
+            ("ObjectsDump.txt", b"old objects".as_slice()),
+            ("canonical-name-overlay.json", b"old overlay".as_slice()),
+            ("sdk-index.json", b"old index".as_slice()),
+            ("DUMP/Old.h", b"old raw header".as_slice()),
+            ("DUMP_CANONICAL/Old.h", b"old canonical header".as_slice()),
+        ];
+        for (relative, bytes) in previous {
+            std::fs::write(output.join(relative), bytes).unwrap();
+        }
+
+        let missing = root.join("missing-catalog.toml");
+        let malformed = root.join("malformed-catalog.toml");
+        std::fs::write(&malformed, "schema_version = [").unwrap();
+        let stale = root.join("stale-catalog.toml");
+        std::fs::write(
+            &stale,
+            r#"
+schema_version = 2
+catalog_version = "stale-fixture"
+engine = "TslGame"
+[[scopes]]
+module_timestamp = 1
+module_image_size = 2
+"#,
+        )
+        .unwrap();
+
+        for (label, path) in [
+            ("missing", missing),
+            ("malformed", malformed),
+            ("incompatible", stale),
+        ] {
+            let error = publish_with_catalog_path(&result, &output, None, &path)
+                .expect_err("invalid required catalog must abort the transaction");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("Canonical Name Catalog")
+                    || message.contains("canonical name catalog")
+                    || message.contains("canonical-name"),
+                "{label}: {message}"
+            );
+            for (relative, bytes) in previous {
+                assert_eq!(
+                    std::fs::read(output.join(relative)).unwrap(),
+                    bytes,
+                    "{label}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_index_validation_failure_preserves_the_previous_complete_sdk_set() {
+        let result = capture_fixture(&current_frozen_memory()).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "dumper-pinned-index-transaction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output = root.join("output");
+        for directory in ["DUMP", "DUMP_CANONICAL"] {
+            std::fs::create_dir_all(output.join(directory)).unwrap();
+        }
+        let previous = [
+            ("NamesDump.txt", b"old names".as_slice()),
+            ("ObjectsDump.txt", b"old objects".as_slice()),
+            ("canonical-name-overlay.json", b"old overlay".as_slice()),
+            ("sdk-index.json", b"old index".as_slice()),
+            ("DUMP/Old.h", b"old raw header".as_slice()),
+            ("DUMP_CANONICAL/Old.h", b"old canonical header".as_slice()),
+        ];
+        for (relative, bytes) in previous {
+            std::fs::write(output.join(relative), bytes).unwrap();
+        }
+
+        let error = stage_and_publish(&output, |stage| {
+            for directory in ["DUMP", "DUMP_CANONICAL"] {
+                std::fs::create_dir_all(stage.join(directory))?;
+                std::fs::write(stage.join(directory).join("New.h"), b"new header")?;
+            }
+            std::fs::write(stage.join("NamesDump.txt"), b"new names")?;
+            std::fs::write(stage.join("ObjectsDump.txt"), b"new objects")?;
+            std::fs::write(stage.join("canonical-name-overlay.json"), b"{}")?;
+            std::fs::write(
+                stage.join("sdk-index.json"),
+                br#"{"schema_version":13,"authority_model":{"kind":"future"}}"#,
+            )?;
+            validate_staged_artifacts(stage, &result.capture.snapshot, false)
+        })
+        .expect_err("invalid staged index must abort the complete transaction");
+        assert!(
+            format!("{error:#}").contains("authority_model"),
+            "unexpected staged validation failure: {error:#}"
+        );
+        for (relative, bytes) in previous {
+            assert_eq!(std::fs::read(output.join(relative)).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn capture_then_publish_fixture(
         memory: &FakeMemory,
         module: &CapturedModule,
-        image_sha256: [u8; 32],
+        code_sha256: [u8; 32],
         output: &Path,
     ) -> anyhow::Result<()> {
         let result = capture_with_decrypt(
@@ -1692,7 +2207,7 @@ mod tests {
             0x1000_0000,
             CapturedModuleDescription {
                 module,
-                image_sha256,
+                code: reviewed_fixture_code(code_sha256),
             },
             MemoryTuning::default(),
         )?;
@@ -1727,14 +2242,19 @@ mod tests {
             sections: Vec::new(),
             writable_sections: Vec::new(),
         };
-        capture_then_publish_fixture(&FakeMemory::new(), &root_module, CURRENT_SHA256, &output)
-            .expect_err("bootstrap locator phase must fail");
+        capture_then_publish_fixture(
+            &FakeMemory::new(),
+            &root_module,
+            CURRENT_CODE_SHA256,
+            &output,
+        )
+        .expect_err("bootstrap locator phase must fail");
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep me");
 
         let module = current_fixture_module();
         let mut sanity_memory = current_frozen_memory();
         sanity_memory.write(0x5100_0000 + 16, b"Nope");
-        capture_then_publish_fixture(&sanity_memory, &module, CURRENT_SHA256, &output)
+        capture_then_publish_fixture(&sanity_memory, &module, CURRENT_CODE_SHA256, &output)
             .expect_err("sanity phase must fail");
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep me");
 
@@ -1760,8 +2280,9 @@ mod tests {
         ] {
             capture_memory.write_u64(aggregate + layout.ustruct_super, oversized_owner);
         }
-        let error = capture_then_publish_fixture(&capture_memory, &module, CURRENT_SHA256, &output)
-            .expect_err("reflection capture phase must fail");
+        let error =
+            capture_then_publish_fixture(&capture_memory, &module, CURRENT_CODE_SHA256, &output)
+                .expect_err("reflection capture phase must fail");
         assert!(
             format!("{error:#}").contains("produced no SDK packages"),
             "unexpected capture failure: {error:#}"
@@ -1783,14 +2304,17 @@ mod tests {
         gnames_count.write_u64(0x5000_2000 + 0x10, 10_000_001);
         let message = format!("{:#}", capture_fixture(&gnames_count).unwrap_err());
         assert!(
-            message.contains("GNames element count is outside bounds"),
+            message.contains("GNames element count 10000001 is outside capture safety policy"),
             "{message}"
         );
 
         let mut gobjects_count = current_frozen_memory();
-        gobjects_count.write_u32(0x1000_0000 + 0x11DB_ACE8, 1_000_001);
+        gobjects_count.write_u32(0x1000_0000 + 0x11DB_ACE8, 4_000_001);
         let message = format!("{:#}", capture_fixture(&gobjects_count).unwrap_err());
-        assert!(message.contains("invalid GObjects count"), "{message}");
+        assert!(
+            message.contains("GObjects count 4000001 is outside capture safety policy"),
+            "{message}"
+        );
 
         let mut names = current_frozen_memory();
         names.write(0x5100_0000 + 16, b"Nope");
@@ -1866,7 +2390,10 @@ mod tests {
         assert_eq!(layout.ufield_next, 0x30);
         assert_eq!(layout.ustruct_properties_size, 0x50);
         assert_eq!(layout.ustruct_children, 0x70);
+        assert_eq!(layout.ustruct_child_properties, 0x70);
         assert_eq!(layout.uproperty_offset, 0x88);
+        assert_eq!(layout.uenum_name_index, 0);
+        assert_eq!(layout.ufunction_flags, 0xE8);
         assert_eq!(
             layout.uproperty_offset_encoding,
             PropertyOffsetEncoding::AddressSelectedCodeV1
@@ -1915,7 +2442,7 @@ mod tests {
         let module = current_fixture_module();
         let description = CapturedModuleDescription {
             module: &module,
-            image_sha256: CURRENT_SHA256,
+            code: reviewed_fixture_code(CURRENT_CODE_SHA256),
         };
         let process = capture_with_decrypt(
             &ProcessFixture(&memory),
@@ -1958,7 +2485,13 @@ mod tests {
         assert!(process_output.join("NamesDump.txt").is_file());
         assert!(process_output.join("ObjectsDump.txt").is_file());
         assert!(process_output.join("DUMP").is_dir());
-        assert!(!process_output.join("sdk-index.json").exists());
+        let index_path = process_output.join("sdk-index.json");
+        assert!(index_path.is_file());
+        let index = crate::sdk_snapshot::SdkSnapshot::load(&index_path).unwrap();
+        assert!(matches!(
+            index.authority_model,
+            SdkAuthorityModel::ReviewedBuildPinned { .. }
+        ));
         for (_, bytes) in artifact_tree(&process_output)
             .into_iter()
             .filter(|(path, _)| path.extension().is_some_and(|extension| extension == "h"))
@@ -1968,6 +2501,204 @@ mod tests {
                 "generated package headers must not include dumper-only helpers"
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn frozen_pinned_index_drives_canonical_tui_manifest_and_exact_selected_publication() {
+        let result = capture_fixture(&current_frozen_memory()).unwrap();
+        let owner = result
+            .capture
+            .snapshot
+            .packages
+            .get("Game")
+            .and_then(|package| {
+                package
+                    .classes
+                    .iter()
+                    .find(|aggregate| aggregate.name == "Owner")
+            })
+            .unwrap();
+        let property = owner
+            .properties
+            .iter()
+            .find(|property| property.name == "Count")
+            .unwrap();
+        let reviewed_catalog =
+            crate::canonical_names::ValidatedCanonicalCatalog::load_reviewed().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "dumper-pinned-index-tui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let catalog_path = root.join("canonical-name-catalog.toml");
+        std::fs::write(
+            &catalog_path,
+            format!(
+                r#"schema_version = 2
+catalog_version = "{}"
+engine = "TslGame"
+
+[[scopes]]
+module_timestamp = {}
+module_image_size = {}
+
+[[aliases]]
+id = "pinned-fixture-count"
+canonical_alias = "CanonicalCount"
+evidence = ["exact frozen fixture property identity"]
+[aliases.selector]
+kind = "property"
+raw_name = "Count"
+offset = {}
+size = {}
+array_dim = {}
+cpp_type = "{}"
+property_class = "{}"
+flags = {}
+[aliases.selector.owner]
+package = "Game"
+owner_kind = "class"
+raw_name = "Owner"
+"#,
+                reviewed_catalog.catalog_version(),
+                result.capture.snapshot.provenance.build.module.timestamp,
+                result.capture.snapshot.provenance.build.module.image_size,
+                property.offset,
+                property.size,
+                property.array_dim,
+                property.cpp_type,
+                property.property_class,
+                property.flags,
+            ),
+        )
+        .unwrap();
+        let output = root.join("sdk");
+        publish_with_catalog_path(&result, &output, None, &catalog_path).unwrap();
+
+        let index_path = output.join("sdk-index.json");
+        let index = crate::sdk_snapshot::SdkSnapshot::load(&index_path).unwrap();
+        let presentation =
+            crate::canonical_names::CanonicalDisplayProjection::load_for_index(&index_path, &index)
+                .unwrap();
+        let identity = crate::canonical_names::CanonicalIdentity::Property {
+            owner: crate::sdk_snapshot::AggregateIdentity {
+                package: "Game".into(),
+                owner_kind: crate::sdk_snapshot::AggregateKind::Class,
+                owner: "Owner".into(),
+            },
+            raw_name: "Count".into(),
+            offset: property.offset,
+        };
+        assert_eq!(presentation.display(&identity), Some("CanonicalCount"));
+
+        let manifest_path = root.join("selected-offsets.toml");
+        let selected_path = root.join("selected-offsets.rs");
+        let mut state = crate::tui::TuiState::new_with_presentation(
+            index.clone(),
+            presentation,
+            crate::offset_generator::SelectionManifest::default(),
+            manifest_path.clone(),
+            selected_path.clone(),
+        );
+        state.set_search("canonical:canonicalcount".into());
+        assert!(state.browser_rows.iter().any(|row| matches!(
+            &row.node,
+            crate::tui::BrowserNode::Property(property)
+                if property.selector.property == "Count"
+                    && property.display_name == "CanonicalCount"
+        )));
+        state.set_search("raw:count".into());
+        assert!(state.browser_rows.iter().any(|row| matches!(
+            &row.node,
+            crate::tui::BrowserNode::Property(property)
+                if property.selector.property == "Count"
+                    && property.display_name == "CanonicalCount"
+        )));
+
+        state
+            .manifest
+            .reflection
+            .push(crate::offset_generator::ReflectionSelection {
+                name: "OWNER_COUNT".into(),
+                selector: crate::offset_generator::ReflectionSelector::ExactPath {
+                    path: vec![crate::sdk_snapshot::SdkSelector {
+                        package: "Game".into(),
+                        owner_kind: crate::sdk_snapshot::AggregateKind::Class,
+                        owner: "Owner".into(),
+                        property: "Count".into(),
+                    }],
+                },
+            });
+        state.manifest.reconcile_layout().unwrap();
+        state.manifest.layout.add_group("Pinned".into()).unwrap();
+        state
+            .manifest
+            .layout
+            .assign_to_group("OWNER_COUNT", "Pinned")
+            .unwrap();
+        crate::offset_generator::save_manifest(&manifest_path, &state.manifest).unwrap();
+        assert_eq!(
+            crate::offset_generator::load_manifest(&manifest_path).unwrap(),
+            state.manifest
+        );
+        let (provenance_path, report_path) = crate::selected_publication::generate_artifacts(
+            &index,
+            &state.manifest,
+            &selected_path,
+        )
+        .unwrap();
+        let provenance = crate::selected_publication::load_provenance(&provenance_path).unwrap();
+        assert!(matches!(
+            provenance.items.as_slice(),
+            [crate::selected_publication::SelectedCatalogItem::Alias {
+                name,
+                value,
+                authority:
+                    crate::selected_publication::SelectedAliasAuthority::ReviewedBuildPinned {
+                        capture_id,
+                        path,
+                        ..
+                    },
+            }] if name == "OWNER_COUNT"
+                && value.0 == u64::from(property.offset)
+                && capture_id == &index.provenance.capture_id
+                && path[0].property == "Count"
+        ));
+        let report = crate::selected_publication::load_discovery_report(&report_path).unwrap();
+        assert!(report.request.is_empty());
+        assert!(report.target_outcomes.is_empty());
+
+        let previous_selected = std::fs::read(&selected_path).unwrap();
+        let previous_provenance = std::fs::read(&provenance_path).unwrap();
+        let previous_report = std::fs::read(&report_path).unwrap();
+        state
+            .manifest
+            .runtime_targets
+            .insert(crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList);
+        state.manifest.reconcile_layout().unwrap();
+        let error = crate::selected_publication::generate_artifacts(
+            &index,
+            &state.manifest,
+            &selected_path,
+        )
+        .expect_err("pinned high-level workflow must reject a semantic-only runtime target");
+        let message = format!("{error:#}");
+        assert!(message.contains("Actor List"), "{message}");
+        assert!(
+            message.contains("Current-Invocation Semantic Authority"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&selected_path).unwrap(), previous_selected);
+        assert_eq!(
+            std::fs::read(&provenance_path).unwrap(),
+            previous_provenance
+        );
+        assert_eq!(std::fs::read(&report_path).unwrap(), previous_report);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

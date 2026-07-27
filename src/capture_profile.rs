@@ -13,6 +13,80 @@ use crate::sdk_snapshot::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Source-owned operational limits for one live capture. These bounds are not
+/// engine ABI and are intentionally absent from detached layout evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureSafetyPolicy {
+    pub max_object_slots: u32,
+    pub max_name_elements: u32,
+    pub max_name_payload_bytes: usize,
+    pub max_walk_batch_slots: usize,
+    pub max_link_walk_nodes: usize,
+    pub max_uobject_read_bytes: usize,
+}
+
+impl CaptureSafetyPolicy {
+    pub const fn current() -> Self {
+        Self {
+            max_object_slots: 4_000_000,
+            max_name_elements: 10_000_000,
+            max_name_payload_bytes: 1_024,
+            max_walk_batch_slots: crate::memory::MAX_WALK_BATCH_SLOTS,
+            // The reviewed 2026-07-27 build has one validated, acyclic
+            // UStruct.Children chain with 204 nodes. Keep a power-of-two
+            // ceiling above that observed maximum while remaining bounded.
+            max_link_walk_nodes: 256,
+            max_uobject_read_bytes: 1024 * 1024,
+        }
+    }
+
+    pub fn validate_object_count(self, count: u32) -> anyhow::Result<()> {
+        if count == 0 || count > self.max_object_slots {
+            anyhow::bail!(
+                "GObjects count {count} is outside capture safety policy 1..={}",
+                self.max_object_slots
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_name_count(self, count: u32) -> anyhow::Result<()> {
+        if count == 0 || count > self.max_name_elements {
+            anyhow::bail!(
+                "GNames element count {count} is outside capture safety policy 1..={}",
+                self.max_name_elements
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_name_payload_bytes(self, bytes: usize) -> anyhow::Result<()> {
+        if bytes > self.max_name_payload_bytes {
+            anyhow::bail!(
+                "GNames payload length {bytes} exceeds capture safety policy {} bytes",
+                self.max_name_payload_bytes
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_walk_batch(self, slots: usize) -> anyhow::Result<()> {
+        if slots == 0 || slots > self.max_walk_batch_slots {
+            anyhow::bail!(
+                "registry walk batch {slots} is outside capture safety policy 1..={}",
+                self.max_walk_batch_slots
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for CaptureSafetyPolicy {
+    fn default() -> Self {
+        Self::current()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputProfile {
@@ -323,6 +397,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn current_capture_safety_policy_has_reviewed_registry_boundaries() {
+        let policy = CaptureSafetyPolicy::current();
+
+        assert_eq!(policy.max_object_slots, 4_000_000);
+        assert_eq!(policy.max_name_payload_bytes, 1_024);
+        assert_eq!(policy.max_link_walk_nodes, 256);
+        assert!(policy.validate_object_count(4_000_000).is_ok());
+        assert!(policy.validate_object_count(4_000_001).is_err());
+        assert!(policy.validate_name_payload_bytes(1_024).is_ok());
+        assert!(policy.validate_name_payload_bytes(1_025).is_err());
+    }
+
+    #[test]
     fn first_milestone_requires_only_included_runtime_results() {
         let requirements = CaptureRequest::first_milestone().requirements();
         assert!(requirements.is_required_runtime(RuntimeOffsetId::GWorld));
@@ -435,6 +522,7 @@ mod tests {
         }
         let mut snapshot = SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
             packages: Default::default(),

@@ -70,12 +70,11 @@ impl XeDecrypt {
             );
         }
 
-        let shell_size = discovery.executable_extent as usize;
-        if shell_size == 0 || shell_size > 0x10_000 {
+        let shell_probe_size = discovery.executable_extent as usize;
+        if shell_probe_size == 0 || shell_probe_size > 0x10_000 {
             anyhow::bail!("discovered XeDecrypt executable extent is outside the bounded range");
         }
-        let shellcode = memory
-            .read_bytes(function_address, shell_size)
+        let shellcode = capture_bounded_xe_shellcode(memory, function_address, shell_probe_size)
             .context("read discovered XeDecrypt execution buffer")?;
         tracing::debug!(
             prefix = ?&shellcode[..shellcode.len().min(24)],
@@ -83,6 +82,7 @@ impl XeDecrypt {
         );
         let (key_address, shellcode, default_abi) =
             prepare_tsl_default_shellcode(function_address, shellcode)?;
+        let shell_size = shellcode.len();
 
         let executable_memory = unsafe {
             VirtualAlloc(
@@ -122,7 +122,7 @@ impl XeDecrypt {
                 memory,
                 module_base,
                 discovery.keyed_storage_rva,
-                shell_size,
+                shell_probe_size,
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -181,7 +181,7 @@ impl XeDecrypt {
                 memory,
                 module_base,
                 discovery.secondary_keyed_storage_rva,
-                shell_size,
+                shell_probe_size,
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -250,6 +250,7 @@ impl XeDecrypt {
             secondary_keyed_function_address = format!("0x{secondary_keyed_function_address:016X}"),
             secondary_keyed_key_address = format!("0x{secondary_keyed_key_address:016X}"),
             shellcode_size = shell_size,
+            shellcode_probe_size = shell_probe_size,
             "XeDecrypt initialized from accepted current-invocation discovery"
         );
         Ok(Self {
@@ -345,6 +346,43 @@ fn is_canonical_user_address(address: u64) -> bool {
     (0x1_0000..=0x0000_7FFF_FFFF_FFFF).contains(&address)
 }
 
+pub(crate) fn decoded_xe_routine_extent(
+    function_address: u64,
+    bytes: &[u8],
+) -> anyhow::Result<usize> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+
+    let mut decoder = Decoder::with_ip(64, bytes, function_address, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            anyhow::bail!("XeDecrypt routine contains an invalid or truncated instruction");
+        }
+        match instruction.flow_control() {
+            FlowControl::Next => {}
+            FlowControl::Return => return Ok(decoder.position()),
+            flow => anyhow::bail!(
+                "XeDecrypt routine contains unsupported {flow:?} control flow before its return"
+            ),
+        }
+    }
+    anyhow::bail!(
+        "XeDecrypt routine has no bounded return within 0x{:X} bytes",
+        bytes.len()
+    )
+}
+
+fn capture_bounded_xe_shellcode(
+    memory: &impl MemoryReader,
+    function_address: u64,
+    probe_size: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut shellcode = memory.read_bytes(function_address, probe_size)?;
+    let extent = decoded_xe_routine_extent(function_address, &shellcode)?;
+    shellcode.truncate(extent);
+    Ok(shellcode)
+}
+
 fn capture_keyed_shellcode(
     memory: &impl MemoryReader,
     module_base: u64,
@@ -362,8 +400,7 @@ fn capture_keyed_shellcode(
             "configured keyed XeDecrypt data RVA resolved an invalid function pointer: 0x{function_address:016X}"
         );
     }
-    let shellcode = memory
-        .read_bytes(function_address, shell_size)
+    let shellcode = capture_bounded_xe_shellcode(memory, function_address, shell_size)
         .context("read configured keyed XeDecrypt execution buffer")?;
     let (key_address, patched) = prepare_tsl_keyed_shellcode(function_address, shellcode)?;
     Ok((function_address, key_address, patched))
@@ -493,6 +530,31 @@ impl Drop for XeDecrypt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CURRENT_KEYED_XE_ROUTINE: [u8; 37] = [
+        0x48, 0x8D, 0x05, 0x71, 0x08, 0x00, 0x00, 0x48, 0x8B, 0xCA, 0x48, 0x81, 0xC1, 0x19, 0x49,
+        0xD0, 0x88, 0x48, 0x29, 0xC1, 0xC0, 0xC1, 0x41, 0x48, 0x81, 0xF1, 0x47, 0xF8, 0x6F, 0x7C,
+        0xC0, 0xC1, 0x42, 0x48, 0x8B, 0xC1, 0xC3,
+    ];
+
+    #[test]
+    fn decodes_the_complete_current_keyed_routine_through_its_return() {
+        let mut captured = CURRENT_KEYED_XE_ROUTINE.to_vec();
+        captured.extend_from_slice(&[0xCC; 27]);
+
+        let extent = decoded_xe_routine_extent(0x0000_7FF4_F05E_0B91, &captured).unwrap();
+
+        assert_eq!(extent, CURRENT_KEYED_XE_ROUTINE.len());
+    }
+
+    #[test]
+    fn rejects_a_truncated_xe_routine_without_a_bounded_return() {
+        let error =
+            decoded_xe_routine_extent(0x0000_7FF4_F05E_0B91, &CURRENT_KEYED_XE_ROUTINE[..35])
+                .unwrap_err();
+
+        assert!(error.to_string().contains("invalid or truncated"));
+    }
 
     #[test]
     fn prepares_reference_style_rip_relative_stub() {

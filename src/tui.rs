@@ -1,12 +1,13 @@
+use crate::canonical_names::{CanonicalDisplayProjection, CanonicalIdentity};
 use crate::offset_generator::{
     ReflectionSelection, ReflectionSelector, SelectionManifest, SelectionResolution,
     classify_manifest, save_manifest, suggested_alias, validate_alias,
 };
 use crate::runtime_selection::{RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId};
 use crate::sdk_snapshot::{
-    AggregateIdentity, BoundaryKind, SdkDeclarationIdentity, SdkDeclarationRelationship,
-    SdkDeclarationRelationshipKind, SdkDeclarationRelationshipOutcome, SdkFunction,
-    SdkFunctionIdentity, SdkSelector, SdkSnapshot,
+    AggregateIdentity, BoundaryKind, SdkCapabilities, SdkDeclarationIdentity,
+    SdkDeclarationRelationship, SdkDeclarationRelationshipKind, SdkDeclarationRelationshipOutcome,
+    SdkFunction, SdkFunctionIdentity, SdkSelector, SdkSnapshot,
 };
 use crate::selected_layout::{SelectedOffsetLayout, UNASSIGNED_GROUP};
 use anyhow::Context;
@@ -105,6 +106,7 @@ enum LayoutSelectionAnchor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserRow {
     pub selector: SdkSelector,
+    pub display_name: String,
     pub cpp_type: String,
     pub offset: u32,
     pub size: u32,
@@ -137,6 +139,7 @@ pub enum BrowserNode {
     Function {
         owner: AggregateIdentity,
         function: SdkFunction,
+        display_name: String,
         inheritance_distance: usize,
         ancestor_chain: Vec<AggregateIdentity>,
         override_relationship: SdkDeclarationRelationship,
@@ -186,10 +189,11 @@ impl BrowserRow {
             .collect::<Vec<_>>()
             .join(" -> ");
         format!(
-            "{package} package:{package} {kind} {owner} owner:{owner} {property} property:{property} {cpp_type} type:{cpp_type} 0x{offset:X} offset:0x{offset:X} {offset} ancestor:{chain}",
+            "{package} package:{package} {kind} {owner} owner:{owner} {display} canonical:{display} {property} property:{property} raw:{property} {cpp_type} type:{cpp_type} 0x{offset:X} offset:0x{offset:X} {offset} ancestor:{chain}",
             package = self.selector.package,
             kind = self.selector.owner_kind,
             owner = self.selector.owner,
+            display = self.display_name,
             property = self.selector.property,
             cpp_type = self.cpp_type,
             offset = self.offset,
@@ -200,6 +204,8 @@ impl BrowserRow {
 
 pub struct TuiState {
     index: SdkSnapshot,
+    presentation: CanonicalDisplayProjection,
+    capabilities: SdkCapabilities,
     pub manifest: SelectionManifest,
     pub resolutions: Vec<SelectionResolution>,
     pub browser_rows: Vec<BrowserTreeRow>,
@@ -253,6 +259,23 @@ impl TuiState {
         manifest_path: PathBuf,
         output_path: PathBuf,
     ) -> Self {
+        Self::new_with_presentation(
+            index,
+            CanonicalDisplayProjection::raw(),
+            manifest,
+            manifest_path,
+            output_path,
+        )
+    }
+
+    pub fn new_with_presentation(
+        index: SdkSnapshot,
+        presentation: CanonicalDisplayProjection,
+        manifest: SelectionManifest,
+        manifest_path: PathBuf,
+        output_path: PathBuf,
+    ) -> Self {
+        let capabilities = index.capabilities();
         let resolutions = classify_manifest(&index, &manifest);
         let layout_selection = manifest
             .layout
@@ -261,6 +284,8 @@ impl TuiState {
             .map(|group| LayoutSelectionAnchor::Group(group.name.clone()));
         let mut state = Self {
             index,
+            presentation,
+            capabilities,
             manifest,
             resolutions,
             browser_rows: Vec::new(),
@@ -301,6 +326,7 @@ impl TuiState {
             exit_action: None,
         };
         state.rebuild_browser();
+        state.message = format!("loaded {}", state.index.authority_model.label());
         state
     }
 
@@ -421,6 +447,11 @@ impl TuiState {
                     .properties
                     .iter()
                     .map(|property| {
+                        let canonical_identity = CanonicalIdentity::Property {
+                            owner: owner.clone(),
+                            raw_name: property.name.clone(),
+                            offset: property.offset,
+                        };
                         BrowserNode::Property(BrowserRow {
                             selector: SdkSelector {
                                 package: section.aggregate.package.clone(),
@@ -428,6 +459,11 @@ impl TuiState {
                                 owner: section.aggregate.name.clone(),
                                 property: property.name.clone(),
                             },
+                            display_name: self
+                                .presentation
+                                .display(&canonical_identity)
+                                .unwrap_or(&property.name)
+                                .to_owned(),
                             cpp_type: property.cpp_type.clone(),
                             offset: property.offset,
                             size: property.size,
@@ -440,10 +476,12 @@ impl TuiState {
                     })
                     .collect::<Vec<_>>();
                 declarations.extend(section.aggregate.functions.iter().map(|function| {
-                    let function_source = SdkDeclarationIdentity::Function(SdkFunctionIdentity {
+                    let function_identity = SdkFunctionIdentity {
                         owner: owner.clone(),
                         name: function.name.clone(),
-                    });
+                    };
+                    let function_source =
+                        SdkDeclarationIdentity::Function(function_identity.clone());
                     let override_relationship = self
                         .index
                         .relationships(&function_source, SdkDeclarationRelationshipKind::Overrides)
@@ -460,6 +498,13 @@ impl TuiState {
                     BrowserNode::Function {
                         owner: owner.clone(),
                         function: function.clone(),
+                        display_name: self
+                            .presentation
+                            .display(&CanonicalIdentity::Function {
+                                identity: function_identity,
+                            })
+                            .unwrap_or(&function.name)
+                            .to_owned(),
                         inheritance_distance: section.inheritance_distance,
                         ancestor_chain: section.ancestor_chain.clone(),
                         override_relationship,
@@ -472,9 +517,16 @@ impl TuiState {
                         .map(|node| BrowserTreeRow { depth: 3, node }),
                 );
             }
+            let aggregate_display = self
+                .presentation
+                .display(&CanonicalIdentity::Aggregate {
+                    identity: identity.clone(),
+                })
+                .unwrap_or(&aggregate.cpp_name)
+                .to_owned();
             if !browser_aggregate_matches(
                 &identity,
-                &aggregate.cpp_name,
+                &aggregate_display,
                 &aggregate.metaclass,
                 &children,
                 &self.search,
@@ -484,7 +536,7 @@ impl TuiState {
             by_package
                 .entry(identity.package.clone())
                 .or_default()
-                .push((identity, aggregate.cpp_name.clone(), children));
+                .push((identity, aggregate_display, children));
         }
         for (package, mut aggregates) in by_package {
             aggregates
@@ -546,6 +598,9 @@ impl TuiState {
     }
 
     fn add_path_with_alias(&mut self, path: Vec<SdkSelector>, alias: String) -> anyhow::Result<()> {
+        if !self.capabilities.select_reflected_properties {
+            anyhow::bail!("the loaded SDK authority cannot select reflected properties");
+        }
         self.validate_unique_alias(&alias, None)?;
         let alias_key = alias.clone();
         self.manifest.reflection.push(ReflectionSelection {
@@ -628,6 +683,12 @@ impl TuiState {
         &mut self,
         target: RuntimeDiscoveryTargetId,
     ) -> anyhow::Result<()> {
+        if !self.capabilities.select_runtime_targets {
+            anyhow::bail!(
+                "{} cannot select Runtime Discovery Targets; use a Current-Invocation Semantic Authority SDK index",
+                self.index.authority_model.label()
+            );
+        }
         if !self.manifest.runtime_targets.remove(&target) {
             self.manifest.runtime_targets.insert(target);
         }
@@ -639,6 +700,13 @@ impl TuiState {
     }
 
     pub fn toggle_local_player_compatibility(&mut self) {
+        if !self.capabilities.select_runtime_targets {
+            self.message = format!(
+                "{} cannot enable runtime compatibility aliases; use a Current-Invocation Semantic Authority SDK index",
+                self.index.authority_model.label()
+            );
+            return;
+        }
         self.manifest.compatibility.local_player_alias =
             !self.manifest.compatibility.local_player_alias;
         if let Err(error) = self.manifest.reconcile_layout() {
@@ -832,7 +900,7 @@ impl TuiState {
                     .collect::<Vec<_>>();
                 let aliases = target.canonical_aliases().join(", ");
                 format!(
-                    "[{}] target {} | prerequisites: {} | aliases: {}{}",
+                    "[{}] target {} | prerequisites: {} | aliases: {}{}{}",
                     if selected { "x" } else { " " },
                     target.label(),
                     if dependencies.is_empty() {
@@ -845,7 +913,12 @@ impl TuiState {
                         " | CURRENT_LEVEL property; ACTOR_CONTAINER/ACTORS_ARRAY runtime"
                     } else {
                         " | property aliases; typed live recipe optional"
-                    }
+                    },
+                    if self.capabilities.select_runtime_targets {
+                        ""
+                    } else {
+                        " | DISABLED: requires Current-Invocation Semantic Authority / Runtime Semantic Discovery"
+                    },
                 )
             })
             .collect()
@@ -889,18 +962,23 @@ impl TuiState {
     }
 
     fn evidence_lines(&self) -> Vec<String> {
-        let mut lines = self
-            .index
-            .bootstrap_discoveries
-            .iter()
-            .map(|record| {
-                format!(
-                    "[bootstrap] {:?} | status={} | source=Bootstrap semantic discovery",
-                    record.id(),
-                    record.status_name()
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut lines = vec![format!(
+            "[authority] {}",
+            self.index.authority_model.label()
+        )];
+        lines.extend(
+            self.index
+                .bootstrap_discoveries
+                .iter()
+                .map(|record| {
+                    format!(
+                        "[bootstrap] {:?} | status={} | source=Bootstrap semantic discovery",
+                        record.id(),
+                        record.status_name()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
         lines.extend(self.index.runtime_discoveries.iter().map(|record| {
             format!(
                 "[runtime] {:?} | status={:?} | source=Runtime semantic discovery",
@@ -991,6 +1069,10 @@ impl TuiState {
 
     fn layout_item_source(&self, name: &str) -> String {
         if matches!(name, "DecryptNameIndex" | "DecryptNameNumber") {
+            if !self.capabilities.publish_bootstrap_outputs {
+                return "DISABLED: requires Current-Invocation Semantic Authority / Bootstrap Semantic Discovery"
+                    .into();
+            }
             return "Bootstrap semantic discovery: UObjectLayout".into();
         }
         if let Some(entry) = self
@@ -1001,7 +1083,17 @@ impl TuiState {
         {
             return match &entry.selector {
                 ReflectionSelector::ExactPath { path } => format!(
-                    "GObjects reflection: {}",
+                    "{}: {}",
+                    if self
+                        .index
+                        .authority_model
+                        .reviewed_build_binding()
+                        .is_some()
+                    {
+                        "Reviewed build-pinned SDK authority"
+                    } else {
+                        "GObjects reflection"
+                    },
                     path.iter()
                         .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
                         .collect::<Vec<_>>()
@@ -1014,9 +1106,16 @@ impl TuiState {
             };
         }
         if name.ends_with("_RECIPE") || matches!(name, "ACTOR_CONTAINER" | "ACTORS_ARRAY") {
-            "Runtime semantic discovery: selected target recipe".into()
-        } else {
+            if self.capabilities.publish_runtime_outputs {
+                "Runtime semantic discovery: selected target recipe".into()
+            } else {
+                "DISABLED: requires Current-Invocation Semantic Authority / Runtime Semantic Discovery"
+                    .into()
+            }
+        } else if self.capabilities.publish_runtime_outputs {
             "GObjects reflection: canonical selected-target declaration".into()
+        } else {
+            "DISABLED: selected-target aliases require Current-Invocation Semantic Authority".into()
         }
     }
 
@@ -1033,6 +1132,9 @@ impl TuiState {
             );
         }
         if matches!(name, "DecryptNameIndex" | "DecryptNameNumber") {
+            if !self.capabilities.publish_bootstrap_outputs {
+                return "unsupported".into();
+            }
             return self
                 .index
                 .bootstrap_discoveries
@@ -1042,7 +1144,11 @@ impl TuiState {
                 })
                 .map_or_else(|| "missing".into(), |record| record.status_name().into());
         }
-        "planned".into()
+        if self.capabilities.publish_runtime_outputs {
+            "planned".into()
+        } else {
+            "unsupported".into()
+        }
     }
 
     fn saved_item_count(&self) -> usize {
@@ -1714,7 +1820,15 @@ impl TuiState {
                 "Enter collapses or expands this declaration section.".into(),
             ],
             BrowserNode::Property(property) => vec![
-                format!("Property: {}", property.selector.property),
+                format!("Property: {}", property.display_name),
+                format!("Raw reflected spelling: {}", property.selector.property),
+                format!(
+                    "Exact declaration identity: {} {}::{}::{}",
+                    property.selector.owner_kind,
+                    property.selector.package,
+                    property.selector.owner,
+                    property.selector.property
+                ),
                 format!(
                     "Owner: {} {}::{}",
                     property.selector.owner_kind,
@@ -1736,7 +1850,19 @@ impl TuiState {
                         .collect::<Vec<_>>()
                         .join(" -> ")
                 ),
-                "Offset source: GObjects reflection in the detached SDK snapshot".into(),
+                format!(
+                    "Offset source: {}",
+                    if self
+                        .index
+                        .authority_model
+                        .reviewed_build_binding()
+                        .is_some()
+                    {
+                        "Reviewed Build-Pinned SDK Authority"
+                    } else {
+                        "GObjects reflection in the detached SDK snapshot"
+                    }
+                ),
                 property
                     .boundary
                     .composition_block_reason()
@@ -1746,12 +1872,14 @@ impl TuiState {
             BrowserNode::Function {
                 owner,
                 function,
+                display_name,
                 inheritance_distance,
                 ancestor_chain,
                 override_relationship,
             } => {
                 let mut lines = vec![
-                    format!("Function: {}", function.name),
+                    format!("Function: {display_name}"),
+                    format!("Raw reflected spelling: {}", function.name),
                     format!("Exact declaring owner: {owner}"),
                     format!("Flags: 0x{:X}", function.flags),
                     format!("Parameters: {}", function.params.len()),
@@ -2044,6 +2172,7 @@ impl TuiState {
     }
 }
 
+#[allow(dead_code)]
 pub fn run(
     index: SdkSnapshot,
     manifest: SelectionManifest,
@@ -2051,8 +2180,27 @@ pub fn run(
     output_path: PathBuf,
     migrated_from_schema: Option<u32>,
 ) -> anyhow::Result<()> {
+    run_with_presentation(
+        index,
+        CanonicalDisplayProjection::raw(),
+        manifest,
+        manifest_path,
+        output_path,
+        migrated_from_schema,
+    )
+}
+
+pub fn run_with_presentation(
+    index: SdkSnapshot,
+    presentation: CanonicalDisplayProjection,
+    manifest: SelectionManifest,
+    manifest_path: PathBuf,
+    output_path: PathBuf,
+    migrated_from_schema: Option<u32>,
+) -> anyhow::Result<()> {
     let mut terminal = TerminalSession::enter()?;
-    let mut state = TuiState::new(index, manifest, manifest_path, output_path);
+    let mut state =
+        TuiState::new_with_presentation(index, presentation, manifest, manifest_path, output_path);
     state.apply_migration_notice(migrated_from_schema);
     while !state.should_quit {
         terminal.terminal.draw(|frame| draw(frame, &mut state))?;
@@ -2137,8 +2285,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     };
     frame.render_widget(
         Paragraph::new(format!(
-            "Search: {}\nPath: {}  accumulated: 0x{:X}  SDK sort: {:?}",
-            state.search, breadcrumb, state.accumulated_offset, state.browser_sort
+            "Authority: {}\nSearch: {}  Path: {}  accumulated: 0x{:X}  SDK sort: {:?}",
+            state.index.authority_model.label(),
+            state.search,
+            breadcrumb,
+            state.accumulated_offset,
+            state.browser_sort
         ))
         .block(
             Block::default()
@@ -2333,14 +2485,15 @@ fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
                 }
                 BrowserNode::Property(property) => format!(
                     "{indent}• property {} : {}  +0x{:X}  size 0x{:X}  {:?}",
-                    property.selector.property,
+                    property.display_name,
                     property.cpp_type,
                     property.offset,
                     property.size,
                     property.boundary
                 ),
                 BrowserNode::Function {
-                    function,
+                    function: _,
+                    display_name,
                     override_relationship,
                     ..
                 } => {
@@ -2348,7 +2501,7 @@ fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
                         Some(target) => format!("  overrides {target}"),
                         None => String::new(),
                     };
-                    format!("{indent}• function {}{override_label}", function.name)
+                    format!("{indent}• function {display_name}{override_label}")
                 }
             };
             Some(ListItem::new(Line::from(Span::styled(text, style))))
@@ -2512,8 +2665,8 @@ fn sort_browser_declarations(rows: &mut [BrowserNode], sort: BrowserSort) {
 
 fn browser_declaration_name(row: &BrowserNode) -> &str {
     match row {
-        BrowserNode::Property(property) => property.selector.property.as_str(),
-        BrowserNode::Function { function, .. } => function.name.as_str(),
+        BrowserNode::Property(property) => property.display_name.as_str(),
+        BrowserNode::Function { display_name, .. } => display_name.as_str(),
         _ => "",
     }
 }
@@ -2602,11 +2755,12 @@ fn browser_node_searchable(node: &BrowserNode) -> String {
         BrowserNode::Function {
             owner,
             function,
+            display_name,
             override_relationship,
             ancestor_chain,
             ..
         } => format!(
-            "function:{} owner:{owner} flags:0x{:X} {} ancestor:{}",
+            "function:{display_name} canonical:{display_name} raw:{} owner:{owner} flags:0x{:X} {} ancestor:{}",
             function.name,
             function.flags,
             browser_node_searchable(&BrowserNode::Relationship(override_relationship.clone())),
@@ -2640,7 +2794,8 @@ fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
 mod tests {
     use super::*;
     use crate::sdk_snapshot::{
-        AggregateKind, BoundaryKind, NormalizedType, SdkAggregate, SdkPackage, SdkProperty,
+        AggregateKind, BoundaryKind, NormalizedType, SdkAggregate, SdkAuthorityModel, SdkPackage,
+        SdkProperty,
     };
     use std::collections::BTreeMap;
 
@@ -2652,6 +2807,7 @@ mod tests {
         };
         let property = |name: &str, offset, boundary, target| SdkProperty {
             name: name.into(),
+            property_class: "FixtureProperty".into(),
             cpp_type: name.into(),
             offset,
             element_size: 8,
@@ -2689,6 +2845,7 @@ mod tests {
             );
         let mut snapshot = SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([
@@ -2741,6 +2898,175 @@ mod tests {
             "manifest.toml".into(),
             "offsets.rs".into(),
         )
+    }
+
+    #[test]
+    fn pinned_tui_uses_canonical_primary_labels_raw_searchable_identity_and_explicit_capabilities()
+    {
+        let mut index = fixture();
+        let binding = crate::pinned_sdk::reviewed_index_authority_binding();
+        index.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
+            binding: binding.clone(),
+        };
+        index.provenance.build.game_version = "build-pinned-6A59CC87".into();
+        index.provenance.build.module.timestamp = binding.module.timestamp;
+        index.provenance.build.module.image_size = binding.module.image_size;
+        index.bootstrap_discoveries.clear();
+        index.runtime_discoveries.clear();
+        index.runtime_request = crate::runtime_selection::RuntimeDiscoveryRequest::empty();
+        index.runtime_target_outcomes.clear();
+        index.verify().unwrap();
+        let actor = AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Actor".into(),
+        };
+        let presentation = CanonicalDisplayProjection::from_display_symbols([
+            (
+                CanonicalIdentity::Aggregate {
+                    identity: actor.clone(),
+                },
+                "CanonicalActor".into(),
+            ),
+            (
+                CanonicalIdentity::Property {
+                    owner: actor.clone(),
+                    raw_name: "Location".into(),
+                    offset: 0x20,
+                },
+                "CanonicalLocation".into(),
+            ),
+        ]);
+        let root = std::env::temp_dir().join(format!(
+            "dumper-pinned-tui-capabilities-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = TuiState::new_with_presentation(
+            index,
+            presentation,
+            SelectionManifest::default(),
+            root.join("manifest.toml"),
+            root.join("offsets.rs"),
+        );
+        assert_eq!(
+            state.capabilities,
+            SdkCapabilities {
+                browse_declarations: true,
+                canonical_presentation: true,
+                select_reflected_properties: true,
+                edit_selected_layout: true,
+                save_manifest: true,
+                publish_reflected_properties: true,
+                publish_bootstrap_outputs: false,
+                select_runtime_targets: false,
+                publish_runtime_outputs: false,
+            }
+        );
+
+        state.expanded_packages.insert("Engine".into());
+        state.expanded_aggregates.insert(actor);
+        state.rebuild_browser();
+        let property = state.browser_rows.iter().find_map(|row| match &row.node {
+            BrowserNode::Property(property) if property.selector.property == "Location" => {
+                Some(property)
+            }
+            _ => None,
+        });
+        assert_eq!(property.unwrap().display_name, "CanonicalLocation");
+        assert!(state.browser_rows.iter().any(|row| matches!(
+            &row.node,
+            BrowserNode::Aggregate { identity, cpp_name }
+                if identity.owner == "Actor" && cpp_name == "CanonicalActor"
+        )));
+
+        state.set_search("canonical:canonicallocation".into());
+        assert!(state.filtered_rows.iter().any(|index| matches!(
+            &state.browser_rows[*index].node,
+            BrowserNode::Property(property) if property.selector.property == "Location"
+        )));
+        state.set_search("raw:location".into());
+        assert!(state.filtered_rows.iter().any(|index| matches!(
+            &state.browser_rows[*index].node,
+            BrowserNode::Property(property) if property.display_name == "CanonicalLocation"
+        )));
+        state.set_search(String::new());
+        select(&mut state, "Location");
+        assert!(rendered(&mut state).contains("CanonicalLocation"));
+        assert!(rendered(&mut state).contains("Raw reflected spelling: Location"));
+        state
+            .add_selected_with_alias("ACTOR_LOCATION".into())
+            .unwrap();
+        let path = state.manifest.reflection[0].exact_path().unwrap();
+        assert_eq!(path[0].owner, "Actor");
+        assert_eq!(path[0].property, "Location");
+
+        let before = state.manifest.clone();
+        let error = state
+            .toggle_runtime_target(RuntimeDiscoveryTargetId::ActorList)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Current-Invocation Semantic Authority"));
+        assert_eq!(state.manifest, before);
+        assert!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .any(|item| item == crate::selected_layout::DECRYPT_NAME_INDEX)
+        );
+
+        state.manifest.reflection.push(ReflectionSelection {
+            name: "LIVE_WORLD".into(),
+            selector: ReflectionSelector::SemanticAlias {
+                selector: crate::offset_generator::SemanticAliasSelector {
+                    owner: AggregateIdentity {
+                        package: "Engine".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "Actor".into(),
+                    },
+                    reflected_type: crate::offset_generator::TypePredicate::CppType {
+                        exact: "ULevel*".into(),
+                    },
+                    size: Some(8),
+                    required_flags: 0,
+                    neighborhood: Vec::new(),
+                    runtime_validator: crate::offset_generator::RuntimeInvariantId::WorldOwnership,
+                },
+            },
+        });
+        state
+            .manifest
+            .runtime_targets
+            .insert(RuntimeDiscoveryTargetId::ActorList);
+        state.manifest.compatibility.local_player_alias = true;
+        state.manifest.reconcile_layout().unwrap();
+        state.manifest.layout.add_group("Pinned".into()).unwrap();
+        state
+            .manifest
+            .layout
+            .assign_to_group("ACTOR_LOCATION", "Pinned")
+            .unwrap();
+        let before_save = state.manifest.clone();
+        state.save_only().unwrap();
+        let loaded = crate::offset_generator::load_manifest(&root.join("manifest.toml")).unwrap();
+        assert_eq!(loaded, before_save);
+        assert!(matches!(
+            &loaded.reflection[1].selector,
+            ReflectionSelector::SemanticAlias { .. }
+        ));
+        assert!(
+            loaded
+                .runtime_targets
+                .contains(&RuntimeDiscoveryTargetId::ActorList)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn select(state: &mut TuiState, property: &str) {

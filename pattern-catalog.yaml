@@ -41,9 +41,9 @@ patterns:
     aob: "48 89 5C 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 81 EC C0 00 00 00 48 8B F2 4C 8B F1 48 B8 ?? ?? ?? ?? ?? ?? ?? ?? 48 BF ?? ?? ?? ?? ?? ?? ?? ?? 48 BD ?? ?? ?? ?? ?? ?? ?? ?? 49 B9 ?? ?? ?? ?? ?? ?? ?? ??"
     decoder: reflection_layout_v3
     max_matches: 4
-  - id: tslgame-reflection-member-zeroer-v3
+  - id: tslgame-reflection-ufunction-native-dispatch-v3
     target: reflection_layout
-    aob: "83 A3 20 01 00 00 00 83 A3 24 01 00 00 00 83 A3 28 01 00 00 00 83 A3 2C 01 00 00 00 48 8B 03 48 8B CB"
+    aob: "F7 40 08 00 00 00 20 0F 85 ?? ?? ?? ?? 41 F7 87 E8 00 00 00 00 04 00 00 74 43 49 8B 06 4C 8B 90 08 02 00 00"
     decoder: reflection_layout_v3
     max_matches: 4
   - id: tslgame-gworld-direct-store-v1

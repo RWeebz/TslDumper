@@ -1424,37 +1424,9 @@ fn decoded_xe_executable_extent(
     memory: &impl crate::memory::MemoryReader,
     function_address: u64,
 ) -> anyhow::Result<u32> {
-    use iced_x86::{Code, Decoder, DecoderOptions};
-
     let bytes = memory.read_bytes(function_address, MAX_XE_EXECUTABLE_EXTENT)?;
-    let mut decoder = Decoder::with_ip(64, &bytes, function_address, DecoderOptions::NONE);
-    while decoder.can_decode() {
-        let instruction = decoder.decode();
-        if instruction.is_invalid() {
-            anyhow::bail!("XeDecrypt routine contains an invalid instruction");
-        }
-        if matches!(
-            instruction.code(),
-            Code::Retnw_imm16
-                | Code::Retnd_imm16
-                | Code::Retnq_imm16
-                | Code::Retnw
-                | Code::Retnd
-                | Code::Retnq
-                | Code::Retfw_imm16
-                | Code::Retfd_imm16
-                | Code::Retfq_imm16
-                | Code::Retfw
-                | Code::Retfd
-                | Code::Retfq
-        ) {
-            return u32::try_from(decoder.position())
-                .map_err(|_| anyhow::anyhow!("XeDecrypt executable extent exceeds u32"));
-        }
-    }
-    anyhow::bail!(
-        "XeDecrypt routine has no bounded return within 0x{MAX_XE_EXECUTABLE_EXTENT:X} bytes"
-    )
+    let extent = crate::decrypt::decoded_xe_routine_extent(function_address, &bytes)?;
+    u32::try_from(extent).map_err(|_| anyhow::anyhow!("XeDecrypt executable extent exceeds u32"))
 }
 
 fn discover_xe_decrypt(
@@ -2802,8 +2774,10 @@ fn verified_tsl_gobjects_recipe(
     Ok(Some(DiscoveredGObjects {
         array_storage_rva,
         count_delta: VERIFIED_GOBJECTS_COUNT_DELTA,
-        array_xe_key: VERIFIED_GOBJECTS_ARRAY_KEY,
-        array_xe_secondary: false,
+        array_pointer: crate::engine::PointerDecoding::Xe {
+            key: Some(VERIFIED_GOBJECTS_ARRAY_KEY),
+            secondary: false,
+        },
         pattern_raw_site_count: u32::try_from(raw_sites.len()).unwrap_or(u32::MAX),
         pattern_decoded_candidate_count: 1,
     }))
@@ -2874,8 +2848,7 @@ pub fn test_discovered_gnames(
 pub struct DiscoveredGObjects {
     pub array_storage_rva: u32,
     pub count_delta: i32,
-    pub array_xe_key: u32,
-    pub array_xe_secondary: bool,
+    pub array_pointer: crate::engine::PointerDecoding,
     pub pattern_raw_site_count: u32,
     pub pattern_decoded_candidate_count: u32,
 }
@@ -2883,6 +2856,7 @@ pub struct DiscoveredGObjects {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SemanticUObjectTuple {
     pub gobjects: DiscoveredGObjects,
+    pub item_layout: crate::engine::GObjectsItemLayout,
     pub layout: crate::engine::Ue4Layout,
     pub sampled_slots: usize,
     gobjects_pattern_anchors: Vec<crate::sdk_snapshot::SemanticAnchor>,
@@ -2895,11 +2869,19 @@ impl SemanticUObjectTuple {
     fn gobjects_value(&self) -> crate::sdk_snapshot::GObjectsValue {
         crate::sdk_snapshot::GObjectsValue {
             array_storage_rva: self.gobjects.array_storage_rva,
-            item_stride: self.layout.fuobject_item_size as u32,
-            item_object_offset: self.layout.fuobject_item_object as u32,
             count_delta: self.gobjects.count_delta,
-            array_xe_key: self.gobjects.array_xe_key,
-            array_xe_secondary: self.gobjects.array_xe_secondary,
+            array_pointer: self.gobjects.array_pointer.into(),
+            item_layout: crate::sdk_snapshot::GObjectsItemLayoutValue {
+                stride: self.item_layout.stride as u32,
+                object_pointer_offset: self.item_layout.object_pointer_offset as u32,
+                object_pointer: self.item_layout.object_pointer.into(),
+                slot_identity: self.item_layout.slot_identity.map(|identity| {
+                    crate::sdk_snapshot::GObjectsSlotIdentityValue {
+                        member_offset: identity.member_offset as u32,
+                        width: identity.width,
+                    }
+                }),
+            },
         }
     }
 
@@ -3053,8 +3035,6 @@ const UOBJECT_PROBE_SLOTS: usize = 96;
 const UOBJECT_PROBE_MIN_AGREEMENT: usize = 4;
 
 fn probe_uobject_layout(
-    item_stride: u64,
-    item_object_offset: u64,
     [
         object_size,
         internal_index,
@@ -3066,8 +3046,6 @@ fn probe_uobject_layout(
 ) -> crate::engine::Ue4Layout {
     crate::engine::Ue4Layout {
         gnames_chunks: 0,
-        fuobject_item_size: item_stride,
-        fuobject_item_object: item_object_offset,
         uobject_size: object_size,
         uobject_internal_index: internal_index as u64,
         uobject_class: class as u64,
@@ -3102,6 +3080,7 @@ fn has_acyclic_outer_chain(
     decrypt: &impl crate::decrypt::PointerDecrypt,
     objects: &crate::objects::GObjects,
     object: &crate::objects::ObjectInfo,
+    item: &crate::engine::GObjectsItemLayout,
     layout: &crate::engine::Ue4Layout,
 ) -> bool {
     let mut seen = BTreeSet::from([object.addr]);
@@ -3113,7 +3092,7 @@ fn has_acyclic_outer_chain(
         if !seen.insert(outer) {
             return false;
         }
-        if !closes_to_gobjects_slot(memory, objects, outer, layout) {
+        if !closes_to_gobjects_slot(memory, decrypt, objects, outer, item, layout) {
             return false;
         }
         let Ok(raw_next) = memory.read_u64(outer.saturating_add(layout.uobject_outer)) else {
@@ -3133,9 +3112,10 @@ fn has_metaclass_closure(
     decrypt: &impl crate::decrypt::PointerDecrypt,
     objects: &crate::objects::GObjects,
     object: &crate::objects::ObjectInfo,
+    item: &crate::engine::GObjectsItemLayout,
     layout: &crate::engine::Ue4Layout,
 ) -> bool {
-    if !closes_to_gobjects_slot(memory, objects, object.class_ptr, layout) {
+    if !closes_to_gobjects_slot(memory, decrypt, objects, object.class_ptr, item, layout) {
         return false;
     }
     let Some(raw_metaclass) = object
@@ -3150,13 +3130,15 @@ fn has_metaclass_closure(
         .class
         .map(|program| program.decrypt(raw_metaclass))
         .unwrap_or_else(|| decrypt.decrypt_ptr(raw_metaclass));
-    closes_to_gobjects_slot(memory, objects, metaclass, layout)
+    closes_to_gobjects_slot(memory, decrypt, objects, metaclass, item, layout)
 }
 
 fn closes_to_gobjects_slot(
     memory: &impl crate::memory::MemoryReader,
+    decrypt: &impl crate::decrypt::PointerDecrypt,
     objects: &crate::objects::GObjects,
     pointer: u64,
+    item: &crate::engine::GObjectsItemLayout,
     layout: &crate::engine::Ue4Layout,
 ) -> bool {
     if pointer == 0 {
@@ -3172,13 +3154,7 @@ fn closes_to_gobjects_slot(
         .uobject_decrypt
         .internal_index
         .map_or(raw_index, |program| program.decrypt(raw_index)) as i32;
-    objects.slot_contains_pointer(
-        memory,
-        layout.fuobject_item_size,
-        layout.fuobject_item_object,
-        index,
-        pointer,
-    )
+    objects.slot_contains_pointer(memory, decrypt, item, index, pointer)
 }
 
 /// Enumerate plain semantic tuple candidates from one viable GObjects root and
@@ -3204,157 +3180,174 @@ pub(crate) fn probe_plain_uobject_tuples(
     )?;
     let mut candidates = Vec::new();
     let mut examined_combinations = 0usize;
+    let mut item_pointer_decodings = vec![crate::engine::PointerDecoding::Raw];
+    if gobjects_recipe.array_pointer != crate::engine::PointerDecoding::Raw {
+        item_pointer_decodings.push(gobjects_recipe.array_pointer);
+    }
     for item_stride in (8u64..=0x40).step_by(8) {
         for item_object_offset in (0..item_stride).step_by(8) {
-            let sampled = objects.sample_item_pointers(
-                memory,
-                item_stride,
-                item_object_offset,
-                UOBJECT_PROBE_SLOTS,
-            );
-            if sampled.len() < UOBJECT_PROBE_MIN_AGREEMENT {
-                continue;
-            }
-            let raw_objects = sampled
-                .iter()
-                .filter_map(|(slot, pointer)| {
-                    memory
-                        .read_bytes(*pointer, 0x40)
-                        .ok()
-                        .map(|raw| (*slot, *pointer, raw))
-                })
-                .collect::<Vec<_>>();
-            if raw_objects.len() < UOBJECT_PROBE_MIN_AGREEMENT {
-                continue;
-            }
-            let decoders = std::iter::once(None)
-                .chain(word_programs.iter().copied().map(Some))
-                .collect::<Vec<_>>();
-            let internal_offsets = (0usize..0x40)
-                .step_by(4)
-                .flat_map(|offset| {
+            for item_pointer in item_pointer_decodings.iter().copied() {
+                let item = crate::engine::GObjectsItemLayout {
+                    stride: item_stride,
+                    object_pointer_offset: item_object_offset,
+                    object_pointer: item_pointer,
+                    slot_identity: None,
+                };
+                let sampled =
+                    objects.sample_item_pointers(memory, decrypt, &item, UOBJECT_PROBE_SLOTS);
+                if sampled.len() < UOBJECT_PROBE_MIN_AGREEMENT {
+                    continue;
+                }
+                let raw_objects = sampled
+                    .iter()
+                    .filter_map(|(slot, pointer)| {
+                        memory
+                            .read_bytes(*pointer, 0x40)
+                            .ok()
+                            .map(|raw| (*slot, *pointer, raw))
+                    })
+                    .collect::<Vec<_>>();
+                if raw_objects.len() < UOBJECT_PROBE_MIN_AGREEMENT {
+                    continue;
+                }
+                let decoders = std::iter::once(None)
+                    .chain(word_programs.iter().copied().map(Some))
+                    .collect::<Vec<_>>();
+                let internal_offsets = (0usize..0x40)
+                    .step_by(4)
+                    .flat_map(|offset| {
+                        let raw_objects = &raw_objects;
+                        decoders.iter().copied().filter_map(move |decoder| {
+                            (raw_objects
+                                .iter()
+                                .filter(|(slot, _, raw)| {
+                                    let raw = u32::from_le_bytes(
+                                        raw[offset..offset + 4].try_into().unwrap(),
+                                    );
+                                    decoder.map_or(raw, |program| program.decrypt(raw)) as i32
+                                        == *slot
+                                })
+                                .count()
+                                >= UOBJECT_PROBE_MIN_AGREEMENT)
+                                .then_some((offset, decoder))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let name_offsets = (0usize..0x40)
+                    .step_by(4)
+                    .flat_map(|offset| {
+                        let raw_objects = &raw_objects;
+                        decoders.iter().copied().filter_map(move |decoder| {
+                            let decoded = raw_objects
+                                .iter()
+                                .map(|(_, _, raw)| {
+                                    let raw = u32::from_le_bytes(
+                                        raw[offset..offset + 4].try_into().unwrap(),
+                                    );
+                                    decoder.map_or(raw, |program| program.decrypt(raw))
+                                })
+                                .collect::<Vec<_>>();
+                            let cached = decoded
+                                .iter()
+                                .filter(|value| names.cached(**value as i32).is_some())
+                                .count();
+                            // `None` (index zero) is a valid FName, but a whole
+                            // cohort of zeros is padding evidence, not a name
+                            // member. Require independent non-None observations
+                            // before a word can carry the FName-index role.
+                            let non_none = decoded.iter().filter(|value| **value != 0).count();
+                            (cached >= UOBJECT_PROBE_MIN_AGREEMENT
+                                && non_none >= UOBJECT_PROBE_MIN_AGREEMENT / 2)
+                                .then_some((offset, decoder))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let number_offsets = (0usize..0x40)
+                    .step_by(4)
+                    .flat_map(|offset| {
+                        let raw_objects = &raw_objects;
+                        decoders.iter().copied().filter_map(move |decoder| {
+                            let decoded = raw_objects
+                                .iter()
+                                .map(|(_, _, raw)| {
+                                    let raw = u32::from_le_bytes(
+                                        raw[offset..offset + 4].try_into().unwrap(),
+                                    );
+                                    decoder.map_or(raw, |program| program.decrypt(raw))
+                                })
+                                .collect::<Vec<_>>();
+                            let bounded =
+                                decoded.iter().filter(|value| **value <= 1_000_000).count();
+                            // A non-zero companion value is evidence only when
+                            // that same decoded value satisfies the bounded FName
+                            // number domain.  Counting an arbitrary encrypted
+                            // word here let a readable-but-out-of-range raw field
+                            // impersonate the number role.
+                            let non_zero = decoded
+                                .iter()
+                                .filter(|value| **value != 0 && **value <= 1_000_000)
+                                .count();
+                            (bounded >= UOBJECT_PROBE_MIN_AGREEMENT
+                                && (non_zero > 0 || decoder.is_some()))
+                            .then_some((offset, decoder, non_zero > 0))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let pointer_decoders = std::iter::once(None)
+                    .chain(pointer_programs.iter().copied().map(Some))
+                    .collect::<Vec<_>>();
+                let class_offsets = (0usize..0x40).step_by(8).flat_map(|offset| {
                     let raw_objects = &raw_objects;
-                    decoders.iter().copied().filter_map(move |decoder| {
+                    pointer_decoders.iter().copied().filter_map(move |decoder| {
                         (raw_objects
                             .iter()
-                            .filter(|(slot, _, raw)| {
+                            .filter(|(_, _, raw)| {
                                 let raw =
-                                    u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
-                                decoder.map_or(raw, |program| program.decrypt(raw)) as i32 == *slot
+                                    u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
+                                memory
+                                    .read_bytes(
+                                        decoder.map_or(raw, |program| program.decrypt(raw)),
+                                        1,
+                                    )
+                                    .is_ok()
                             })
                             .count()
                             >= UOBJECT_PROBE_MIN_AGREEMENT)
                             .then_some((offset, decoder))
                     })
-                })
-                .collect::<Vec<_>>();
-            let name_offsets = (0usize..0x40)
-                .step_by(4)
-                .flat_map(|offset| {
+                });
+                let outer_offsets = (0usize..0x40).step_by(8).flat_map(|offset| {
                     let raw_objects = &raw_objects;
-                    decoders.iter().copied().filter_map(move |decoder| {
+                    pointer_decoders.iter().copied().filter_map(move |decoder| {
                         let decoded = raw_objects
                             .iter()
                             .map(|(_, _, raw)| {
                                 let raw =
-                                    u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+                                    u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
                                 decoder.map_or(raw, |program| program.decrypt(raw))
                             })
                             .collect::<Vec<_>>();
-                        let cached = decoded
+                        let readable = decoded
                             .iter()
-                            .filter(|value| names.cached(**value as i32).is_some())
+                            .filter(|pointer| {
+                                **pointer == 0 || memory.read_bytes(**pointer, 1).is_ok()
+                            })
                             .count();
-                        // `None` (index zero) is a valid FName, but a whole
-                        // cohort of zeros is padding evidence, not a name
-                        // member. Require independent non-None observations
-                        // before a word can carry the FName-index role.
-                        let non_none = decoded.iter().filter(|value| **value != 0).count();
-                        (cached >= UOBJECT_PROBE_MIN_AGREEMENT
-                            && non_none >= UOBJECT_PROBE_MIN_AGREEMENT / 2)
+                        // A zero outer is legal for a package/root, but an
+                        // all-zero candidate says nothing about the `Outer`
+                        // role. Require independent non-root links across the
+                        // cohort so padding cannot become a plausible pointer
+                        // member and multiply viable tuples.
+                        let non_root = decoded.iter().filter(|pointer| **pointer != 0).count();
+                        (readable >= UOBJECT_PROBE_MIN_AGREEMENT
+                            && non_root >= UOBJECT_PROBE_MIN_AGREEMENT / 2)
                             .then_some((offset, decoder))
                     })
-                })
-                .collect::<Vec<_>>();
-            let number_offsets = (0usize..0x40)
-                .step_by(4)
-                .flat_map(|offset| {
-                    let raw_objects = &raw_objects;
-                    decoders.iter().copied().filter_map(move |decoder| {
-                        let decoded = raw_objects
-                            .iter()
-                            .map(|(_, _, raw)| {
-                                let raw =
-                                    u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
-                                decoder.map_or(raw, |program| program.decrypt(raw))
-                            })
-                            .collect::<Vec<_>>();
-                        let bounded = decoded.iter().filter(|value| **value <= 1_000_000).count();
-                        // A non-zero companion value is evidence only when
-                        // that same decoded value satisfies the bounded FName
-                        // number domain.  Counting an arbitrary encrypted
-                        // word here let a readable-but-out-of-range raw field
-                        // impersonate the number role.
-                        let non_zero = decoded
-                            .iter()
-                            .filter(|value| **value != 0 && **value <= 1_000_000)
-                            .count();
-                        (bounded >= UOBJECT_PROBE_MIN_AGREEMENT
-                            && (non_zero > 0 || decoder.is_some()))
-                        .then_some((offset, decoder, non_zero > 0))
-                    })
-                })
-                .collect::<Vec<_>>();
-            let pointer_decoders = std::iter::once(None)
-                .chain(pointer_programs.iter().copied().map(Some))
-                .collect::<Vec<_>>();
-            let class_offsets = (0usize..0x40).step_by(8).flat_map(|offset| {
-                let raw_objects = &raw_objects;
-                pointer_decoders.iter().copied().filter_map(move |decoder| {
-                    (raw_objects
-                        .iter()
-                        .filter(|(_, _, raw)| {
-                            let raw =
-                                u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
-                            memory
-                                .read_bytes(decoder.map_or(raw, |program| program.decrypt(raw)), 1)
-                                .is_ok()
-                        })
-                        .count()
-                        >= UOBJECT_PROBE_MIN_AGREEMENT)
-                        .then_some((offset, decoder))
-                })
-            });
-            let outer_offsets = (0usize..0x40).step_by(8).flat_map(|offset| {
-                let raw_objects = &raw_objects;
-                pointer_decoders.iter().copied().filter_map(move |decoder| {
-                    let decoded = raw_objects
-                        .iter()
-                        .map(|(_, _, raw)| {
-                            let raw =
-                                u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
-                            decoder.map_or(raw, |program| program.decrypt(raw))
-                        })
-                        .collect::<Vec<_>>();
-                    let readable = decoded
-                        .iter()
-                        .filter(|pointer| **pointer == 0 || memory.read_bytes(**pointer, 1).is_ok())
-                        .count();
-                    // A zero outer is legal for a package/root, but an
-                    // all-zero candidate says nothing about the `Outer`
-                    // role. Require independent non-root links across the
-                    // cohort so padding cannot become a plausible pointer
-                    // member and multiply viable tuples.
-                    let non_root = decoded.iter().filter(|pointer| **pointer != 0).count();
-                    (readable >= UOBJECT_PROBE_MIN_AGREEMENT
-                        && non_root >= UOBJECT_PROBE_MIN_AGREEMENT / 2)
-                        .then_some((offset, decoder))
-                })
-            });
-            for (internal, internal_decoder) in &internal_offsets {
-                for (name_index, name_decoder) in &name_offsets {
-                    for (name_number, number_decoder, number_has_non_zero) in &number_offsets {
-                        if internal == name_index
+                });
+                for (internal, internal_decoder) in &internal_offsets {
+                    for (name_index, name_decoder) in &name_offsets {
+                        for (name_number, number_decoder, number_has_non_zero) in &number_offsets {
+                            if internal == name_index
                             || internal == name_number
                             || name_index == name_number
                             || (internal_decoder.is_some() && internal_decoder == name_decoder)
@@ -3371,99 +3364,99 @@ pub(crate) fn probe_plain_uobject_tuples(
                             // decoded adjacent companion of the accepted index.
                             || (!number_has_non_zero
                                 && *name_number != name_index.saturating_add(4))
-                        {
-                            continue;
-                        }
-                        for (class, class_decoder) in class_offsets.clone() {
-                            for (outer, outer_decoder) in outer_offsets.clone() {
-                                let members = [
-                                    (*internal, 4usize),
-                                    (*name_index, 4),
-                                    (*name_number, 4),
-                                    (class, 8),
-                                    (outer, 8),
-                                ];
-                                if members.iter().enumerate().any(
-                                    |(left_index, (left, left_width))| {
-                                        members.iter().skip(left_index + 1).any(
-                                            |(right, right_width)| {
-                                                left.saturating_add(*left_width) > *right
-                                                    && right.saturating_add(*right_width) > *left
-                                            },
-                                        )
-                                    },
-                                ) {
-                                    continue;
-                                }
-                                examined_combinations = examined_combinations.saturating_add(1);
-                                if examined_combinations > MAX_UOBJECT_PROBE_COMBINATIONS {
-                                    anyhow::bail!(
-                                        "bounded semantic UObject tuple probe exceeded {MAX_UOBJECT_PROBE_COMBINATIONS} candidate combinations"
-                                    );
-                                }
-                                let required_size = [
-                                    *internal + 4,
-                                    *name_index + 4,
-                                    *name_number + 4,
-                                    class + 8,
-                                    outer + 8,
-                                ]
-                                .into_iter()
-                                .max()
-                                .unwrap_or(0)
-                                .max(0x30);
-                                let mut layout = probe_uobject_layout(
-                                    item_stride,
-                                    item_object_offset,
-                                    [
+                            {
+                                continue;
+                            }
+                            for (class, class_decoder) in class_offsets.clone() {
+                                for (outer, outer_decoder) in outer_offsets.clone() {
+                                    let members = [
+                                        (*internal, 4usize),
+                                        (*name_index, 4),
+                                        (*name_number, 4),
+                                        (class, 8),
+                                        (outer, 8),
+                                    ];
+                                    if members.iter().enumerate().any(
+                                        |(left_index, (left, left_width))| {
+                                            members.iter().skip(left_index + 1).any(
+                                                |(right, right_width)| {
+                                                    left.saturating_add(*left_width) > *right
+                                                        && right.saturating_add(*right_width)
+                                                            > *left
+                                                },
+                                            )
+                                        },
+                                    ) {
+                                        continue;
+                                    }
+                                    examined_combinations = examined_combinations.saturating_add(1);
+                                    if examined_combinations > MAX_UOBJECT_PROBE_COMBINATIONS {
+                                        anyhow::bail!(
+                                            "bounded semantic UObject tuple probe exceeded {MAX_UOBJECT_PROBE_COMBINATIONS} candidate combinations"
+                                        );
+                                    }
+                                    let required_size = [
+                                        *internal + 4,
+                                        *name_index + 4,
+                                        *name_number + 4,
+                                        class + 8,
+                                        outer + 8,
+                                    ]
+                                    .into_iter()
+                                    .max()
+                                    .unwrap_or(0)
+                                    .max(0x30);
+                                    let mut layout = probe_uobject_layout([
                                         required_size,
                                         *internal,
                                         class,
                                         *name_index,
                                         *name_number,
                                         outer,
-                                    ],
-                                );
-                                layout.uobject_decrypt.internal_index = *internal_decoder;
-                                layout.uobject_decrypt.name_low = *name_decoder;
-                                layout.uobject_decrypt.name_high = *number_decoder;
-                                layout.uobject_decrypt.name_index_high = false;
-                                layout.uobject_decrypt.name_secondary_index = false;
-                                layout.uobject_decrypt.class = class_decoder;
-                                layout.uobject_decrypt.outer = outer_decoder;
-                                let parsed = raw_objects
-                                    .iter()
-                                    .filter_map(|(slot, pointer, raw)| {
-                                        objects
-                                            .parse_object_raw_cached(
-                                                decrypt, names, *pointer, raw, &layout,
-                                            )
-                                            .ok()
-                                            .filter(|object| {
-                                                object.index == *slot
-                                                    && has_metaclass_closure(
-                                                        memory, decrypt, &objects, object, &layout,
-                                                    )
-                                                    && has_acyclic_outer_chain(
-                                                        memory, decrypt, &objects, object, &layout,
-                                                    )
-                                            })
-                                    })
-                                    .collect::<Vec<_>>();
-                                // A tuple represents a header grammar, not a
-                                // best-effort decoder for a handful of friendly
-                                // samples. Every readable pointer sampled from
-                                // the bounded cohort must close under the same
-                                // roles; otherwise a readable padding field can
-                                // manufacture a second plausible tuple.
-                                if parsed.len() == raw_objects.len()
-                                    && parsed.len() >= UOBJECT_PROBE_MIN_AGREEMENT
-                                {
-                                    candidates.push(SemanticUObjectTuple {
-                                        gobjects: gobjects_recipe.clone(),
-                                        layout,
-                                        sampled_slots: parsed.len(),
-                                        gobjects_pattern_anchors: vec![
+                                    ]);
+                                    layout.uobject_decrypt.internal_index = *internal_decoder;
+                                    layout.uobject_decrypt.name_low = *name_decoder;
+                                    layout.uobject_decrypt.name_high = *number_decoder;
+                                    layout.uobject_decrypt.name_index_high = false;
+                                    layout.uobject_decrypt.name_secondary_index = false;
+                                    layout.uobject_decrypt.class = class_decoder;
+                                    layout.uobject_decrypt.outer = outer_decoder;
+                                    let parsed = raw_objects
+                                        .iter()
+                                        .filter_map(|(slot, pointer, raw)| {
+                                            objects
+                                                .parse_object_raw_cached(
+                                                    decrypt, names, *pointer, raw, &layout,
+                                                )
+                                                .ok()
+                                                .filter(|object| {
+                                                    object.index == *slot
+                                                        && has_metaclass_closure(
+                                                            memory, decrypt, &objects, object,
+                                                            &item, &layout,
+                                                        )
+                                                        && has_acyclic_outer_chain(
+                                                            memory, decrypt, &objects, object,
+                                                            &item, &layout,
+                                                        )
+                                                })
+                                        })
+                                        .collect::<Vec<_>>();
+                                    // A tuple represents a header grammar, not a
+                                    // best-effort decoder for a handful of friendly
+                                    // samples. Every readable pointer sampled from
+                                    // the bounded cohort must close under the same
+                                    // roles; otherwise a readable padding field can
+                                    // manufacture a second plausible tuple.
+                                    if parsed.len() == raw_objects.len()
+                                        && parsed.len() >= UOBJECT_PROBE_MIN_AGREEMENT
+                                    {
+                                        candidates.push(SemanticUObjectTuple {
+                                            gobjects: gobjects_recipe.clone(),
+                                            item_layout: item,
+                                            layout,
+                                            sampled_slots: parsed.len(),
+                                            gobjects_pattern_anchors: vec![
                                             crate::sdk_snapshot::SemanticAnchor::PatternCandidate {
                                                 pattern_id: "semantic-gobjects-root".into(),
                                                 raw_match_count: gobjects_recipe
@@ -3472,15 +3465,16 @@ pub(crate) fn probe_plain_uobject_tuples(
                                                     .pattern_decoded_candidate_count,
                                             },
                                         ],
-                                        uobject_pattern_anchors: Vec::new(),
-                                        gobjects_examined: gobjects_recipe
-                                            .pattern_decoded_candidate_count,
-                                        uobject_examined: 0,
-                                    });
-                                    if candidates.len() > MAX_UOBJECT_TUPLE_CANDIDATES {
-                                        anyhow::bail!(
-                                            "bounded semantic UObject tuple probe exceeded {MAX_UOBJECT_TUPLE_CANDIDATES} viable candidates"
-                                        );
+                                            uobject_pattern_anchors: Vec::new(),
+                                            gobjects_examined: gobjects_recipe
+                                                .pattern_decoded_candidate_count,
+                                            uobject_examined: 0,
+                                        });
+                                        if candidates.len() > MAX_UOBJECT_TUPLE_CANDIDATES {
+                                            anyhow::bail!(
+                                                "bounded semantic UObject tuple probe exceeded {MAX_UOBJECT_TUPLE_CANDIDATES} viable candidates"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3492,23 +3486,23 @@ pub(crate) fn probe_plain_uobject_tuples(
     }
     candidates.sort_by(|left, right| {
         (
-            left.layout.fuobject_item_size,
-            left.layout.fuobject_item_object,
+            left.item_layout,
             left.layout.uobject_internal_index,
             left.layout.uobject_class,
             left.layout.uobject_name_index,
             left.layout.uobject_outer,
         )
             .cmp(&(
-                right.layout.fuobject_item_size,
-                right.layout.fuobject_item_object,
+                right.item_layout,
                 right.layout.uobject_internal_index,
                 right.layout.uobject_class,
                 right.layout.uobject_name_index,
                 right.layout.uobject_outer,
             ))
     });
-    candidates.dedup_by(|left, right| left.layout == right.layout);
+    candidates.dedup_by(|left, right| {
+        left.item_layout == right.item_layout && left.layout == right.layout
+    });
     Ok(candidates)
 }
 
@@ -3531,6 +3525,7 @@ fn verified_tsl_uobject_tuple(
         return Ok(None);
     }
     let layout = crate::engine::verified_tsl_uobject_layout();
+    let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
     let objects = crate::objects::GObjects::initialize_from_discovery(
         memory,
         decrypt,
@@ -3538,12 +3533,7 @@ fn verified_tsl_uobject_tuple(
         gobjects,
     )?;
     let parsed = objects
-        .sample_item_pointers(
-            memory,
-            layout.fuobject_item_size,
-            layout.fuobject_item_object,
-            UOBJECT_PROBE_SLOTS,
-        )
+        .sample_item_pointers(memory, decrypt, &item, UOBJECT_PROBE_SLOTS)
         .into_iter()
         .filter_map(|(slot, pointer)| {
             let raw = memory.read_bytes(pointer, layout.uobject_size).ok()?;
@@ -3553,8 +3543,10 @@ fn verified_tsl_uobject_tuple(
                 .filter(|object| {
                     object.index == slot
                         && !object.name.is_empty()
-                        && has_metaclass_closure(memory, decrypt, &objects, object, &layout)
-                        && has_acyclic_outer_chain(memory, decrypt, &objects, object, &layout)
+                        && has_metaclass_closure(memory, decrypt, &objects, object, &item, &layout)
+                        && has_acyclic_outer_chain(
+                            memory, decrypt, &objects, object, &item, &layout,
+                        )
                 })
         })
         .collect::<Vec<_>>();
@@ -3567,12 +3559,13 @@ fn verified_tsl_uobject_tuple(
     }
     tracing::debug!(
         sampled_slots = parsed.len(),
-        item_stride = format!("0x{:X}", layout.fuobject_item_size),
-        item_object_offset = format!("0x{:X}", layout.fuobject_item_object),
+        item_stride = format!("0x{:X}", item.stride),
+        item_object_offset = format!("0x{:X}", item.object_pointer_offset),
         "Validated Ghidra-derived UObject layout against the retained live cohort"
     );
     Ok(Some(SemanticUObjectTuple {
         gobjects: gobjects.clone(),
+        item_layout: item,
         layout,
         sampled_slots: parsed.len(),
         gobjects_pattern_anchors: vec![crate::sdk_snapshot::SemanticAnchor::PatternCandidate {
@@ -3640,8 +3633,10 @@ pub fn discover_gobjects_after_gnames<M: crate::memory::MemoryReader>(
         [candidate] => Ok(DiscoveredGObjects {
             array_storage_rva: candidate.array_storage_rva,
             count_delta: candidate.count_delta,
-            array_xe_key: candidate.array_xe_key,
-            array_xe_secondary: candidate.array_xe_secondary,
+            array_pointer: crate::engine::PointerDecoding::Xe {
+                key: Some(candidate.array_xe_key),
+                secondary: candidate.array_xe_secondary,
+            },
             pattern_raw_site_count: catalog.raw_site_count,
             pattern_decoded_candidate_count: catalog.decoded_candidate_count,
         }),
@@ -3694,8 +3689,10 @@ pub(crate) fn discover_gobjects_candidates_after_gnames_from_catalog<
             .map(|candidate| DiscoveredGObjects {
                 array_storage_rva: candidate.array_storage_rva,
                 count_delta: candidate.count_delta,
-                array_xe_key: candidate.array_xe_key,
-                array_xe_secondary: candidate.array_xe_secondary,
+                array_pointer: crate::engine::PointerDecoding::Xe {
+                    key: Some(candidate.array_xe_key),
+                    secondary: candidate.array_xe_secondary,
+                },
                 pattern_raw_site_count: evidence.raw_sites,
                 pattern_decoded_candidate_count: evidence.decoded_candidates,
             })
@@ -3729,8 +3726,8 @@ pub fn complete_bootstrap_after_gnames<M: crate::memory::MemoryReader>(
         "one semantic GObjects/UObject tuple survived {} sampled slots (array storage RVA 0x{:08X}, item stride 0x{:X}, object member 0x{:X}), but reflection-layout selection is required before SDK capture",
         tuple.sampled_slots,
         tuple.gobjects_value().array_storage_rva,
-        tuple.gobjects_value().item_stride,
-        tuple.gobjects_value().item_object_offset,
+        tuple.gobjects_value().item_layout.stride,
+        tuple.gobjects_value().item_layout.object_pointer_offset,
     )
 }
 
@@ -3939,8 +3936,10 @@ pub fn test_discovered_gobjects(
     DiscoveredGObjects {
         array_storage_rva,
         count_delta: definition.count_delta,
-        array_xe_key: definition.array_xe_key,
-        array_xe_secondary: definition.array_xe_secondary,
+        array_pointer: crate::engine::PointerDecoding::Xe {
+            key: Some(definition.array_xe_key),
+            secondary: definition.array_xe_secondary,
+        },
         pattern_raw_site_count: 1,
         pattern_decoded_candidate_count: 1,
     }

@@ -13,10 +13,11 @@ use crate::runtime_selection::{
     RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId, RuntimeTargetBlocker,
 };
 use crate::sdk_snapshot::{
-    BoundaryKind, CaptureId, DiscoveryStatus, RuntimeArrayOwner, RuntimeDiscoveryValue,
-    RuntimeOffsetId, RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
-    RuntimeTargetRecipe, RuntimeTransitionKind, SdkSelector, SdkSnapshot, SemanticAnchor,
-    ValidationEvidence,
+    BoundaryKind, BuildIdentity, CaptureId, DiscoveryStatus, ReviewedBuildPinnedAuthority,
+    RuntimeArrayOwner, RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathLocation,
+    RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe, RuntimeTargetRecipe,
+    RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector, SdkSnapshot,
+    SemanticAnchor, ValidationEvidence,
 };
 use crate::selected_layout::SelectedOffsetLayout;
 use anyhow::Context;
@@ -25,13 +26,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 6;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 7;
 pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedOffsetCatalog {
     pub schema_version: u32,
+    pub authority_model: SdkAuthorityModel,
     pub build: PublishedBuildIdentity,
     pub capture_id: CaptureId,
     pub request: RuntimeDiscoveryRequest,
@@ -88,6 +90,12 @@ pub enum SelectedAliasAuthority {
         target: RuntimeDiscoveryTargetId,
         discovery: RuntimeOffsetId,
         edge_index: u32,
+    },
+    ReviewedBuildPinned {
+        binding: ReviewedBuildPinnedAuthority,
+        capture_id: CaptureId,
+        path: Vec<SdkSelector>,
+        component_offsets: Vec<HexU32>,
     },
 }
 
@@ -309,18 +317,13 @@ pub fn generate_artifacts(
     rust_path: &Path,
 ) -> anyhow::Result<(PathBuf, PathBuf)> {
     snapshot.verify()?;
-    validate_manifest_for_generation(manifest)?;
-    if manifest.runtime_request()? != snapshot.runtime_request {
-        anyhow::bail!(
-            "Offset Manifest Runtime Discovery Request does not match the enriched SDK index; run or resume a matching live semantic capture"
-        );
-    }
+    let catalog = resolve_catalog(snapshot, manifest)?;
     let report_path = report_path_for(rust_path);
     let report = SelectedDiscoveryReport {
         schema_version: SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION,
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
-        request: snapshot.runtime_request.clone(),
+        request: catalog.request.clone(),
         target_outcomes: snapshot
             .runtime_target_outcomes
             .iter()
@@ -361,16 +364,18 @@ pub fn generate_artifacts(
             })
             .collect(),
     };
+    validate_report(&report)?;
     let report_bytes =
         serde_json::to_vec_pretty(&report).context("serialize selected Discovery Report")?;
-    crate::sdk_snapshot::atomic_write(&report_path, &report_bytes)?;
-
-    let catalog = resolve_catalog(snapshot, manifest)?;
     let rust = render_rust(&catalog)?;
     let provenance = serde_json::to_vec_pretty(&catalog)
         .context("serialize selected Offset Catalog provenance")?;
     let provenance_path = provenance_path_for(rust_path);
-    write_pair(rust_path, &rust, &provenance_path, &provenance)?;
+    write_bundle(&[
+        (rust_path, rust.as_slice()),
+        (&provenance_path, provenance.as_slice()),
+        (&report_path, report_bytes.as_slice()),
+    ])?;
     Ok((provenance_path, report_path))
 }
 
@@ -412,6 +417,9 @@ pub fn resolve_catalog(
     manifest: &SelectionManifest,
 ) -> anyhow::Result<SelectedOffsetCatalog> {
     snapshot.verify()?;
+    if let SdkAuthorityModel::ReviewedBuildPinned { binding } = &snapshot.authority_model {
+        return resolve_pinned_catalog(snapshot, manifest, binding);
+    }
     validate_manifest_for_generation(manifest)?;
     let request = manifest.runtime_request()?;
     if snapshot.runtime_request != request {
@@ -508,11 +516,107 @@ pub fn resolve_catalog(
     )?;
     let catalog = SelectedOffsetCatalog {
         schema_version: SELECTED_PROVENANCE_SCHEMA_VERSION,
+        authority_model: snapshot.authority_model.clone(),
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
         request,
         availability,
         layout: manifest.layout.clone(),
+        items,
+    };
+    validate_catalog(&catalog)?;
+    Ok(catalog)
+}
+
+fn resolve_pinned_catalog(
+    snapshot: &SdkSnapshot,
+    manifest: &SelectionManifest,
+    binding: &ReviewedBuildPinnedAuthority,
+) -> anyhow::Result<SelectedOffsetCatalog> {
+    crate::offset_generator::validate_manifest(manifest)?;
+    let request = manifest.runtime_request()?;
+    let resolutions = classify_manifest(snapshot, manifest);
+    let mut blockers = BTreeSet::new();
+    for target in &request.selected_targets {
+        blockers.insert(format!(
+            "Runtime Discovery Target {} requires Current-Invocation Semantic Authority / Runtime Semantic Discovery",
+            target.label()
+        ));
+    }
+    if request.compatibility.local_player_alias {
+        blockers.insert(
+            "compatibility alias LOCAL_PLAYER requires Current-Invocation Semantic Authority / an accepted LocalPlayers runtime recipe"
+                .to_owned(),
+        );
+    }
+    for (selection, resolution) in manifest.reflection.iter().zip(&resolutions) {
+        if matches!(selection.selector, ReflectionSelector::SemanticAlias { .. }) {
+            blockers.insert(format!(
+                "Property Offset selector {} requires Current-Invocation Semantic Authority / a live semantic-alias validator",
+                selection.name
+            ));
+        } else if !resolution.can_generate() {
+            blockers.insert(format!(
+                "Property Offset selector {} is {}: {}",
+                selection.name,
+                resolution.status,
+                resolution.reason.as_deref().unwrap_or("unresolved")
+            ));
+        }
+    }
+    if !blockers.is_empty() {
+        anyhow::bail!(
+            "Reviewed Build-Pinned SDK Authority cannot publish the requested Selected Offset Catalog:\n{}\nNo selected artifact was replaced.",
+            blockers
+                .into_iter()
+                .map(|blocker| format!("- {blocker}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    let mut items = BTreeMap::<String, SelectedCatalogItem>::new();
+    for (selection, resolution) in manifest.reflection.iter().zip(resolutions) {
+        let ReflectionSelector::ExactPath { path } = &selection.selector else {
+            unreachable!("semantic aliases were aggregated as pinned capability blockers")
+        };
+        insert_item(
+            &mut items,
+            SelectedCatalogItem::Alias {
+                name: selection.name.clone(),
+                value: HexU64(
+                    resolution
+                        .current_offset
+                        .context("resolved pinned Property Offset has no value")?,
+                ),
+                authority: SelectedAliasAuthority::ReviewedBuildPinned {
+                    binding: binding.clone(),
+                    capture_id: snapshot.provenance.capture_id.clone(),
+                    path: path.clone(),
+                    component_offsets: resolution
+                        .component_offsets
+                        .into_iter()
+                        .map(HexU32)
+                        .collect(),
+                },
+            },
+        )?;
+    }
+    let planned = items.keys().cloned().collect::<BTreeSet<_>>();
+    let layout = manifest.layout.project(&planned);
+    let items = layout.order_items(
+        &planned,
+        items.into_values().collect(),
+        SelectedCatalogItem::name,
+    )?;
+    let catalog = SelectedOffsetCatalog {
+        schema_version: SELECTED_PROVENANCE_SCHEMA_VERSION,
+        authority_model: snapshot.authority_model.clone(),
+        build: selected_build(snapshot),
+        capture_id: snapshot.provenance.capture_id.clone(),
+        request: RuntimeDiscoveryRequest::empty(),
+        availability: Vec::new(),
+        layout,
         items,
     };
     validate_catalog(&catalog)?;
@@ -557,7 +661,7 @@ fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyho
         .with_context(|| format!("{label} has no numeric schema_version"))?;
     if version != u64::from(expected) {
         anyhow::bail!(
-            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-10 SDK index and reviewed schema-6 manifest"
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-13 SDK index and reviewed schema-6 manifest"
         );
     }
     Ok(())
@@ -1001,6 +1105,32 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     if catalog.schema_version != SELECTED_PROVENANCE_SCHEMA_VERSION {
         anyhow::bail!("selected catalog schema version is invalid");
     }
+    let pinned_binding = match &catalog.authority_model {
+        SdkAuthorityModel::CurrentInvocationSemantic => None,
+        SdkAuthorityModel::ReviewedBuildPinned { binding } => {
+            crate::pinned_sdk::validate_index_authority_binding(
+                binding,
+                &SdkProvenance {
+                    build: BuildIdentity {
+                        game_version: catalog.build.game_version.clone(),
+                        module: crate::engine::ModuleIdentity {
+                            timestamp: catalog.build.timestamp.0,
+                            image_size: catalog.build.image_size.0,
+                        },
+                    },
+                    capture_id: catalog.capture_id.clone(),
+                },
+            )?;
+            if catalog.request != RuntimeDiscoveryRequest::empty()
+                || !catalog.availability.is_empty()
+            {
+                anyhow::bail!(
+                    "reviewed_build_pinned selected catalog contains a Runtime Discovery Request or target availability"
+                );
+            }
+            Some(binding)
+        }
+    };
     let planned = catalog
         .layout
         .groups
@@ -1041,6 +1171,11 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 target,
                 recipe,
             } => {
+                if pinned_binding.is_some() {
+                    anyhow::bail!(
+                        "reviewed_build_pinned selected catalog contains a semantic Runtime Path Recipe"
+                    );
+                }
                 let paths = published_discovery_paths(recipe);
                 let discoveries = paths.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
                 if name != recipe_name(*target)
@@ -1074,6 +1209,11 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                         deprecated,
                     },
             } => {
+                if pinned_binding.is_some() {
+                    anyhow::bail!(
+                        "reviewed_build_pinned selected catalog relabels a Property Offset as GObjects Reflection"
+                    );
+                }
                 let total = component_offsets
                     .iter()
                     .try_fold(0u64, |total, offset| total.checked_add(u64::from(offset.0)));
@@ -1092,8 +1232,47 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             SelectedCatalogItem::Alias {
                 authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
                 ..
-            } => {}
+            } => {
+                if pinned_binding.is_some() {
+                    anyhow::bail!(
+                        "reviewed_build_pinned selected catalog contains a Runtime Offset Alias"
+                    );
+                }
+            }
+            SelectedCatalogItem::Alias {
+                name,
+                value,
+                authority:
+                    SelectedAliasAuthority::ReviewedBuildPinned {
+                        binding,
+                        capture_id,
+                        path,
+                        component_offsets,
+                    },
+            } => {
+                let root_binding = pinned_binding.context(
+                    "semantic selected catalog contains reviewed-build-pinned provenance",
+                )?;
+                let total = component_offsets
+                    .iter()
+                    .try_fold(0u64, |total, offset| total.checked_add(u64::from(offset.0)));
+                if binding != root_binding
+                    || capture_id != &catalog.capture_id
+                    || path.is_empty()
+                    || path.len() != component_offsets.len()
+                    || total != Some(value.0)
+                {
+                    anyhow::bail!(
+                        "selected reviewed-build-pinned Property Offset {name} has inconsistent binding, capture, or exact selector provenance"
+                    );
+                }
+            }
             SelectedCatalogItem::Decoder { function } => {
+                if pinned_binding.is_some() {
+                    anyhow::bail!(
+                        "reviewed_build_pinned selected catalog contains a Bootstrap Semantic decoder"
+                    );
+                }
                 validate_generated_decoder_function(function)?;
                 if decoders.insert(function.input_role, function).is_some() {
                     anyhow::bail!("selected catalog contains a duplicate FName decoder role");
@@ -1101,12 +1280,14 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             }
         }
     }
-    for role in [
-        crate::offset_generator::FNameDecoderRole::Index,
-        crate::offset_generator::FNameDecoderRole::Number,
-    ] {
-        if !decoders.contains_key(&role) {
-            anyhow::bail!("selected catalog is missing the FName {role:?} decoder");
+    if pinned_binding.is_none() {
+        for role in [
+            crate::offset_generator::FNameDecoderRole::Index,
+            crate::offset_generator::FNameDecoderRole::Number,
+        ] {
+            if !decoders.contains_key(&role) {
+                anyhow::bail!("selected catalog is missing the FName {role:?} decoder");
+            }
         }
     }
     for availability in &catalog.availability {
@@ -1458,6 +1639,34 @@ fn alias_source_comment(authority: &SelectedAliasAuthority) -> String {
         } => {
             format!("Runtime semantic discovery: {target:?}/{discovery:?} recipe edge {edge_index}")
         }
+        SelectedAliasAuthority::ReviewedBuildPinned {
+            binding,
+            path,
+            component_offsets,
+            ..
+        } => {
+            let path = path
+                .iter()
+                .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let components = (component_offsets.len() > 1).then(|| {
+                format!(
+                    " [{}]",
+                    component_offsets
+                        .iter()
+                        .map(|offset| format!("0x{:X}", offset.0))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                )
+            });
+            format!(
+                "Reviewed build-pinned SDK authority: {} v{} {path}{}",
+                binding.definition_id,
+                binding.definition_version,
+                components.unwrap_or_default()
+            )
+        }
     }
 }
 
@@ -1625,33 +1834,40 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{stem}{suffix}"))
 }
 
-fn write_pair(
-    rust_path: &Path,
-    rust: &[u8],
-    provenance_path: &Path,
-    provenance: &[u8],
-) -> anyhow::Result<()> {
-    let old_rust = std::fs::read(rust_path).ok();
-    let old_provenance = std::fs::read(provenance_path).ok();
-    crate::sdk_snapshot::atomic_write(rust_path, rust)?;
-    if let Err(error) = crate::sdk_snapshot::atomic_write(provenance_path, provenance) {
-        let rollback = match old_rust {
-            Some(bytes) => crate::sdk_snapshot::atomic_write(rust_path, &bytes),
-            None => match std::fs::remove_file(rust_path) {
-                Ok(()) => Ok(()),
-                Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(remove) => Err(remove.into()),
-            },
-        };
-        if let Some(bytes) = old_provenance {
-            let _ = crate::sdk_snapshot::atomic_write(provenance_path, &bytes);
+fn write_bundle(artifacts: &[(&Path, &[u8])]) -> anyhow::Result<()> {
+    let previous = artifacts
+        .iter()
+        .map(|(path, _)| std::fs::read(path).ok())
+        .collect::<Vec<_>>();
+    for (written, (path, bytes)) in artifacts.iter().enumerate() {
+        if let Err(error) = crate::sdk_snapshot::atomic_write(path, bytes) {
+            let mut rollback_errors = Vec::new();
+            for index in (0..written).rev() {
+                let rollback = match &previous[index] {
+                    Some(contents) => {
+                        crate::sdk_snapshot::atomic_write(artifacts[index].0, contents)
+                    }
+                    None => match std::fs::remove_file(artifacts[index].0) {
+                        Ok(()) => Ok(()),
+                        Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(remove) => Err(remove.into()),
+                    },
+                };
+                if let Err(rollback) = rollback {
+                    rollback_errors.push(format!(
+                        "restore {}: {rollback:#}",
+                        artifacts[index].0.display()
+                    ));
+                }
+            }
+            if rollback_errors.is_empty() {
+                return Err(error).context("selected artifact bundle rolled back cleanly");
+            }
+            return Err(error).context(format!(
+                "selected artifact bundle rollback was incomplete: {}",
+                rollback_errors.join("; ")
+            ));
         }
-        return match rollback {
-            Ok(()) => Err(error).context("selected artifact pair rolled back cleanly"),
-            Err(rollback) => Err(error).context(format!(
-                "selected artifact promotion failed and Rust rollback also failed: {rollback:#}"
-            )),
-        };
     }
     Ok(())
 }
@@ -1659,7 +1875,10 @@ fn write_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offset_generator::SelectionManifest;
+    use crate::offset_generator::{
+        ReflectionSelection, ReflectionSelector, RuntimeInvariantId, SelectionManifest,
+        SemanticAliasSelector, TypePredicate,
+    };
     use crate::runtime_selection::{RuntimeCompatibilityOptions, RuntimeTargetOutcomeRecord};
     use crate::sdk_snapshot::{
         AggregateIdentity, AggregateKind, BoundaryKind, CandidateAccounting, DiscoveryOutcome,
@@ -1706,6 +1925,7 @@ mod tests {
         };
         let property = SdkProperty {
             name: "CurrentLevel".into(),
+            property_class: "ObjectProperty".into(),
             cpp_type: "ULevel*".into(),
             offset: 0x30,
             element_size: 8,
@@ -1737,6 +1957,7 @@ mod tests {
         };
         let mut snapshot = SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
+            authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
             packages: BTreeMap::from([(
@@ -1793,6 +2014,37 @@ mod tests {
         }
     }
 
+    fn pinned_fixture() -> (SdkSnapshot, SelectionManifest) {
+        let (mut snapshot, mut manifest) = fixture();
+        let binding = crate::pinned_sdk::reviewed_index_authority_binding();
+        snapshot.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
+            binding: binding.clone(),
+        };
+        snapshot.provenance.build.game_version = "build-pinned-6A59CC87".into();
+        snapshot.provenance.build.module.timestamp = binding.module.timestamp;
+        snapshot.provenance.build.module.image_size = binding.module.image_size;
+        snapshot.bootstrap_discoveries.clear();
+        snapshot.runtime_discoveries.clear();
+        snapshot.runtime_request = RuntimeDiscoveryRequest::empty();
+        snapshot.runtime_target_outcomes.clear();
+        manifest.runtime_targets.clear();
+        manifest.compatibility = RuntimeCompatibilityOptions::default();
+        manifest.reflection = vec![ReflectionSelection {
+            name: "WORLD_LEVEL".into(),
+            selector: ReflectionSelector::ExactPath {
+                path: vec![SdkSelector {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "World".into(),
+                    property: "CurrentLevel".into(),
+                }],
+            },
+        }];
+        complete_layout(&mut manifest);
+        snapshot.verify().unwrap();
+        (snapshot, manifest)
+    }
+
     #[test]
     fn actor_list_publishes_separate_property_runtime_aliases_and_typed_recipe() {
         let (snapshot, manifest) = fixture();
@@ -1814,6 +2066,8 @@ mod tests {
         assert!(json_text.contains("\"0x20\""));
         assert!(json_text.contains("\"0x20000000\""));
         assert!(json_text.contains("\"source\": \"gobjects_reflection\""));
+        assert!(json_text.contains("\"kind\": \"current_invocation_semantic\""));
+        assert!(!json_text.contains("reviewed_build_pinned"));
         assert!(!json_text.contains("\"component_offsets\": [\n          48"));
         assert!(
             serde_json::from_str::<SelectedOffsetCatalog>(&json_text.replacen("\"0x30\"", "48", 1))
@@ -1860,6 +2114,248 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pinned_exact_property_publishes_distinct_binding_and_preserves_manifest_entries() {
+        let (snapshot, manifest) = pinned_fixture();
+        let original_layout = manifest.layout.clone();
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        assert!(matches!(
+            catalog.authority_model,
+            SdkAuthorityModel::ReviewedBuildPinned { .. }
+        ));
+        assert!(catalog.request.is_empty());
+        assert!(catalog.availability.is_empty());
+        assert_eq!(catalog.items.len(), 1);
+        assert!(matches!(
+            &catalog.items[0],
+            SelectedCatalogItem::Alias {
+                name,
+                value: HexU64(0x30),
+                authority: SelectedAliasAuthority::ReviewedBuildPinned {
+                    capture_id,
+                    path,
+                    component_offsets,
+                    ..
+                },
+            } if name == "WORLD_LEVEL"
+                && capture_id == &snapshot.provenance.capture_id
+                && path.len() == 1
+                && component_offsets == &[HexU32(0x30)]
+        ));
+        assert!(
+            catalog
+                .layout
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .all(|item| item == "WORLD_LEVEL")
+        );
+        assert_eq!(manifest.layout, original_layout);
+        assert!(
+            manifest
+                .layout
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .any(|item| item == crate::selected_layout::DECRYPT_NAME_INDEX)
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "selected-pinned-exact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rust_path = root.join("selected.rs");
+        let (provenance_path, report_path) =
+            generate_artifacts(&snapshot, &manifest, &rust_path).unwrap();
+        assert_eq!(load_provenance(&provenance_path).unwrap(), catalog);
+        let provenance_json = std::fs::read_to_string(&provenance_path).unwrap();
+        assert!(provenance_json.contains("\"kind\": \"reviewed_build_pinned\""));
+        assert!(provenance_json.contains("\"authority\": \"reviewed_build_pinned\""));
+        assert!(provenance_json.contains("\"definition_id\""));
+        assert!(provenance_json.contains("\"section_name\": \".text\""));
+        assert!(provenance_json.contains(&format!(
+            "\"capture_id\": \"{}\"",
+            snapshot.provenance.capture_id.as_str()
+        )));
+        for forbidden in [
+            "gobjects_reflection",
+            "bootstrap_discovery",
+            "runtime_discovery",
+            "runtime_offset_alias",
+        ] {
+            assert!(!provenance_json.contains(forbidden), "{provenance_json}");
+        }
+        let report = load_discovery_report(&report_path).unwrap();
+        assert!(report.request.is_empty());
+        assert!(report.target_outcomes.is_empty());
+        let rust = std::fs::read_to_string(&rust_path).unwrap();
+        assert!(rust.contains("pub const WORLD_LEVEL: u64 = 0x30;"));
+        assert!(rust.contains("Reviewed build-pinned SDK authority"));
+        assert!(!rust.contains("pub fn DecryptName"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_mixed_selection_aggregates_blockers_and_replaces_no_artifact() {
+        let (snapshot, mut manifest) = pinned_fixture();
+        manifest.runtime_targets.extend([
+            RuntimeDiscoveryTargetId::ActorList,
+            RuntimeDiscoveryTargetId::CameraManager,
+        ]);
+        manifest.compatibility.local_player_alias = true;
+        manifest.reflection.extend([
+            ReflectionSelection {
+                name: "LIVE_WORLD".into(),
+                selector: ReflectionSelector::SemanticAlias {
+                    selector: SemanticAliasSelector {
+                        owner: AggregateIdentity {
+                            package: "Engine".into(),
+                            owner_kind: AggregateKind::Class,
+                            owner: "World".into(),
+                        },
+                        reflected_type: TypePredicate::CppType {
+                            exact: "ULevel*".into(),
+                        },
+                        size: Some(8),
+                        required_flags: 0,
+                        neighborhood: Vec::new(),
+                        runtime_validator: RuntimeInvariantId::WorldOwnership,
+                    },
+                },
+            },
+            ReflectionSelection {
+                name: "MISSING_VALUE".into(),
+                selector: ReflectionSelector::ExactPath {
+                    path: vec![SdkSelector {
+                        package: "Engine".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "World".into(),
+                        property: "DoesNotExist".into(),
+                    }],
+                },
+            },
+        ]);
+        manifest.reconcile_layout().unwrap();
+
+        let root = std::env::temp_dir().join(format!(
+            "selected-pinned-blockers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rust_path = root.join("selected.rs");
+        let provenance_path = provenance_path_for(&rust_path);
+        let report_path = report_path_for(&rust_path);
+        for (path, contents) in [
+            (&rust_path, b"old rust".as_slice()),
+            (&provenance_path, b"old provenance".as_slice()),
+            (&report_path, b"old report".as_slice()),
+        ] {
+            std::fs::write(path, contents).unwrap();
+        }
+
+        let error = generate_artifacts(&snapshot, &manifest, &rust_path)
+            .expect_err("mixed pinned selection must fail closed");
+        let message = format!("{error:#}");
+        for expected in [
+            "Actor List",
+            "Camera Manager",
+            "LOCAL_PLAYER",
+            "LIVE_WORLD",
+            "MISSING_VALUE",
+            "No selected artifact was replaced",
+        ] {
+            assert!(message.contains(expected), "missing {expected}: {message}");
+        }
+        assert_eq!(std::fs::read(&rust_path).unwrap(), b"old rust");
+        assert_eq!(std::fs::read(&provenance_path).unwrap(), b"old provenance");
+        assert_eq!(std::fs::read(&report_path).unwrap(), b"old report");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_exact_resolver_fails_closed_for_missing_ambiguous_drifted_and_invalid_layouts() {
+        let (snapshot, manifest) = pinned_fixture();
+
+        let mut missing_owner = manifest.clone();
+        let ReflectionSelector::ExactPath { path } = &mut missing_owner.reflection[0].selector
+        else {
+            unreachable!()
+        };
+        path[0].owner = "MissingWorld".into();
+        let error = resolve_catalog(&snapshot, &missing_owner)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing"), "{error}");
+        assert!(error.contains("MissingWorld"), "{error}");
+
+        let mut missing_member = manifest.clone();
+        let ReflectionSelector::ExactPath { path } = &mut missing_member.reflection[0].selector
+        else {
+            unreachable!()
+        };
+        path[0].property = "MissingLevel".into();
+        let error = resolve_catalog(&snapshot, &missing_member)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("MissingLevel"), "{error}");
+
+        let mut ambiguous = snapshot.clone();
+        let world = ambiguous
+            .packages
+            .get_mut("Engine")
+            .unwrap()
+            .classes
+            .iter_mut()
+            .find(|aggregate| aggregate.name == "World")
+            .unwrap();
+        world.properties.push(world.properties[0].clone());
+        let error = resolve_catalog(&ambiguous, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("2 declarations"), "{error}");
+
+        let mut drifted_path = manifest.clone();
+        let ReflectionSelector::ExactPath { path } = &mut drifted_path.reflection[0].selector
+        else {
+            unreachable!()
+        };
+        path.push(SdkSelector {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Class,
+            owner: "Level".into(),
+            property: "Anything".into(),
+        });
+        let error = resolve_catalog(&snapshot, &drifted_path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be composed"), "{error}");
+
+        let mut invalid_layout = snapshot;
+        let world = invalid_layout
+            .packages
+            .get_mut("Engine")
+            .unwrap()
+            .classes
+            .iter_mut()
+            .find(|aggregate| aggregate.name == "World")
+            .unwrap();
+        world.properties[0].offset = world.size - 4;
+        let error = resolve_catalog(&invalid_layout, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("beyond exact owner size"), "{error}");
     }
 
     #[test]
@@ -1937,6 +2433,7 @@ mod tests {
         let typed_property =
             |name: &str, cpp_type: &str, offset, boundary, target: &str| SdkProperty {
                 name: name.into(),
+                property_class: "FixtureProperty".into(),
                 cpp_type: cpp_type.into(),
                 offset,
                 element_size: 8,
@@ -2137,6 +2634,7 @@ mod tests {
                 alignment: 8,
                 properties: vec![SdkProperty {
                     name: "_f354dd8dab".into(),
+                    property_class: "EncryptedObjectProperty".into(),
                     cpp_type: "TEncryptedObjectPtr<APawn>".into(),
                     offset: 0x4C8,
                     element_size: 16,
@@ -2246,6 +2744,7 @@ mod tests {
         };
         let root_property = SdkProperty {
             name: "RootComponent".into(),
+            property_class: "ObjectProperty".into(),
             cpp_type: "USceneComponent*".into(),
             offset: 0x50,
             element_size: 8,
@@ -2441,6 +2940,35 @@ mod tests {
         assert!(generate_artifacts(&snapshot, &manifest, &rust_path).is_err());
         assert_eq!(std::fs::read(&rust_path).unwrap(), b"old selected rust\n");
         assert!(provenance_path.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selected_bundle_rolls_back_rust_and_provenance_when_report_promotion_fails() {
+        let (snapshot, manifest) = fixture();
+        let root = std::env::temp_dir().join(format!(
+            "selected_report_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rust_path = root.join("selected.rs");
+        let provenance_path = provenance_path_for(&rust_path);
+        let report_path = report_path_for(&rust_path);
+        std::fs::write(&rust_path, b"old selected rust\n").unwrap();
+        std::fs::write(&provenance_path, b"old selected provenance\n").unwrap();
+        std::fs::create_dir_all(&report_path).unwrap();
+
+        assert!(generate_artifacts(&snapshot, &manifest, &rust_path).is_err());
+        assert_eq!(std::fs::read(&rust_path).unwrap(), b"old selected rust\n");
+        assert_eq!(
+            std::fs::read(&provenance_path).unwrap(),
+            b"old selected provenance\n"
+        );
+        assert!(report_path.is_dir());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -100,6 +100,7 @@ where
     request: CaptureRequest,
     game_version: String,
     tuning: MemoryTuning,
+    safety: crate::capture_profile::CaptureSafetyPolicy,
 }
 
 impl<'a, M> LiveCapture<'a, M>
@@ -123,6 +124,7 @@ where
             request,
             game_version,
             tuning,
+            safety: crate::capture_profile::CaptureSafetyPolicy::current(),
         }
     }
 
@@ -157,6 +159,7 @@ where
             self.module_base,
             pre_gnames,
             self.tuning,
+            self.safety,
         )?;
         let keyed_arguments = crate::bootstrap_discovery::keyed_xe_arguments_for_discovery(
             self.memory,
@@ -180,9 +183,11 @@ where
             completed_gnames,
             tuple,
             self.tuning,
+            self.safety,
         )?;
         let completed = complete_reflection_layout_stage(
             self.memory,
+            self.module_base,
             self.module,
             &decoded_catalog,
             completed_gobjects,
@@ -342,11 +347,20 @@ fn bootstrap_debug_candidates(
     });
     let (steps, accepted, rejection_predicates) = match (raw_array, raw_count) {
         (Ok(raw_array), Some(raw_count)) => {
-            let decoded_array = decrypt.decrypt_ptr_with_key_slot(
-                u64::from(gobjects_recipe.array_xe_key),
-                raw_array,
-                gobjects_recipe.array_xe_secondary,
-            );
+            let decoded_array = gobjects_recipe.array_pointer.decode(decrypt, raw_array);
+            let selected_recipe = match gobjects_recipe.array_pointer {
+                crate::engine::PointerDecoding::Raw => RuntimePointerRecipe::Raw,
+                crate::engine::PointerDecoding::Xe { .. } => {
+                    RuntimePointerRecipe::CurrentInvocationXe
+                }
+            };
+            let xe_decoded_values = matches!(
+                gobjects_recipe.array_pointer,
+                crate::engine::PointerDecoding::Xe { .. }
+            )
+            .then_some(decoded_array)
+            .into_iter()
+            .collect();
             (
                 vec![
                     DiscoveryDebugPointerStep {
@@ -354,8 +368,8 @@ fn bootstrap_debug_candidates(
                         member_offset: None,
                         raw_values: vec![raw_array],
                         raw_decoded_values: vec![raw_array],
-                        xe_decoded_values: vec![decoded_array],
-                        selected_recipe: Some(RuntimePointerRecipe::CurrentInvocationXe),
+                        xe_decoded_values,
+                        selected_recipe: Some(selected_recipe),
                         selected_values: vec![decoded_array],
                     },
                     DiscoveryDebugPointerStep {
@@ -2591,6 +2605,9 @@ mod tests {
                     index_path: Some(stage_index),
                 },
                 Some(&result.capture.registries),
+                &crate::canonical_names::ValidatedCanonicalCatalog::empty_for(
+                    &result.capture.snapshot,
+                ),
             )
             .unwrap();
         crate::managed_publication::promote_sdk(stage, &destination, false).unwrap();

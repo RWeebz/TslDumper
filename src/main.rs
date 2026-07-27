@@ -1,5 +1,6 @@
 mod bootstrap;
 mod bootstrap_discovery;
+mod canonical_names;
 mod capture_profile;
 mod decrypt;
 mod driver;
@@ -63,7 +64,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Generate the exact-build pinned SDK/dumps, or opt into semantic discovery
+    /// Generate the exact-build pinned SDK/index/dumps, or opt into semantic discovery
     Run(LiveArgs),
     /// Generate the SDK, optionally including a machine-readable index
     #[command(name = "sdk-dump")]
@@ -74,7 +75,7 @@ enum Commands {
     /// Initialize or inspect the closed Pattern Catalog input
     #[command(name = "pattern-catalog")]
     PatternCatalog(PatternCatalogArgs),
-    /// Curate exact SDK-visible offsets in the full-screen browser
+    /// Browse schema-13 semantic or pinned SDK indexes and curate allowed offsets
     #[command(name = "offset-generator")]
     OffsetGenerator(OffsetGeneratorArgs),
 }
@@ -189,7 +190,7 @@ struct PatternCatalogInitArgs {
 
 #[derive(Args, Debug, Clone)]
 struct OffsetGeneratorArgs {
-    /// Existing machine-readable SDK index
+    /// Existing schema-13 SDK index (pinned indexes require a sibling canonical overlay)
     #[arg(long, default_value = "output/sdk-index.json")]
     index: PathBuf,
     /// Rolling offset selection manifest
@@ -198,7 +199,7 @@ struct OffsetGeneratorArgs {
     /// Generated standalone Rust constants file
     #[arg(long, default_value = "output/selected-offsets.rs")]
     output: PathBuf,
-    /// Generate immediately from exact semantic selectors without opening the TUI
+    /// Generate immediately from selectors supported by the index authority
     #[arg(long)]
     generate: bool,
 }
@@ -393,13 +394,11 @@ fn run_build_pinned(args: LiveArgs) -> anyhow::Result<()> {
     .context("attach the build-pinned SDK capture phase")?;
     let pe_image = PeDumper::new(&attached.memory, attached.module_base)
         .capture_image()
-        .context("capture the complete reconstructed image for pinned identity verification")?;
+        .context("capture the reconstructed image for pinned code identity verification")?;
     let captured_module = bootstrap::captured_module_from_image(&pe_image)
         .context("parse the identity-gated pinned module image")?;
-    let description = pinned_sdk::CapturedModuleDescription {
-        module: &captured_module,
-        image_sha256: sha256::digest(&pe_image),
-    };
+    let description = pinned_sdk::CapturedModuleDescription::from_module(&captured_module)
+        .context("fingerprint the reviewed pinned .text section")?;
     let result = pinned_sdk::capture_live(
         &attached.memory,
         attached.module_base,
@@ -616,6 +615,9 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
     let selections = workspace_write_path(&args.selections)?;
     let output = workspace_write_path(&args.output)?;
     let index = SdkSnapshot::load(&args.index)?;
+    let presentation =
+        canonical_names::CanonicalDisplayProjection::load_for_index(&args.index, &index)
+            .context("load the authority-bound canonical display projection")?;
     if args.generate {
         let manifest = offset_generator::load_or_new_manifest(&selections)?;
         let (provenance_path, report_path) =
@@ -637,8 +639,9 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
         );
     }
     let review = offset_generator::load_or_new_manifest_for_review(&selections)?;
-    tui::run(
+    tui::run_with_presentation(
         index,
+        presentation,
         review.manifest,
         selections,
         output,
@@ -690,6 +693,8 @@ fn capture_and_emit_with_decision<F>(
 where
     F: FnOnce(&SdkSnapshot) -> anyhow::Result<DetachedRuntimeDecision>,
 {
+    let canonical_catalog = canonical_names::ValidatedCanonicalCatalog::load_reviewed()
+        .context("load the required Canonical Name Catalog before SDK capture")?;
     let pattern_catalog = pattern_catalog::ValidatedPatternCatalog::load(pattern_catalog_path)
         .with_context(|| {
             format!(
@@ -702,6 +707,14 @@ where
         .context("require complete Pattern Catalog coverage before attachment")?;
     std::fs::create_dir_all(output)
         .with_context(|| format!("create SDK output directory {}", output.display()))?;
+    let direct_sdk_staging = matches!(publication, CapturePublication::Direct)
+        .then(|| managed_publication::StagingDirectory::create(output))
+        .transpose()?;
+    let sdk_output = direct_sdk_staging.as_ref().map_or_else(
+        || output.to_path_buf(),
+        |staging| staging.path().to_path_buf(),
+    );
+    let sdk_index = sdk_output.join("sdk-index.json");
     let tuning = MemoryTuning::default();
     tuning.validate()?;
     let runtime_sampling = capture_profile::RuntimeSampling {
@@ -758,21 +771,22 @@ where
         require_dumpable_snapshot(&result.capture.snapshot, &result.summary)?;
 
         if args.dump_pe {
-            let path = output.join("TslGame_dump.exe");
+            let path = sdk_output.join("TslGame_dump.exe");
             PeDumper::new(&attached.memory, module_base)
                 .dump_to_file(&path)
                 .with_context(|| format!("write optional PE dump {}", path.display()))?;
         }
         result.capture.snapshot.emit_with_registries(
             RequestedOutputs {
-                cpp_directory: Some(output.to_path_buf()),
-                index_path: Some(index_path.to_path_buf()),
+                cpp_directory: Some(sdk_output.clone()),
+                index_path: Some(sdk_index.clone()),
             },
             Some(&result.capture.registries),
+            &canonical_catalog,
         )?;
         tracing::info!(
             pid = attached.pid,
-            output = %output.display(),
+            output = %sdk_output.display(),
             "SDK and detached JSON emitted; closing the first attachment before runtime discovery"
         );
         Ok((
@@ -787,7 +801,20 @@ where
         preserve_capture_failure(sdk_phase, failure_output, CapturePhase::SdkCapture)?;
 
     let runtime_input_index = match publication {
-        CapturePublication::Direct => index_path.to_path_buf(),
+        CapturePublication::Direct => {
+            managed_publication::promote_sdk(&sdk_output, output, args.dump_pe)
+                .context("transactionally publish the raw SDK, canonical companion, and overlay")?;
+            let published_index = output.join("sdk-index.json");
+            if index_path != published_index {
+                std::fs::copy(&published_index, index_path).with_context(|| {
+                    format!(
+                        "copy the detached SDK index to requested compatibility path {}",
+                        index_path.display()
+                    )
+                })?;
+            }
+            published_index
+        }
         CapturePublication::Staged { destination } => {
             managed_publication::promote_sdk(output, destination, args.dump_pe)
                 .context("publish the verified SDK phase from staging")?;
@@ -1194,6 +1221,18 @@ mod tests {
                 "offset-generator"
             ]
         );
+    }
+
+    #[test]
+    fn offset_generator_help_explains_schema_thirteen_pinned_companion_and_authority_gate() {
+        let mut command = Cli::command();
+        let offset_generator = command
+            .find_subcommand_mut("offset-generator")
+            .expect("offset-generator command");
+        let help = offset_generator.render_long_help().to_string();
+        assert!(help.contains("schema-13 semantic or pinned SDK indexes"));
+        assert!(help.contains("pinned indexes require a sibling canonical overlay"));
+        assert!(help.contains("selectors supported by the index authority"));
     }
 
     #[test]

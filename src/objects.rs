@@ -5,6 +5,7 @@ use anyhow::Context;
 pub struct GObjects {
     array: u64,
     count: i32,
+    safety: crate::capture_profile::CaptureSafetyPolicy,
     complete_walks: std::sync::atomic::AtomicU8,
 }
 
@@ -37,6 +38,8 @@ pub enum ObjectWalkStatus {
     TransportFailed,
     ReadFailed,
     DecodeFailed,
+    ItemDecodeFailed,
+    SlotUnstable,
     Accepted,
 }
 
@@ -53,6 +56,7 @@ pub struct ObjectSnapshot {
     pub objects: Vec<ObjectInfo>,
     pub entries: Vec<ObjectWalkEntry>,
     by_address: std::collections::HashMap<u64, usize>,
+    max_link_walk_nodes: usize,
 }
 
 impl ObjectSnapshot {
@@ -70,7 +74,17 @@ impl ObjectSnapshot {
         Self::from_entries(entries)
     }
 
-    pub fn from_entries(mut entries: Vec<ObjectWalkEntry>) -> Self {
+    pub fn from_entries(entries: Vec<ObjectWalkEntry>) -> Self {
+        Self::from_entries_with_policy(
+            entries,
+            crate::capture_profile::CaptureSafetyPolicy::current(),
+        )
+    }
+
+    fn from_entries_with_policy(
+        mut entries: Vec<ObjectWalkEntry>,
+        safety: crate::capture_profile::CaptureSafetyPolicy,
+    ) -> Self {
         entries.sort_by_key(|entry| entry.slot);
         let objects = entries
             .iter()
@@ -85,6 +99,7 @@ impl ObjectSnapshot {
             objects,
             entries,
             by_address,
+            max_link_walk_nodes: safety.max_link_walk_nodes,
         }
     }
 
@@ -94,6 +109,10 @@ impl ObjectSnapshot {
             .and_then(|index| self.objects.get(*index))
     }
 
+    pub(crate) fn max_link_walk_nodes(&self) -> usize {
+        self.max_link_walk_nodes
+    }
+
     pub fn class_name(&self, object: &ObjectInfo) -> Option<&str> {
         self.get(object.class_ptr).map(|class| class.name.as_str())
     }
@@ -101,7 +120,7 @@ impl ObjectSnapshot {
     pub fn full_name(&self, object: &ObjectInfo) -> String {
         let mut names = vec![object.name.clone()];
         let mut outer = object.outer_ptr;
-        for _ in 0..128 {
+        for _ in 0..self.max_link_walk_nodes {
             let Some(info) = self.get(outer) else {
                 break;
             };
@@ -118,7 +137,7 @@ impl ObjectSnapshot {
     pub fn package_name(&self, object: &ObjectInfo) -> String {
         let mut package = object.name.as_str();
         let mut outer = object.outer_ptr;
-        for _ in 0..128 {
+        for _ in 0..self.max_link_walk_nodes {
             let Some(info) = self.get(outer) else {
                 break;
             };
@@ -136,10 +155,24 @@ impl ObjectSnapshot {
 }
 
 impl GObjects {
+    #[cfg(test)]
     pub fn new(array: u64, count: i32) -> Self {
+        Self::new_with_policy(
+            array,
+            count,
+            crate::capture_profile::CaptureSafetyPolicy::current(),
+        )
+    }
+
+    fn new_with_policy(
+        array: u64,
+        count: i32,
+        safety: crate::capture_profile::CaptureSafetyPolicy,
+    ) -> Self {
         Self {
             array,
             count,
+            safety,
             complete_walks: std::sync::atomic::AtomicU8::new(0),
         }
     }
@@ -154,25 +187,22 @@ impl GObjects {
     pub(crate) fn sample_item_pointers(
         &self,
         memory: &impl MemoryReader,
-        item_stride: u64,
-        object_offset: u64,
+        decrypt: &impl PointerDecrypt,
+        item: &crate::engine::GObjectsItemLayout,
         limit: usize,
     ) -> Vec<(i32, u64)> {
-        if item_stride < 8
-            || object_offset
-                .checked_add(8)
-                .is_none_or(|end| end > item_stride)
-        {
+        if item.validate().is_err() {
             return Vec::new();
         }
         let count = usize::try_from(self.count.max(0)).unwrap_or(0).min(limit);
         (0..count)
             .filter_map(|slot| {
                 let address = (slot as u64)
-                    .checked_mul(item_stride)
+                    .checked_mul(item.stride)
                     .and_then(|offset| self.array.checked_add(offset))
-                    .and_then(|address| address.checked_add(object_offset))?;
-                let pointer = memory.read_u64(address).ok()?;
+                    .and_then(|address| address.checked_add(item.object_pointer_offset))?;
+                let raw = memory.read_u64(address).ok()?;
+                let pointer = item.object_pointer.decode(decrypt, raw);
                 is_valid_heap_address(pointer).then_some((slot as i32, pointer))
             })
             .collect()
@@ -183,26 +213,21 @@ impl GObjects {
     pub(crate) fn slot_contains_pointer(
         &self,
         memory: &impl MemoryReader,
-        item_stride: u64,
-        object_offset: u64,
+        decrypt: &impl PointerDecrypt,
+        item: &crate::engine::GObjectsItemLayout,
         slot: i32,
         pointer: u64,
     ) -> bool {
-        if slot < 0
-            || slot >= self.count
-            || item_stride < 8
-            || object_offset
-                .checked_add(8)
-                .is_none_or(|end| end > item_stride)
-        {
+        if slot < 0 || slot >= self.count || item.validate().is_err() {
             return false;
         }
         u64::try_from(slot)
             .ok()
-            .and_then(|slot| slot.checked_mul(item_stride))
+            .and_then(|slot| slot.checked_mul(item.stride))
             .and_then(|offset| self.array.checked_add(offset))
-            .and_then(|address| address.checked_add(object_offset))
+            .and_then(|address| address.checked_add(item.object_pointer_offset))
             .and_then(|address| memory.read_u64(address).ok())
+            .map(|raw| item.object_pointer.decode(decrypt, raw))
             == Some(pointer)
     }
 
@@ -212,7 +237,9 @@ impl GObjects {
     pub(crate) fn object_pointer_slot(
         &self,
         memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
         pointer: u64,
+        item: &crate::engine::GObjectsItemLayout,
         layout: &crate::engine::Ue4Layout,
     ) -> anyhow::Result<i32> {
         if !is_valid_heap_address(pointer) {
@@ -233,13 +260,14 @@ impl GObjects {
         }
         let item_pointer_address = u64::try_from(slot)
             .ok()
-            .and_then(|slot| slot.checked_mul(layout.fuobject_item_size))
+            .and_then(|slot| slot.checked_mul(item.stride))
             .and_then(|offset| self.array.checked_add(offset))
-            .and_then(|address| address.checked_add(layout.fuobject_item_object))
+            .and_then(|address| address.checked_add(item.object_pointer_offset))
             .context("GObjects item pointer address overflow")?;
-        let observed = memory
+        let observed_raw = memory
             .read_u64(item_pointer_address)
             .with_context(|| format!("read GObjects slot {slot} for UObject 0x{pointer:016X}"))?;
+        let observed = item.object_pointer.decode(decrypt, observed_raw);
         if observed != pointer {
             anyhow::bail!(
                 "UObject 0x{pointer:016X} decoded slot {slot}, but that slot contains 0x{observed:016X}"
@@ -415,14 +443,17 @@ impl GObjects {
         array_rva: u32,
         _layout: &crate::engine::Ue4Layout,
     ) -> anyhow::Result<Self> {
-        Self::initialize_with_array_key(
+        Self::initialize_with_array_pointer(
             memory,
             decrypt,
             module_base,
             count_rva,
             array_rva,
-            None,
-            false,
+            crate::engine::PointerDecoding::Xe {
+                key: None,
+                secondary: false,
+            },
+            crate::capture_profile::CaptureSafetyPolicy::current(),
         )
     }
 
@@ -432,63 +463,81 @@ impl GObjects {
         module_base: u64,
         definition: &crate::bootstrap_discovery::DiscoveredGObjects,
     ) -> anyhow::Result<Self> {
+        Self::initialize_from_discovery_with_policy(
+            memory,
+            decrypt,
+            module_base,
+            definition,
+            crate::capture_profile::CaptureSafetyPolicy::current(),
+        )
+    }
+
+    pub fn initialize_from_discovery_with_policy(
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        module_base: u64,
+        definition: &crate::bootstrap_discovery::DiscoveredGObjects,
+        safety: crate::capture_profile::CaptureSafetyPolicy,
+    ) -> anyhow::Result<Self> {
         let array_rva = definition.array_storage_rva;
         let count_rva = i64::from(array_rva)
             .checked_add(i64::from(definition.count_delta))
             .and_then(|value| u32::try_from(value).ok())
             .context("derive GObjects count RVA from the resolved array root")?;
-        Self::initialize_with_array_key(
+        Self::initialize_with_array_pointer(
             memory,
             decrypt,
             module_base,
             count_rva,
             array_rva,
-            Some(definition.array_xe_key),
-            definition.array_xe_secondary,
+            definition.array_pointer,
+            safety,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn initialize_with_array_key(
+    fn initialize_with_array_pointer(
         memory: &impl MemoryReader,
         decrypt: &impl PointerDecrypt,
         module_base: u64,
         count_rva: u32,
         array_rva: u32,
-        array_xe_key: Option<u32>,
-        array_xe_secondary: bool,
+        array_pointer: crate::engine::PointerDecoding,
+        safety: crate::capture_profile::CaptureSafetyPolicy,
     ) -> anyhow::Result<Self> {
         let count = memory.read_i32(module_base + count_rva as u64)?;
-        if count <= 0 || count > 1_000_000 {
-            return Err(anyhow::anyhow!("invalid GObjects count: {count}"));
-        }
+        let count_u32 =
+            u32::try_from(count).context("GObjects count is negative or exceeds u32")?;
+        safety.validate_object_count(count_u32)?;
         let encrypted_array = memory.read_u64(module_base + array_rva as u64)?;
-        let array = array_xe_key
-            .map(|key| {
-                decrypt.decrypt_ptr_with_key_slot(key as u64, encrypted_array, array_xe_secondary)
-            })
-            .unwrap_or_else(|| decrypt.decrypt_ptr(encrypted_array));
+        let array = array_pointer.decode(decrypt, encrypted_array);
         if !is_valid_heap_address(array) {
             return Err(anyhow::anyhow!(
                 "invalid GObjects array pointer: 0x{array:016X}"
             ));
         }
-        Ok(Self::new(array, count))
+        Ok(Self::new_with_policy(array, count, safety))
     }
 
     #[cfg(test)]
     pub fn object_ptr(
         &self,
         memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
         index: i32,
-        layout: &crate::engine::Ue4Layout,
+        item: &crate::engine::GObjectsItemLayout,
     ) -> anyhow::Result<u64> {
         if index < 0 || index >= self.count {
             return Err(anyhow::anyhow!("GObjects index out of range: {index}"));
         }
-        memory.read_u64(
-            self.array + index as u64 * layout.fuobject_item_size + layout.fuobject_item_object,
-        )
+        let address = u64::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_mul(item.stride))
+            .and_then(|offset| self.array.checked_add(offset))
+            .and_then(|address| address.checked_add(item.object_pointer_offset))
+            .context("GObjects item pointer address overflow")?;
+        let raw = memory.read_u64(address)?;
+        Ok(item.object_pointer.decode(decrypt, raw))
     }
 
     #[cfg(test)]
@@ -598,12 +647,14 @@ impl GObjects {
         memory: &impl MemoryReader,
         decrypt: &impl PointerDecrypt,
         names: &crate::names::GNames,
+        item: &crate::engine::GObjectsItemLayout,
         layout: &crate::engine::Ue4Layout,
     ) -> anyhow::Result<ObjectSnapshot> {
         self.snapshot_windowed(
             memory,
             decrypt,
             names,
+            item,
             layout,
             crate::memory::DEFAULT_WALK_BATCH_SLOTS,
         )
@@ -614,15 +665,18 @@ impl GObjects {
         memory: &impl MemoryReader,
         decrypt: &impl PointerDecrypt,
         names: &crate::names::GNames,
+        item: &crate::engine::GObjectsItemLayout,
         layout: &crate::engine::Ue4Layout,
         walk_batch_slots: usize,
     ) -> anyhow::Result<ObjectSnapshot> {
         use crate::memory::CapturedRanges;
         use rayon::prelude::*;
 
-        if walk_batch_slots == 0 {
-            anyhow::bail!("GObjects walk batch slots cannot be zero");
-        }
+        self.safety.validate_walk_batch(walk_batch_slots)?;
+        self.safety
+            .validate_object_count(u32::try_from(self.count).context("invalid GObjects count")?)?;
+        item.validate()
+            .context("validate GObjects item layout before the complete walk")?;
         if self.complete_walk_count() != 0 {
             anyhow::bail!("GObjects has already been walked for this SDK Dump invocation");
         }
@@ -641,17 +695,29 @@ impl GObjects {
             "gobjects_slots",
             count as u64,
         );
-        let object_read_size = layout
-            .uobject_size
-            .max(layout.ufield_next.saturating_add(8) as usize);
-        let mut entries = Vec::with_capacity(count);
+        let field_next_end = layout
+            .ufield_next
+            .checked_add(8)
+            .and_then(|size| usize::try_from(size).ok())
+            .context("UObject read bound overflow at UField::Next")?;
+        let object_read_size = layout.uobject_size.max(field_next_end);
+        if object_read_size > self.safety.max_uobject_read_bytes {
+            anyhow::bail!(
+                "UObject read size 0x{object_read_size:X} exceeds capture safety policy 0x{:X}",
+                self.safety.max_uobject_read_bytes
+            );
+        }
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .context("reserve terminal GObjects accounting records within policy")?;
         for start in (0..count).step_by(walk_batch_slots) {
             let end = count.min(start.saturating_add(walk_batch_slots));
             let mut slot_addresses = Vec::with_capacity(end - start);
             for slot in start..end {
                 let Some(address) = (slot as u64)
-                    .checked_mul(layout.fuobject_item_size)
-                    .and_then(|offset| offset.checked_add(layout.fuobject_item_object))
+                    .checked_mul(item.stride)
+                    .and_then(|offset| offset.checked_add(item.object_pointer_offset))
                     .and_then(|offset| self.array.checked_add(offset))
                 else {
                     let error = anyhow::anyhow!("GObjects item address overflow");
@@ -667,9 +733,9 @@ impl GObjects {
                     .map(|(_, address)| (*address, 8usize))
                     .collect::<Vec<_>>(),
             );
-            let mut pending = Vec::<(i32, u64)>::new();
+            let mut pending = Vec::<(i32, u64, u64)>::new();
             let mut window = std::collections::BTreeMap::<i32, ObjectWalkEntry>::new();
-            for (slot, address) in slot_addresses {
+            for &(slot, address) in &slot_addresses {
                 let raw = match pointer_capture.bytes(address, 8) {
                     Ok(raw) => raw,
                     Err(_) => {
@@ -680,8 +746,9 @@ impl GObjects {
                         continue;
                     }
                 };
-                let pointer = read_u64(raw, 0).unwrap_or(0);
-                if pointer == 0 {
+                let raw_pointer = read_u64(raw, 0).unwrap_or(0);
+                let pointer = item.object_pointer.decode(decrypt, raw_pointer);
+                if raw_pointer == 0 && pointer == 0 {
                     window.insert(
                         slot,
                         ObjectWalkEntry {
@@ -692,16 +759,24 @@ impl GObjects {
                         },
                     );
                 } else if !is_valid_heap_address(pointer) {
+                    let status =
+                        if matches!(item.object_pointer, crate::engine::PointerDecoding::Raw) {
+                            ObjectWalkStatus::InvalidPointer
+                        } else {
+                            ObjectWalkStatus::ItemDecodeFailed
+                        };
                     window.insert(
                         slot,
                         object_walk_entry(
                             slot,
-                            ObjectWalkStatus::InvalidPointer,
-                            format!("non-canonical UObject pointer 0x{pointer:016X}"),
+                            status,
+                            format!(
+                                "GObjects item pointer decoding produced non-canonical UObject pointer 0x{pointer:016X} from raw 0x{raw_pointer:016X}"
+                            ),
                         ),
                     );
                 } else {
-                    pending.push((slot, pointer));
+                    pending.push((slot, pointer, address));
                 }
             }
 
@@ -709,11 +784,37 @@ impl GObjects {
                 memory,
                 &pending
                     .iter()
-                    .map(|(_, address)| (*address, object_read_size))
+                    .map(|(_, address, _)| (*address, object_read_size))
+                    .collect::<Vec<_>>(),
+            );
+            let stability_capture = CapturedRanges::capture(
+                memory,
+                &pending
+                    .iter()
+                    .map(|(_, _, item_address)| (*item_address, 8usize))
                     .collect::<Vec<_>>(),
             );
             let mut captured = Vec::<(i32, u64, Vec<u8>)>::new();
-            for (slot, address) in pending {
+            for (slot, address, item_address) in pending {
+                let stable = stability_capture
+                    .bytes(item_address, 8)
+                    .ok()
+                    .and_then(|raw| read_u64(raw, 0).ok())
+                    .map(|raw| item.object_pointer.decode(decrypt, raw));
+                if stable != Some(address) {
+                    window.insert(
+                        slot,
+                        object_walk_entry(
+                            slot,
+                            ObjectWalkStatus::SlotUnstable,
+                            format!(
+                                "GObjects slot changed during capture: first 0x{address:016X}, second {}",
+                                stable.map_or_else(|| "unreadable".into(), |value| format!("0x{value:016X}"))
+                            ),
+                        ),
+                    );
+                    continue;
+                }
                 match raw_capture.bytes(address, object_read_size) {
                     Ok(raw) => captured.push((slot, address, raw.to_vec())),
                     Err(_) => {
@@ -782,7 +883,7 @@ impl GObjects {
             }
             stage.progress(end as u64);
         }
-        let snapshot = ObjectSnapshot::from_entries(entries);
+        let snapshot = ObjectSnapshot::from_entries_with_policy(entries, self.safety);
         tracing::info!(
             objects = snapshot.objects.len(),
             accounted_slots = snapshot.entries.len(),
@@ -880,14 +981,171 @@ mod tests {
         memory.write_u64(array, 0x9000_0000);
         memory.write_u64(array + 0x18, 0x9000_1000);
         let objects = GObjects::new(array, 2);
+        let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
+        let invalid_item = crate::engine::GObjectsItemLayout::raw(0x18, 0x18);
 
         assert_eq!(
-            objects.sample_item_pointers(&memory, 0x18, 0, 8),
+            objects.sample_item_pointers(&memory, &IdentityDecrypt, &item, 8),
             vec![(0, 0x9000_0000), (1, 0x9000_1000)]
         );
         assert!(
             objects
-                .sample_item_pointers(&memory, 0x18, 0x18, 8)
+                .sample_item_pointers(&memory, &IdentityDecrypt, &invalid_item, 8)
+                .is_empty()
+        );
+    }
+
+    struct XorDecrypt;
+
+    impl PointerDecrypt for XorDecrypt {
+        fn decrypt_ptr(&self, value: u64) -> u64 {
+            value ^ 0x1111_1111
+        }
+
+        fn decrypt_ptr_with_key_slot(&self, key: u64, value: u64, secondary: bool) -> u64 {
+            value ^ key ^ u64::from(secondary)
+        }
+    }
+
+    #[test]
+    fn gobjects_count_accepts_four_million_and_rejects_one_over_without_walking() {
+        let mut memory = FakeMemory::new();
+        let module_base = 0x1000_0000;
+        let array_rva = 0x2000;
+        let array = 0x8000_0000;
+        let definition = crate::bootstrap_discovery::DiscoveredGObjects {
+            array_storage_rva: array_rva,
+            count_delta: 8,
+            array_pointer: crate::engine::PointerDecoding::Raw,
+            pattern_raw_site_count: 1,
+            pattern_decoded_candidate_count: 1,
+        };
+        let policy = crate::capture_profile::CaptureSafetyPolicy::current();
+        memory.write_u64(module_base + u64::from(array_rva), array);
+        memory.write_u32(module_base + u64::from(array_rva) + 8, 4_000_000);
+
+        let accepted = GObjects::initialize_from_discovery_with_policy(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            &definition,
+            policy,
+        )
+        .expect("four-million-slot policy boundary");
+        assert_eq!(accepted.count, 4_000_000);
+
+        memory.write_u32(module_base + u64::from(array_rva) + 8, 4_000_001);
+        let error = match GObjects::initialize_from_discovery_with_policy(
+            &memory,
+            &IdentityDecrypt,
+            module_base,
+            &definition,
+            policy,
+        ) {
+            Ok(_) => panic!("one-over object count must fail before a walk"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("4000000"));
+    }
+
+    struct ChangingSlotMemory {
+        inner: FakeMemory,
+        slot_address: u64,
+        first: u64,
+        second: u64,
+        slot_reads: AtomicUsize,
+    }
+
+    impl MemoryReader for ChangingSlotMemory {
+        fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            if address == self.slot_address && size == 8 {
+                let read = self.slot_reads.fetch_add(1, Ordering::SeqCst);
+                return Ok(if read == 0 { self.first } else { self.second }
+                    .to_le_bytes()
+                    .to_vec());
+            }
+            self.inner.read_bytes(address, size)
+        }
+    }
+
+    #[test]
+    fn changing_item_pointer_is_terminally_accounted_as_slot_unstable() {
+        let mut inner = FakeMemory::new();
+        let module_base = 0x1000_0000;
+        let root = 0x5000_0000;
+        let chunks = 0x5000_1000;
+        let block = 0x5000_2000;
+        let entry = 0x5000_3000;
+        let array = 0x6000_0000;
+        let object = 0x7000_0000;
+        inner.write_u64(module_base + 0x2000, root);
+        inner.write_u64(root + 0x10, chunks);
+        inner.write_u64(chunks, block);
+        inner.write_u64(block, entry);
+        let mut name = vec![0u8; 16 + 1_024];
+        name[16..20].copy_from_slice(b"None");
+        inner.write(entry, &name);
+        let names = crate::names::GNames::initialize_with_metadata(
+            &inner,
+            &IdentityDecrypt,
+            module_base,
+            0x2000,
+            4,
+            &[],
+            0x10,
+            1,
+            1,
+        )
+        .unwrap();
+        names.walk(&inner, &IdentityDecrypt, 1).unwrap();
+        inner.write(object, &[0u8; 0xB8]);
+        let memory = ChangingSlotMemory {
+            inner,
+            slot_address: array,
+            first: object,
+            second: object + 0x1000,
+            slot_reads: AtomicUsize::new(0),
+        };
+
+        let snapshot = GObjects::new(array, 1)
+            .snapshot_windowed(
+                &memory,
+                &IdentityDecrypt,
+                &names,
+                &crate::engine::GObjectsItemLayout::raw(0x18, 0),
+                &crate::engine::Ue4Layout::default(),
+                1,
+            )
+            .unwrap();
+
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].status, ObjectWalkStatus::SlotUnstable);
+        assert!(snapshot.objects.is_empty());
+    }
+
+    #[test]
+    fn item_pointer_decoding_is_independent_from_the_registry_root_recipe() {
+        let mut memory = FakeMemory::new();
+        let array = 0x8000_0000;
+        let object = 0x9000_0000;
+        memory.write_u64(array, object);
+        let objects = GObjects::new(array, 1);
+        let raw = crate::engine::GObjectsItemLayout::raw(0x18, 0);
+        let incorrectly_xe = crate::engine::GObjectsItemLayout {
+            object_pointer: crate::engine::PointerDecoding::Xe {
+                key: Some(0x9000_0000),
+                secondary: false,
+            },
+            ..raw
+        };
+
+        assert_eq!(
+            objects.sample_item_pointers(&memory, &XorDecrypt, &raw, 8),
+            vec![(0, object)]
+        );
+        assert!(
+            objects
+                .sample_item_pointers(&memory, &XorDecrypt, &incorrectly_xe, 8)
                 .is_empty()
         );
     }
@@ -899,25 +1157,24 @@ mod tests {
         let pointer = 0x9000_0000;
         let slot = 6_017i32;
         let layout = crate::engine::Ue4Layout {
-            fuobject_item_size: 0x18,
-            fuobject_item_object: 0,
             uobject_internal_index: 0x20,
             ..Default::default()
         };
         memory.write_u64(array + slot as u64 * 0x18, pointer);
         memory.write_u32(pointer + 0x20, slot as u32);
         let objects = GObjects::new(array, 7_000);
+        let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
 
         assert_eq!(
             objects
-                .object_pointer_slot(&memory, pointer, &layout)
+                .object_pointer_slot(&memory, &IdentityDecrypt, pointer, &item, &layout)
                 .unwrap(),
             slot
         );
 
         memory.write_u64(array + slot as u64 * 0x18, pointer + 0x1000);
         let error = objects
-            .object_pointer_slot(&memory, pointer, &layout)
+            .object_pointer_slot(&memory, &IdentityDecrypt, pointer, &item, &layout)
             .expect_err("slot mismatch must fail closed");
         assert!(format!("{error:#}").contains("that slot contains"));
     }
@@ -1144,12 +1401,17 @@ mod tests {
         let mut memory = FakeMemory::new();
         let array = 0x5000_0000;
         let object = 0x6000_0000;
-        let layout = crate::engine::Ue4Layout::default();
-        memory.write_u64(array + layout.fuobject_item_size * 2, object);
+        let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
+        memory.write_u64(array + item.stride * 2, object);
 
         let objects = GObjects::new(array, 3);
 
-        assert_eq!(objects.object_ptr(&memory, 2, &layout).unwrap(), object);
+        assert_eq!(
+            objects
+                .object_ptr(&memory, &IdentityDecrypt, 2, &item)
+                .unwrap(),
+            object
+        );
     }
 
     #[test]
@@ -1180,6 +1442,7 @@ mod tests {
     fn snapshot_walks_gobjects_using_the_retained_name_cache() {
         let mut memory = FakeMemory::new();
         let layout = crate::engine::Ue4Layout::default();
+        let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
         let module_base = 0x1000_0000;
         let gnames_rva = 0x2000;
         let gnames_global = 0x5000_1000;
@@ -1215,10 +1478,9 @@ mod tests {
         .expect("names initialize");
         names.walk(&memory, &IdentityDecrypt, 8).unwrap();
 
-        let mut items = vec![0u8; layout.fuobject_item_size as usize * 3];
+        let mut items = vec![0u8; item.stride as usize * 3];
         for (slot, address) in [(0usize, class_object), (1, actor_object)] {
-            let offset =
-                slot * layout.fuobject_item_size as usize + layout.fuobject_item_object as usize;
+            let offset = slot * item.stride as usize + item.object_pointer_offset as usize;
             items[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
         }
         memory.write(array, &items);
@@ -1247,7 +1509,7 @@ mod tests {
         };
 
         let snapshot = GObjects::new(array, 3)
-            .snapshot(&memory, &IdentityDecrypt, &names, &layout)
+            .snapshot(&memory, &IdentityDecrypt, &names, &item, &layout)
             .expect("GObjects snapshot");
 
         assert_eq!(snapshot.objects.len(), 2);
@@ -1262,6 +1524,7 @@ mod tests {
     fn complete_gobjects_walk_accounts_for_every_slot_without_retrying() {
         let mut memory = FakeMemory::new();
         let layout = crate::engine::Ue4Layout::default();
+        let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
         let module_base = 0x1000_0000;
         let gnames_rva = 0x2000;
         let root = 0x5000_0000;
@@ -1300,7 +1563,7 @@ mod tests {
             (3, unreadable),
             (4, undecodable),
         ] {
-            memory.write_u64(array + slot * layout.fuobject_item_size, pointer);
+            memory.write_u64(array + slot * item.stride, pointer);
         }
         let object_read_size = layout
             .uobject_size
@@ -1330,17 +1593,26 @@ mod tests {
             .unwrap();
         let objects = GObjects::new(array, 5);
         let snapshot = one_worker
-            .install(|| objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2))
+            .install(|| {
+                objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &item, &layout, 2)
+            })
             .unwrap();
         assert_eq!(objects.complete_walk_count(), 1);
         let duplicate_error = objects
-            .snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2)
+            .snapshot_windowed(&memory, &IdentityDecrypt, &names, &item, &layout, 2)
             .expect_err("one GObjects instance must deny a second complete walk");
         assert!(format!("{duplicate_error:#}").contains("already been walked"));
         let parallel_objects = GObjects::new(array, 5);
         let parallel_snapshot = four_workers
             .install(|| {
-                parallel_objects.snapshot_windowed(&memory, &IdentityDecrypt, &names, &layout, 2)
+                parallel_objects.snapshot_windowed(
+                    &memory,
+                    &IdentityDecrypt,
+                    &names,
+                    &item,
+                    &layout,
+                    2,
+                )
             })
             .unwrap();
 
