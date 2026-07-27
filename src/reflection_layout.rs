@@ -1,9 +1,10 @@
 //! Reflection ABI and layout selection from retained registry snapshots.
 //!
-//! Catalog patterns authorize bounded current-invocation code regions. The V2
-//! decoder extracts only member-displacement candidates from those regions;
-//! retained GNames/GObjects state assigns roles and must close exactly one
-//! complete layout. No registry walk or static build table is available here.
+//! Catalog patterns authorize bounded current-invocation code regions. The V3
+//! decoder retains generic member facts for reflection roles and emits typed
+//! role evidence only when a site's instruction/data-flow grammar proves that
+//! use; retained GNames/GObjects state must still close exactly one complete
+//! layout. No registry walk or static build table is available here.
 
 use crate::bootstrap::CapturedModule;
 use crate::objects::{ObjectInfo, ObjectSnapshot};
@@ -22,6 +23,8 @@ const MAX_SEMANTIC_SAMPLES: usize = 1_024;
 const CPF_PARM: u64 = 0x80;
 const SETUP_OFFSET_WINDOW: usize = 0x1400;
 const MAX_OFFSET_PROGRAM_STEPS: usize = 256;
+const FUNCTION_FLAGS_GRAMMAR_WINDOW: usize = 0x80;
+const FUNC_NATIVE: u32 = 0x0000_0400;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedReflectionLayout {
@@ -62,10 +65,28 @@ struct SiteMemberFacts {
     offsets: BTreeSet<u32>,
 }
 
+/// Implements the role-provenance rule from ADR 0010: this site proved the
+/// complete FunctionFlags consumer grammar; the displacement alone is never
+/// role evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FunctionFlagsConsumerFact {
+    site_rva: u32,
+    member_offset: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectedFunctionFlags {
+    member_offset: u32,
+    role_site_count: u32,
+    nominated_member_count: u32,
+    live_closing_count: u32,
+    strengthened_count: u32,
+}
+
 #[derive(Debug, Default)]
 struct DecodedReflectionFacts {
     offsets: BTreeSet<u32>,
-    function_flag_offsets: BTreeSet<u32>,
+    function_flags_consumers: BTreeSet<FunctionFlagsConsumerFact>,
     property_offset_programs: Vec<DecodedPropertyOffsetProgram>,
 }
 
@@ -546,43 +567,163 @@ fn site_member_facts(module: &CapturedModule, site_rva: u32) -> SiteMemberFacts 
     SiteMemberFacts { offsets }
 }
 
-fn function_flag_member_facts(module: &CapturedModule, site_rva: u32) -> BTreeSet<u32> {
-    const ROLE_BITS: u64 = 0x0000_0400 | 0x0000_2000 | 0x0010_0000 | 0x4000_0000;
+fn function_flags_consumer_facts(
+    module: &CapturedModule,
+    site_rva: u32,
+) -> BTreeSet<FunctionFlagsConsumerFact> {
     let Some((ip, bytes)) = section_window(module, site_rva) else {
         return BTreeSet::new();
     };
+    let bytes = &bytes[..bytes.len().min(FUNCTION_FLAGS_GRAMMAR_WINDOW)];
     let mut decoder = Decoder::with_ip(64, bytes, u64::from(ip), DecoderOptions::NONE);
-    let mut offsets = BTreeSet::new();
-    while decoder.can_decode() && decoder.position() < INSTRUCTION_WINDOW {
+    let mut instructions = Vec::new();
+    while decoder.can_decode() && decoder.position() < FUNCTION_FLAGS_GRAMMAR_WINDOW {
         let instruction = decoder.decode();
         if instruction.is_invalid() {
             break;
         }
-        if instruction.op_kind(0) != OpKind::Memory
+        instructions.push(instruction);
+    }
+
+    let mut facts = BTreeSet::new();
+    for start in 0..instructions.len().saturating_sub(5) {
+        let state_test = &instructions[start];
+        let state_branch = &instructions[start + 1];
+        let flags_test = &instructions[start + 2];
+        let flags_branch = &instructions[start + 3];
+        let vtable_load = &instructions[start + 4];
+        let dispatch_load = &instructions[start + 5];
+
+        if state_test.mnemonic() != Mnemonic::Test
+            || state_test.op_kind(0) != OpKind::Memory
+            || state_test.op_kind(1) == OpKind::Register
+            || state_test.memory_index() != Register::None
             || matches!(
-                instruction.memory_base(),
+                state_test.memory_base(),
                 Register::None | Register::RIP | Register::RSP | Register::RBP
             )
-            || instruction.memory_index() != Register::None
-            || instruction.memory_displ_size() == 0
-            || instruction.memory_displacement64() > u64::from(MAX_REFLECTION_MEMBER_OFFSET)
+            || state_test.memory_size().size() != 4
+            || OffsetProgramVm::immediate(state_test, 1).is_none_or(|mask| mask == 0)
+            || state_branch.mnemonic() != Mnemonic::Jne
+            || state_branch.near_branch_target() <= flags_branch.next_ip()
         {
             continue;
         }
-        let role_mask = match instruction.mnemonic() {
-            Mnemonic::Test | Mnemonic::And | Mnemonic::Or => {
-                OffsetProgramVm::immediate(&instruction, 1)
-            }
-            Mnemonic::Bt => OffsetProgramVm::immediate(&instruction, 1)
-                .filter(|bit| *bit < 32)
-                .map(|bit| 1u64 << bit),
-            _ => None,
-        };
-        if role_mask.is_some_and(|mask| mask & ROLE_BITS != 0) {
-            offsets.insert(instruction.memory_displacement64() as u32);
+
+        let function_register = flags_test.memory_base();
+        if flags_test.mnemonic() != Mnemonic::Test
+            || flags_test.op_kind(0) != OpKind::Memory
+            || OffsetProgramVm::immediate(flags_test, 1) != Some(u64::from(FUNC_NATIVE))
+            || flags_test.memory_index() != Register::None
+            || matches!(
+                function_register,
+                Register::None | Register::RIP | Register::RSP | Register::RBP
+            )
+            || flags_test.memory_displ_size() == 0
+            || flags_test.memory_displacement64() > u64::from(MAX_REFLECTION_MEMBER_OFFSET)
+            || flags_test.memory_size().size() != 4
+            || register_identity(state_test.memory_base()) == register_identity(function_register)
+            || flags_branch.mnemonic() != Mnemonic::Je
+        {
+            continue;
         }
+
+        if vtable_load.mnemonic() != Mnemonic::Mov
+            || vtable_load.op_kind(0) != OpKind::Register
+            || vtable_load.op_kind(1) != OpKind::Memory
+            || vtable_load.memory_index() != Register::None
+            || vtable_load.memory_displacement64() != 0
+        {
+            continue;
+        }
+        let receiver_register = vtable_load.memory_base();
+        let vtable_register = vtable_load.op_register(0);
+        if matches!(
+            receiver_register,
+            Register::None | Register::RIP | Register::RSP | Register::RBP
+        ) || register_identity(receiver_register) == register_identity(function_register)
+            || register_identity(vtable_register) == register_identity(function_register)
+            || register_identity(vtable_register) == register_identity(receiver_register)
+            || dispatch_load.mnemonic() != Mnemonic::Mov
+            || dispatch_load.op_kind(0) != OpKind::Register
+            || dispatch_load.op_kind(1) != OpKind::Memory
+            || dispatch_load.memory_index() != Register::None
+            || register_identity(dispatch_load.memory_base()) != register_identity(vtable_register)
+            || dispatch_load.memory_displacement64() == 0
+            || dispatch_load.memory_displacement64() > u64::from(MAX_REFLECTION_MEMBER_OFFSET)
+        {
+            continue;
+        }
+
+        let dispatch_register = dispatch_load.op_register(0);
+        if register_identity(dispatch_register) == register_identity(function_register)
+            || register_identity(dispatch_register) == register_identity(receiver_register)
+            || register_identity(dispatch_register) == register_identity(vtable_register)
+        {
+            continue;
+        }
+        let tail = &instructions[start + 6..];
+        let Some(call_index) = tail.iter().position(|instruction| {
+            instruction.mnemonic() == Mnemonic::Call
+                && instruction.op_kind(0) == OpKind::Register
+                && register_identity(instruction.op_register(0))
+                    == register_identity(dispatch_register)
+        }) else {
+            continue;
+        };
+        let dispatch_setup = &tail[..call_index];
+        if dispatch_setup
+            .iter()
+            .any(|instruction| !matches!(instruction.mnemonic(), Mnemonic::Mov | Mnemonic::Xor))
+        {
+            continue;
+        }
+        let writes_register = |instruction: &Instruction, register: Register| {
+            instruction.op_kind(0) == OpKind::Register
+                && register_family(instruction.op_register(0)) == register_family(register)
+        };
+        if dispatch_setup.iter().any(|instruction| {
+            writes_register(instruction, function_register)
+                || writes_register(instruction, receiver_register)
+                || writes_register(instruction, dispatch_register)
+        }) {
+            continue;
+        }
+        let final_write = |register| {
+            dispatch_setup
+                .iter()
+                .rev()
+                .find(|instruction| writes_register(instruction, register))
+        };
+        let passes_function = final_write(Register::RDX).is_some_and(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && register_identity(instruction.op_register(0)) == register_identity(Register::RDX)
+                && instruction.op_kind(1) == OpKind::Register
+                && register_identity(instruction.op_register(1))
+                    == register_identity(function_register)
+        });
+        let passes_receiver = final_write(Register::RCX).is_some_and(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && register_identity(instruction.op_register(0)) == register_identity(Register::RCX)
+                && instruction.op_kind(1) == OpKind::Register
+                && register_identity(instruction.op_register(1))
+                    == register_identity(receiver_register)
+        });
+        let call = &tail[call_index];
+        if !passes_function
+            || !passes_receiver
+            || state_branch.near_branch_target() < call.next_ip()
+            || flags_branch.near_branch_target() < call.next_ip()
+        {
+            continue;
+        }
+
+        facts.insert(FunctionFlagsConsumerFact {
+            site_rva,
+            member_offset: flags_test.memory_displacement64() as u32,
+        });
     }
-    offsets
+    facts
 }
 
 fn executable_window(
@@ -603,6 +744,10 @@ fn executable_window(
 
 fn register_identity(register: Register) -> Option<(usize, u32)> {
     OffsetProgramVm::register_index(register).map(|(index, width, _)| (index, width))
+}
+
+fn register_family(register: Register) -> Option<usize> {
+    OffsetProgramVm::register_index(register).map(|(index, _, _)| index)
 }
 
 fn is_register(instruction: &Instruction, operand: u32, register: Register) -> bool {
@@ -964,10 +1109,10 @@ fn decoded_reflection_facts(
         .flat_map(|entry| entry.decoded.raw_site_rvas.iter())
         .flat_map(|site| site_member_facts(module, *site).offsets)
         .collect::<BTreeSet<_>>();
-    let function_flag_offsets = entries
+    let function_flags_consumers = entries
         .iter()
         .flat_map(|entry| entry.decoded.raw_site_rvas.iter())
-        .flat_map(|site| function_flag_member_facts(module, *site))
+        .flat_map(|site| function_flags_consumer_facts(module, *site))
         .collect::<BTreeSet<_>>();
     if offsets.is_empty() {
         anyhow::bail!(
@@ -987,7 +1132,7 @@ fn decoded_reflection_facts(
     }
     Ok(DecodedReflectionFacts {
         offsets,
-        function_flag_offsets,
+        function_flags_consumers,
         property_offset_programs,
     })
 }
@@ -1861,10 +2006,18 @@ fn select_function_flags(
     candidates: &BTreeSet<u32>,
     properties_size: u32,
     min_alignment: u32,
-) -> anyhow::Result<u32> {
+) -> anyhow::Result<SelectedFunctionFlags> {
     let flag_candidates =
         function_flag_candidates(memory, objects, candidates, properties_size, min_alignment)?;
-    require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())
+    let live_closing_count = flag_candidates.len();
+    let member_offset = require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())?;
+    Ok(SelectedFunctionFlags {
+        member_offset,
+        role_site_count: 0,
+        nominated_member_count: candidates.len().try_into().unwrap_or(u32::MAX),
+        live_closing_count: live_closing_count.try_into().unwrap_or(u32::MAX),
+        strengthened_count: 0,
+    })
 }
 
 fn function_flag_candidates(
@@ -1880,7 +2033,6 @@ fn function_flag_candidates(
     if functions.is_empty() {
         anyhow::bail!("reflection selection requires a retained UFunction cohort");
     }
-    const FUNC_NATIVE: u32 = 0x0000_0400;
     const FUNC_STATIC: u32 = 0x0000_2000;
     const FUNC_DELEGATE: u32 = 0x0010_0000;
     const FUNC_CONST: u32 = 0x4000_0000;
@@ -1926,7 +2078,6 @@ fn native_pointer_closure_offsets(
     module: &CapturedModule,
     module_base: u64,
 ) -> BTreeSet<u32> {
-    const FUNC_NATIVE: u32 = 0x0000_0400;
     (0..=MAX_REFLECTION_MEMBER_OFFSET)
         .step_by(std::mem::size_of::<u64>())
         .filter(|native_offset| {
@@ -1966,11 +2117,20 @@ fn select_function_flags_with_native_evidence(
     min_alignment: u32,
     module: &CapturedModule,
     module_base: u64,
-) -> anyhow::Result<u32> {
+) -> anyhow::Result<SelectedFunctionFlags> {
     let flag_candidates =
         function_flag_candidates(memory, objects, candidates, properties_size, min_alignment)?;
+    let live_closing_count = flag_candidates.len();
     if flag_candidates.len() <= 1 {
-        return require_one("UFunction.FunctionFlags", flag_candidates, candidates.len());
+        let member_offset =
+            require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())?;
+        return Ok(SelectedFunctionFlags {
+            member_offset,
+            role_site_count: 0,
+            nominated_member_count: candidates.len().try_into().unwrap_or(u32::MAX),
+            live_closing_count: live_closing_count.try_into().unwrap_or(u32::MAX),
+            strengthened_count: 0,
+        });
     }
 
     let functions = cohort(objects, |object| {
@@ -1988,15 +2148,23 @@ fn select_function_flags_with_native_evidence(
         })
         .collect::<BTreeSet<_>>();
 
-    if strengthened.is_empty() {
-        require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())
+    let strengthened_count = strengthened.len();
+    let member_offset = if strengthened.is_empty() {
+        require_one("UFunction.FunctionFlags", flag_candidates, candidates.len())?
     } else {
         require_one(
             "UFunction.FunctionFlags strengthened by executable Native pointers",
             strengthened,
             flag_candidates.len(),
-        )
-    }
+        )?
+    };
+    Ok(SelectedFunctionFlags {
+        member_offset,
+        role_site_count: 0,
+        nominated_member_count: candidates.len().try_into().unwrap_or(u32::MAX),
+        live_closing_count: live_closing_count.try_into().unwrap_or(u32::MAX),
+        strengthened_count: strengthened_count.try_into().unwrap_or(u32::MAX),
+    })
 }
 
 #[cfg(test)]
@@ -2247,11 +2415,16 @@ fn select_from_catalog_with_options(
         select_bool_roles(memory, objects, candidates)?;
     let (enum_names, enum_name_index) =
         select_enum_roles(memory, objects, names, candidates, fname_name_index_offset)?;
-    let function_flags = if let Some(module_base) = module_base {
+    let function_flag_offsets = facts
+        .function_flags_consumers
+        .iter()
+        .map(|fact| fact.member_offset)
+        .collect::<BTreeSet<_>>();
+    let mut function_flags = if let Some(module_base) = module_base {
         select_function_flags_with_native_evidence(
             memory,
             objects,
-            &facts.function_flag_offsets,
+            &function_flag_offsets,
             properties_size,
             min_alignment,
             module,
@@ -2261,11 +2434,16 @@ fn select_from_catalog_with_options(
         select_function_flags(
             memory,
             objects,
-            &facts.function_flag_offsets,
+            &function_flag_offsets,
             properties_size,
             min_alignment,
         )?
     };
+    function_flags.role_site_count = facts
+        .function_flags_consumers
+        .len()
+        .try_into()
+        .unwrap_or(u32::MAX);
 
     let value = ReflectionLayoutValue {
         abi: ReflectionAbi::UObjectBacked,
@@ -2291,7 +2469,7 @@ fn select_from_catalog_with_options(
         bool_field_mask,
         uenum_names: enum_names,
         uenum_name_index: enum_name_index,
-        ufunction_flags: function_flags,
+        ufunction_flags: function_flags.member_offset,
     };
 
     let raw_sites = entries
@@ -2338,6 +2516,18 @@ fn select_from_catalog_with_options(
                 sample_count: 1,
                 passed_count: 1,
                 detail: "one complete catalog-derived reflection layout closes aggregate, property, bool, enum, type-reference, and function cohorts".into(),
+            },
+            ValidationEvidence {
+                predicate: ValidationPredicate::CandidateExecutableStructure,
+                sample_count: function_flags.role_site_count,
+                passed_count: function_flags.role_site_count,
+                detail: format!(
+                    "{} role-relevant FunctionFlags code sites normalized to {} distinct nominated members; {} members closed against the retained Function cohort; {} members had executable-Native strengthening; exactly one member was accepted",
+                    function_flags.role_site_count,
+                    function_flags.nominated_member_count,
+                    function_flags.live_closing_count,
+                    function_flags.strengthened_count,
+                ),
             },
         ],
     })
@@ -2492,15 +2682,86 @@ mod tests {
         }
     }
 
+    fn former_generic_function_flag_nominations(
+        module: &CapturedModule,
+        site_rva: u32,
+    ) -> BTreeSet<u32> {
+        const ROLE_BITS: u64 = 0x0000_0400 | 0x0000_2000 | 0x0010_0000 | 0x4000_0000;
+        let Some((ip, bytes)) = section_window(module, site_rva) else {
+            return BTreeSet::new();
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, u64::from(ip), DecoderOptions::NONE);
+        let mut offsets = BTreeSet::new();
+        while decoder.can_decode() && decoder.position() < INSTRUCTION_WINDOW {
+            let instruction = decoder.decode();
+            if instruction.is_invalid() {
+                break;
+            }
+            if instruction.op_kind(0) != OpKind::Memory
+                || instruction.memory_index() != Register::None
+                || matches!(
+                    instruction.memory_base(),
+                    Register::None | Register::RIP | Register::RSP | Register::RBP
+                )
+                || instruction.memory_displ_size() == 0
+                || instruction.memory_displacement64() > u64::from(MAX_REFLECTION_MEMBER_OFFSET)
+            {
+                continue;
+            }
+            let role_mask = match instruction.mnemonic() {
+                Mnemonic::Test | Mnemonic::And | Mnemonic::Or => {
+                    OffsetProgramVm::immediate(&instruction, 1)
+                }
+                Mnemonic::Bt => OffsetProgramVm::immediate(&instruction, 1)
+                    .filter(|bit| *bit < 32)
+                    .map(|bit| 1_u64 << bit),
+                _ => None,
+            };
+            if role_mask.is_some_and(|mask| mask & ROLE_BITS != 0) {
+                offsets.insert(instruction.memory_displacement64() as u32);
+            }
+        }
+        offsets
+    }
+
+    fn native_dispatch_site(member_offset: u32) -> Vec<u8> {
+        let mut bytes = parse_hex(include_str!(
+            "../tests/fixtures/reflection_layout/current_build_20260727_function_flags.hex"
+        ));
+        bytes[16..20].copy_from_slice(&member_offset.to_le_bytes());
+        bytes
+    }
+
+    fn function_flags_site_module(bytes: Vec<u8>) -> CapturedModule {
+        CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x1000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text.function-flags".into(),
+                rva: 0,
+                bytes,
+            }],
+            writable_sections: Vec::new(),
+        }
+    }
+
     fn reflection_catalog(module: &CapturedModule) -> DecodedPatternCatalog {
+        reflection_catalog_where(module, |_| true)
+    }
+
+    fn reflection_catalog_where(
+        module: &CapturedModule,
+        mut keep: impl FnMut(&crate::pattern_catalog::PatternEntry) -> bool,
+    ) -> DecodedPatternCatalog {
         let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
             .expect("parse repository Pattern Catalog");
         let reflection_entries = catalog
             .patterns
             .into_iter()
-            .filter(|entry| entry.target == PatternTargetKind::ReflectionLayout)
+            .filter(|entry| entry.target == PatternTargetKind::ReflectionLayout && keep(entry))
             .collect::<Vec<_>>();
-        assert_eq!(reflection_entries.len(), 2);
         PatternCatalog {
             schema_version: catalog.schema_version,
             patterns: reflection_entries,
@@ -2509,6 +2770,44 @@ mod tests {
         .expect("validate reflection replay catalog")
         .decode_all(module)
         .expect("decode current-build reflection sites")
+    }
+
+    fn reflection_catalog_with_second_native_dispatch(
+        module: &CapturedModule,
+        member_offset: u32,
+        reverse_patterns: bool,
+    ) -> DecodedPatternCatalog {
+        let mut catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .expect("parse repository Pattern Catalog");
+        catalog
+            .patterns
+            .retain(|entry| entry.target == PatternTargetKind::ReflectionLayout);
+        let mut extra = catalog
+            .patterns
+            .iter()
+            .find(|entry| entry.id == "tslgame-reflection-ufunction-native-dispatch-v3")
+            .expect("repository native-dispatch pattern")
+            .clone();
+        extra.id = "test-second-role-relevant-native-dispatch-v3".into();
+        extra.aob = extra.aob.replacen(
+            "E8 00 00 00",
+            &member_offset
+                .to_le_bytes()
+                .into_iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            1,
+        );
+        catalog.patterns.push(extra);
+        if reverse_patterns {
+            catalog.patterns.reverse();
+        }
+        catalog
+            .validate()
+            .expect("validate two native-dispatch alternatives")
+            .decode_all(module)
+            .expect("decode both role-relevant native-dispatch sites")
     }
 
     fn retained_names(memory: &mut FakeMemory) -> crate::names::GNames {
@@ -2678,6 +2977,74 @@ mod tests {
         ObjectSnapshot::from_objects(objects)
     }
 
+    fn reverse_retained_object_order(objects: ObjectSnapshot) -> ObjectSnapshot {
+        let last_index =
+            i32::try_from(objects.objects.len() - 1).expect("fixture object count fits i32");
+        ObjectSnapshot::from_objects(
+            objects
+                .objects
+                .into_iter()
+                .map(|mut object| {
+                    object.index = last_index - object.index;
+                    object
+                })
+                .collect(),
+        )
+    }
+
+    fn relocate_retained_functions(
+        memory: &mut FakeMemory,
+        objects: &ObjectSnapshot,
+        delta: u64,
+    ) -> ObjectSnapshot {
+        let relocations = objects
+            .objects
+            .iter()
+            .filter(|object| objects.class_name(object) == Some("Function"))
+            .map(|object| (object.addr, object.addr + delta))
+            .collect::<BTreeMap<_, _>>();
+
+        for object in &objects.objects {
+            let mut bytes = crate::memory::MemoryReader::read_bytes(memory, object.addr, 0x200)
+                .expect("read retained object before relocation");
+            for offset in (0..=bytes.len() - 8).step_by(8) {
+                let value = u64::from_le_bytes(
+                    bytes[offset..offset + 8]
+                        .try_into()
+                        .expect("eight-byte object slot"),
+                );
+                if let Some(relocated) = relocations.get(&value) {
+                    bytes[offset..offset + 8].copy_from_slice(&relocated.to_le_bytes());
+                }
+            }
+            memory.write(
+                *relocations.get(&object.addr).unwrap_or(&object.addr),
+                &bytes,
+            );
+        }
+
+        ObjectSnapshot::from_objects(
+            objects
+                .objects
+                .iter()
+                .map(|object| ObjectInfo {
+                    addr: *relocations.get(&object.addr).unwrap_or(&object.addr),
+                    index: object.index,
+                    class_ptr: *relocations
+                        .get(&object.class_ptr)
+                        .unwrap_or(&object.class_ptr),
+                    name: object.name.clone(),
+                    outer_ptr: *relocations
+                        .get(&object.outer_ptr)
+                        .unwrap_or(&object.outer_ptr),
+                    field_next: *relocations
+                        .get(&object.field_next)
+                        .unwrap_or(&object.field_next),
+                })
+                .collect(),
+        )
+    }
+
     #[test]
     fn current_build_replay_selects_one_complete_reflection_layout() {
         let module = current_build_module();
@@ -2717,6 +3084,282 @@ mod tests {
         assert_eq!(selected.value.uenum_names, 0x48);
         assert_eq!(selected.value.uenum_name_index, 0);
         assert_eq!(selected.value.ufunction_flags, 0xE8);
+    }
+
+    #[test]
+    fn current_build_replay_ignores_live_compatible_linker_mask_member_for_function_flags() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        let baseline = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("the complete current-build reflection layout should close before mutation");
+
+        let invoke = function_address(&objects, "Invoke");
+        let direct = function_address(&objects, "DirectInvoke");
+        let bound = function_address(&objects, "BoundInvoke");
+
+        // The retained linker window tests +0x170 with masks that overlap known
+        // EFunctionFlags bits. Make that unrelated member adversarially satisfy
+        // the old varied-cohort heuristic, including pointer-shaped data and a
+        // self-pointer, without changing the code site's UStruct semantics.
+        memory.write_u64(invoke + 0x170, invoke);
+        memory.write_u64(direct + 0x170, 0x0000_0001_6300_0400);
+        memory.write_u64(bound + 0x170, 0);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("the linker-mask member must not enter the FunctionFlags role");
+
+        assert_eq!(selected.accounting.accepted, 1);
+        assert_eq!(selected.value, baseline.value);
+        assert_eq!(selected.value.ufunction_flags, 0xE8);
+    }
+
+    #[test]
+    fn former_generic_mask_and_live_cohort_path_admits_both_regression_candidates() {
+        let module = current_build_module();
+        let old_nominations = [0, 0x2D_0AA9]
+            .into_iter()
+            .flat_map(|site| former_generic_function_flag_nominations(&module, site))
+            .collect::<BTreeSet<_>>();
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        let invoke = function_address(&objects, "Invoke");
+        let direct = function_address(&objects, "DirectInvoke");
+        let bound = function_address(&objects, "BoundInvoke");
+        memory.write_u64(invoke + 0x170, invoke);
+        memory.write_u64(direct + 0x170, 0x0000_0001_6300_0400);
+        memory.write_u64(bound + 0x170, 0);
+
+        assert_eq!(old_nominations, BTreeSet::from([0xE8, 0x170]));
+        assert_eq!(
+            function_flag_candidates(&memory, &objects, &old_nominations, 0x50, 0xD0)
+                .expect("the retained Function cohort is readable"),
+            BTreeSet::from([0xE8, 0x170]),
+            "the removed generic mask nominator and permissive live closure reproduce the diagnosed ambiguity"
+        );
+    }
+
+    #[test]
+    fn linker_mask_site_without_native_dispatch_reports_function_flags_missing() {
+        let module = current_build_module();
+        let catalog = reflection_catalog_where(&module, |entry| {
+            entry.id == "tslgame-reflection-ustruct-linker-v3"
+        });
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+
+        for (name, value) in [
+            ("Invoke", 0x0000_0400_u64),
+            ("DirectInvoke", 0x0000_0001_6300_0000),
+            ("BoundInvoke", 0),
+        ] {
+            memory.write_u64(function_address(&objects, name) + 0x170, value);
+        }
+
+        let error = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect_err("a linker mask without native-dispatch semantics must be missing");
+        let failure = error
+            .downcast_ref::<ReflectionRoleFailure>()
+            .expect("missing FunctionFlags keeps typed role accounting");
+
+        assert_eq!(failure.role(), "UFunction.FunctionFlags");
+        assert_eq!(failure.accounting().examined, 0);
+        assert_eq!(failure.accounting().viable, 0);
+        assert_eq!(failure.accounting().accepted, 0);
+        assert!(error.to_string().contains("no closing candidate"));
+    }
+
+    #[test]
+    fn two_distinct_native_dispatch_members_remain_function_flags_ambiguous() {
+        let mut module = current_build_module();
+        module.sections.push(ExecutableSection {
+            name: ".text.second-function-flags".into(),
+            rva: 0x3D_0AA9,
+            bytes: native_dispatch_site(0xEC),
+        });
+        let catalog = reflection_catalog_with_second_native_dispatch(&module, 0xEC, false);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+        write_competing_function_flags(&mut memory, &objects);
+
+        let error = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect_err("distinct role-relevant members must remain ambiguous");
+        let failure = error
+            .downcast_ref::<ReflectionRoleFailure>()
+            .expect("ambiguous FunctionFlags keeps typed role accounting");
+
+        assert_eq!(failure.role(), "UFunction.FunctionFlags");
+        assert_eq!(failure.accounting().examined, 2);
+        assert_eq!(failure.accounting().viable, 2);
+        assert_eq!(failure.accounting().accepted, 0);
+        assert!(error.to_string().contains("{232, 236}"));
+
+        let baseline_detail = error.to_string();
+        let mut permuted_module = current_build_module();
+        permuted_module.sections.push(ExecutableSection {
+            name: ".text.second-function-flags".into(),
+            rva: 0x3D_0AA9,
+            bytes: native_dispatch_site(0xEC),
+        });
+        permuted_module.sections.reverse();
+        let permuted_catalog =
+            reflection_catalog_with_second_native_dispatch(&permuted_module, 0xEC, true);
+        let mut permuted_memory = FakeMemory::new();
+        let permuted_names = retained_names(&mut permuted_memory);
+        let permuted_objects =
+            reverse_retained_object_order(retained_objects(&mut permuted_memory));
+        write_competing_function_flags(&mut permuted_memory, &permuted_objects);
+
+        let permuted_error = select_from_catalog(
+            &permuted_memory,
+            &permuted_module,
+            &permuted_catalog,
+            &permuted_names,
+            &permuted_objects,
+        )
+        .expect_err("permuted distinct role sites must remain identically ambiguous");
+
+        assert_eq!(permuted_error.to_string(), baseline_detail);
+        let permuted_failure = permuted_error
+            .downcast_ref::<ReflectionRoleFailure>()
+            .expect("permuted ambiguity keeps typed role accounting");
+        assert_eq!(permuted_failure.accounting(), failure.accounting());
+    }
+
+    #[test]
+    fn equivalent_native_dispatch_sites_canonicalize_to_one_function_flags_candidate() {
+        let mut module = current_build_module();
+        module.sections.push(ExecutableSection {
+            name: ".text.function-flags-alias".into(),
+            rva: 0x3D_0AA9,
+            bytes: native_dispatch_site(0xE8),
+        });
+        let catalog = reflection_catalog(&module);
+        let mut memory = FakeMemory::new();
+        let names = retained_names(&mut memory);
+        let objects = retained_objects(&mut memory);
+
+        let selected = select_from_catalog(&memory, &module, &catalog, &names, &objects)
+            .expect("equivalent role-relevant sites should normalize before live closure");
+
+        assert_eq!(selected.accounting.accepted, 1);
+        assert_eq!(selected.value.ufunction_flags, 0xE8);
+        let function_flags_evidence = selected
+            .validations
+            .iter()
+            .find(|evidence| {
+                evidence.predicate == ValidationPredicate::CandidateExecutableStructure
+            })
+            .expect("selected layout retains auditable FunctionFlags role accounting");
+        assert_eq!(function_flags_evidence.sample_count, 2);
+        assert_eq!(function_flags_evidence.passed_count, 2);
+        assert!(
+            function_flags_evidence
+                .detail
+                .contains("2 role-relevant FunctionFlags code sites")
+        );
+        assert!(
+            function_flags_evidence
+                .detail
+                .contains("1 distinct nominated members")
+        );
+        assert!(function_flags_evidence.detail.contains("1 members closed"));
+    }
+
+    #[test]
+    fn function_flags_selection_is_relocation_invariant() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut baseline_memory = FakeMemory::new();
+        let baseline_names = retained_names(&mut baseline_memory);
+        let baseline_objects = retained_objects(&mut baseline_memory);
+        let baseline = select_from_catalog_with_runtime_module(
+            &baseline_memory,
+            &module,
+            0x8000_0000,
+            &catalog,
+            &baseline_names,
+            &baseline_objects,
+            0,
+        )
+        .expect("baseline current-build layout");
+
+        let mut relocated_module = current_build_module();
+        for section in &mut relocated_module.sections {
+            section.rva += 0x10_0000;
+        }
+        let relocated_catalog = reflection_catalog(&relocated_module);
+        let mut relocated_memory = FakeMemory::new();
+        let relocated_names = retained_names(&mut relocated_memory);
+        let original_objects = retained_objects(&mut relocated_memory);
+        let relocated_objects =
+            relocate_retained_functions(&mut relocated_memory, &original_objects, 0x1000_0000);
+
+        let relocated = select_from_catalog_with_runtime_module(
+            &relocated_memory,
+            &relocated_module,
+            0xA000_0000,
+            &relocated_catalog,
+            &relocated_names,
+            &relocated_objects,
+            0,
+        )
+        .expect("relocated code sites and retained objects preserve semantic selection");
+
+        assert_eq!(relocated.value, baseline.value);
+        assert_eq!(relocated.accounting, baseline.accounting);
+        assert_eq!(relocated.value.ufunction_flags, 0xE8);
+    }
+
+    #[test]
+    fn function_flags_selection_ignores_catalog_site_and_object_order() {
+        let module = current_build_module();
+        let catalog = reflection_catalog(&module);
+        let mut baseline_memory = FakeMemory::new();
+        let baseline_names = retained_names(&mut baseline_memory);
+        let baseline_objects = retained_objects(&mut baseline_memory);
+        let baseline = select_from_catalog(
+            &baseline_memory,
+            &module,
+            &catalog,
+            &baseline_names,
+            &baseline_objects,
+        )
+        .expect("baseline current-build layout");
+
+        let mut permuted_module = current_build_module();
+        permuted_module.sections.reverse();
+        let mut parsed = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .expect("parse repository Pattern Catalog");
+        parsed
+            .patterns
+            .retain(|entry| entry.target == PatternTargetKind::ReflectionLayout);
+        parsed.patterns.reverse();
+        let permuted_catalog = parsed
+            .validate()
+            .expect("validate permuted reflection alternatives")
+            .decode_all(&permuted_module)
+            .expect("decode permuted reflection sites");
+        let mut permuted_memory = FakeMemory::new();
+        let permuted_names = retained_names(&mut permuted_memory);
+        let original_objects = retained_objects(&mut permuted_memory);
+        let permuted_objects = reverse_retained_object_order(original_objects);
+
+        let permuted = select_from_catalog(
+            &permuted_memory,
+            &permuted_module,
+            &permuted_catalog,
+            &permuted_names,
+            &permuted_objects,
+        )
+        .expect("catalog, scanner, and retained-object order cannot select a role");
+
+        assert_eq!(permuted.value, baseline.value);
+        assert_eq!(permuted.accounting, baseline.accounting);
     }
 
     #[test]
@@ -2835,7 +3478,20 @@ mod tests {
     }
 
     #[test]
-    fn role_relevant_code_nominates_only_the_function_flags_member() {
+    fn native_dispatch_grammar_nominates_only_the_function_flags_member() {
+        let module = current_build_module();
+
+        assert_eq!(
+            function_flags_consumer_facts(&module, 0x2D_0AA9),
+            BTreeSet::from([FunctionFlagsConsumerFact {
+                site_rva: 0x2D_0AA9,
+                member_offset: 0xE8,
+            }])
+        );
+    }
+
+    #[test]
+    fn isolated_function_flag_mask_does_not_nominate_a_role() {
         let module = CapturedModule {
             identity: ModuleIdentity {
                 timestamp: 1,
@@ -2852,10 +3508,51 @@ mod tests {
             writable_sections: Vec::new(),
         };
 
-        assert_eq!(
-            function_flag_member_facts(&module, 0),
-            BTreeSet::from([0xE8])
-        );
+        assert_eq!(function_flags_consumer_facts(&module, 0), BTreeSet::new());
+    }
+
+    #[test]
+    fn truncated_native_dispatch_grammar_does_not_nominate_a_role() {
+        let mut bytes = native_dispatch_site(0xE8);
+        bytes.truncate(48);
+        let module = function_flags_site_module(bytes);
+
+        assert_eq!(function_flags_consumer_facts(&module, 0), BTreeSet::new());
+    }
+
+    #[test]
+    fn native_dispatch_register_clobbers_do_not_nominate_a_role() {
+        for (label, insertion, clobber) in [
+            ("tested function", 36, &[0x4D, 0x31, 0xFF][..]),
+            ("dispatch receiver", 36, &[0x4D, 0x31, 0xF6][..]),
+            ("dispatch target", 48, &[0x4D, 0x31, 0xD2][..]),
+            ("RDX argument", 48, &[0x48, 0x31, 0xD2][..]),
+            ("RCX argument", 48, &[0x48, 0x31, 0xC9][..]),
+            ("tested function via R15D", 36, &[0x45, 0x31, 0xFF][..]),
+            ("dispatch receiver via R14D", 36, &[0x45, 0x31, 0xF6][..]),
+            ("dispatch target via R10D", 48, &[0x45, 0x31, 0xD2][..]),
+            ("RDX argument via EDX", 48, &[0x31, 0xD2][..]),
+            ("RCX argument via ECX", 48, &[0x31, 0xC9][..]),
+            ("RDX argument via DL", 48, &[0xB2, 0x00][..]),
+        ] {
+            let mut bytes = native_dispatch_site(0xE8);
+            bytes.splice(insertion..insertion, clobber.iter().copied());
+            let module = function_flags_site_module(bytes);
+            assert_eq!(
+                function_flags_consumer_facts(&module, 0),
+                BTreeSet::new(),
+                "{label} clobber must break the native-dispatch def-use proof"
+            );
+        }
+    }
+
+    #[test]
+    fn state_rejection_branch_must_bypass_native_dispatch() {
+        let mut bytes = native_dispatch_site(0xE8);
+        bytes[9..13].copy_from_slice(&27_i32.to_le_bytes());
+        let module = function_flags_site_module(bytes);
+
+        assert_eq!(function_flags_consumer_facts(&module, 0), BTreeSet::new());
     }
 
     fn function_address(objects: &ObjectSnapshot, name: &str) -> u64 {
@@ -2899,7 +3596,8 @@ mod tests {
         )
         .expect("executable Native closure should break the flags-role tie");
 
-        assert_eq!(selected, 0xE8);
+        assert_eq!(selected.member_offset, 0xE8);
+        assert_eq!(selected.strengthened_count, 1);
     }
 
     #[test]
@@ -2925,7 +3623,7 @@ mod tests {
         )
         .expect("Native strengthening must follow the current live semantic closure");
 
-        assert_eq!(selected, 0xE8);
+        assert_eq!(selected.member_offset, 0xE8);
     }
 
     #[test]
@@ -2950,7 +3648,7 @@ mod tests {
         )
         .expect("null Native members on non-native functions should close");
 
-        assert_eq!(selected, 0xE8);
+        assert_eq!(selected.member_offset, 0xE8);
     }
 
     #[test]
@@ -2977,7 +3675,34 @@ mod tests {
         )
         .expect("Native is optional strengthening, not a required layout role");
 
-        assert_eq!(selected, 0xE8);
+        assert_eq!(selected.member_offset, 0xE8);
+    }
+
+    #[test]
+    fn zero_native_closures_preserve_competing_role_relevant_candidates() {
+        let module = current_build_module();
+        let module_base = 0x8000_0000;
+        let mut memory = FakeMemory::new();
+        let objects = retained_objects(&mut memory);
+        write_competing_function_flags(&mut memory, &objects);
+
+        let error = select_function_flags_with_native_evidence(
+            &memory,
+            &objects,
+            &BTreeSet::from([0xE8, 0xEC]),
+            0x50,
+            0xD0,
+            &module,
+            module_base,
+        )
+        .expect_err("no Native strengthening must preserve the base ambiguity");
+        let failure = error
+            .downcast_ref::<ReflectionRoleFailure>()
+            .expect("base ambiguity keeps typed role accounting");
+
+        assert_eq!(failure.role(), "UFunction.FunctionFlags");
+        assert_eq!(failure.accounting().viable, 2);
+        assert!(error.to_string().contains("{232, 236}"));
     }
 
     #[test]

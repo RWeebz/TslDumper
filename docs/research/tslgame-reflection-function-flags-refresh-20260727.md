@@ -1,7 +1,8 @@
 # TslGame FunctionFlags locator refresh — 2026-07-27
 
-**Status:** Accepted current-build locator and offline semantic replay. A fresh
-end-to-end live SDK capture is still required before release acceptance.
+**Status:** Accepted current-build locators and offline semantic replay for the
+role-nomination correction. A fresh end-to-end live SDK capture is still
+required before release acceptance.
 
 ## Target and build identity
 
@@ -20,6 +21,13 @@ The Ghidra program and the live module both reported the same image size. The
 accepted instruction bytes agreed exactly between the static dump and live
 memory. Tool load addresses were used only to calculate the build-scoped RVA
 below and are not production configuration.
+
+This correction applies the runtime semantic-authority policy in
+[ADR 0009](../adr/0009-runtime-semantic-offset-authority.md), the pattern-site
+provenance boundary in
+[ADR 0010](../adr/0010-pattern-assisted-bootstrap-discovery.md), and the
+exactly-one complete-layout requirement in
+[ADR 0012](../adr/0012-schema-6-complete-layout-evidence.md).
 
 ## Accepted consumer and AOB
 
@@ -51,7 +59,7 @@ Ghidra and Cheat Engine each found exactly one match. Both normalized to RVA
 normalized-alias count, distinct viable identity count, and accepted count are
 all one.
 
-## Semantic closure
+## Semantic closure and rejected linker evidence
 
 The detached current-build replay uses three retained `Function` objects:
 
@@ -61,12 +69,40 @@ The detached current-build replay uses three retained `Function` objects:
 | `DirectInvoke` | `0x40002000` | non-native, static, const |
 | `BoundInvoke` | `0x00100000` | non-native, delegate |
 
-The unrelated `+0x124` words are deliberately plausible small values `1`, `2`,
-and `3`. Code-site classification nominates only `+0xE8`, and the varied
-retained cohort closes that candidate while rejecting `+0x124`. The full
-reflection replay then selects one complete 16-role legacy UObject-backed
-layout. The focused reflection suite passed 27 tests with two operator-only
-diagnostics ignored.
+The earlier unrelated `+0x124` words remain deliberately plausible small values
+`1`, `2`, and `3`. The current regression additionally retains the complete
+UStruct linker window. That window contains two `test dword ptr [rdx+0x170]`
+instructions whose immediates are `0x10000080` and `0x400`. Both overlap bits
+used by `EFunctionFlags`, but the surrounding code links UStruct fields; it does
+not load a UFunction invocation vtable, pass the same tested UFunction into a
+native dispatch, or otherwise consume the member as FunctionFlags.
+
+Read-only live inspection of the failed capture's retained Function cohort
+confirmed why live mask heuristics cannot repair this nomination defect. Across
+14,975 retained Functions, `+0xE8` had 253 distinct flag values spanning native,
+non-native, static, const, and delegate roles. `+0x170` had 5,936 distinct
+values, was zero for 8,737 Functions, and also held pointer-shaped data; at
+least two observed qwords equaled their containing Function address. Incidental
+flag bits in those heterogeneous values let both members close under the old
+generic mask-and-cohort heuristic. The optional executable-Native closure
+strengthened neither candidate in that invocation.
+
+The corrected decoder records a typed FunctionFlags consumer fact only when a
+bounded code site contains the complete native-dispatch data flow: a separate
+object-state rejection, a 32-bit `FUNC_Native` member test and controlling
+branch, an invocation-vtable dispatch load, and the same tested UFunction passed
+into the dispatch call. The member displacement and register identities are
+decoded from the current instructions. Generic `test`, `and`, `or`, or `bt`
+mask overlap does not create that fact.
+
+The principal offline replay makes `+0x170` adversarially pass the former live
+cohort predicate, including a self-pointer-shaped value, while retaining both
+current code-site shapes. Selection still closes one complete 16-role legacy
+UObject-backed layout at the role-relevant member. A linker-only replay reports
+`UFunction.FunctionFlags` missing; two distinct complete native-dispatch sites
+remain ambiguous; equivalent sites normalize by decoded member identity. Code,
+module-base, retained-Function, catalog, scanner, and object-order relocation or
+permutation do not change the result.
 
 The containing live/static function also reads `+0x124` as a 16-bit boundary
 used by parameter-buffer initialization and copying. This supplies positive
@@ -80,6 +116,10 @@ rejection evidence that the old small-word candidate was not FunctionFlags.
 - A generic `TEST [register + 0xE8], 0x400` signature was rejected as
   over-broad: the analyzed image contains multiple such instructions. The
   surrounding native-dispatch grammar is required for uniqueness and meaning.
+- The retained `tslgame-reflection-ustruct-linker-v3` locator remains valid and
+  unique for the aggregate/link/property roles it proves. Its `+0x170` masks are
+  explicitly rejected as FunctionFlags evidence; removing the linker locator or
+  preferring the native-dispatch catalog entry would conceal the decoder defect.
 - Data signatures and direct RVA selection remain forbidden.
 - The live tools proved one matching current-invocation code site and exact
   byte agreement. They did not replace the production exactly-one retained
