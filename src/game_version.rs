@@ -266,7 +266,8 @@ mod tests {
         let process = "TslGame.exe".to_string();
         let pid = driver.get_process_id(process.clone()).unwrap();
         let module_base = driver.get_module_base(pid, process).unwrap();
-        let memory = crate::memory::LiveMemory::new(&driver, pid);
+        let protocol = driver.negotiate_read_protocol().unwrap();
+        let memory = crate::memory::LiveMemory::with_protocol(&driver, pid, protocol);
 
         let version = detect_from_memory(&memory, module_base).unwrap();
         assert!(version.starts_with('v'));

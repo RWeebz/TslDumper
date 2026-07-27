@@ -13,6 +13,7 @@ const CMD_GET_MODULE_BASE: u8 = 0x06;
 #[cfg(test)]
 const CMD_GET_PROCESS_ID: u8 = 0x05;
 const CMD_GET_DRIVER_INFO: u8 = 0x02;
+const CMD_READ_MEMORY: u8 = 0x07;
 const CMD_READ_MEMORY_V2: u8 = 0x0C;
 const CMD_BATCH_READ_V2: u8 = 0x0D;
 const STATUS_OK: u8 = 0x00;
@@ -21,6 +22,7 @@ const PACKET_ID_RESPONSE: u8 = 0xBB;
 const XOR_KEY: &[u8] = b"MySecretKey12345";
 const DRIVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const HIGH_VOLUME_DEBUG_INTERVAL: u64 = 10_000;
+const LEGACY_READ_RETRIES: usize = 1;
 pub const READ_PROTOCOL_VERSION: u8 = 2;
 const DRIVER_INFO_SIZE: usize = 8;
 pub const READ_RESULT_HEADER_SIZE: usize = 100;
@@ -32,6 +34,12 @@ const MAX_DIRECT_READ_BYTES: usize = MAX_DATA_BUFFER - READ_RESULT_HEADER_SIZE;
 /// Conservative response budget for scattered batch reads. The protocol
 /// permits 2 MiB, but the live transport is only proven reliable below a page.
 pub const BATCH_SAFE_RESPONSE_BYTES: usize = 3_800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverReadProtocol {
+    Legacy,
+    ClassifiedV2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverReadOutcome {
@@ -169,12 +177,18 @@ fn direct_read_chunk_size(remaining: u64) -> Result<u32, DriverError> {
         .map_err(|_| DriverError::BufferTooLarge)
 }
 
+fn legacy_read_chunk_size(remaining: u64) -> Result<u32, DriverError> {
+    u32::try_from(remaining.min(MAX_DATA_BUFFER as u64)).map_err(|_| DriverError::BufferTooLarge)
+}
+
 #[derive(Debug)]
 pub enum DriverError {
     Io(std::io::Error),
     InvalidRequest,
     InvalidResponse,
     InvalidStatus(u8),
+    LegacyReadFailed(u8),
+    LegacyPartialRead { requested: u32, transferred: u32 },
     BufferTooLarge,
     UnsupportedProtocol(u8),
 }
@@ -194,6 +208,19 @@ impl std::fmt::Display for DriverError {
             Self::InvalidStatus(status) => {
                 write!(formatter, "driver returned status 0x{status:02X}")
             }
+            Self::LegacyReadFailed(status) => {
+                write!(
+                    formatter,
+                    "legacy driver read failed with status 0x{status:02X}"
+                )
+            }
+            Self::LegacyPartialRead {
+                requested,
+                transferred,
+            } => write!(
+                formatter,
+                "legacy driver read returned 0x{transferred:X} of 0x{requested:X} bytes"
+            ),
             Self::BufferTooLarge => formatter.write_str("driver buffer limit exceeded"),
             Self::UnsupportedProtocol(version) => write!(
                 formatter,
@@ -235,9 +262,12 @@ impl DriverClient {
         read_response_u64(&response)
     }
 
-    pub fn require_read_protocol_v2(&self) -> Result<(), DriverError> {
+    pub fn negotiate_read_protocol(&self) -> Result<DriverReadProtocol, DriverError> {
         let (status, response) = self.send_command(CMD_GET_DRIVER_INFO, &[])?;
         require_ok(status)?;
+        if response == b"1" {
+            return Ok(DriverReadProtocol::Legacy);
+        }
         if response.len() != DRIVER_INFO_SIZE || &response[..4] != b"KDRV" {
             return Err(DriverError::InvalidResponse);
         }
@@ -245,7 +275,7 @@ impl DriverClient {
         if version != READ_PROTOCOL_VERSION || response[5..].iter().any(|byte| *byte != 0) {
             return Err(DriverError::UnsupportedProtocol(version));
         }
-        Ok(())
+        Ok(DriverReadProtocol::ClassifiedV2)
     }
 
     pub fn get_module_base(
@@ -305,6 +335,71 @@ impl DriverClient {
             result.outcome = DriverReadOutcome::Partial;
         }
         Ok(result)
+    }
+
+    pub fn read_memory_legacy(
+        &self,
+        process_id: u64,
+        address: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, DriverError> {
+        let (_, capacity) = direct_read_layout(address, size)?;
+        let _read = self.read_gate.lock();
+        let mut output = Vec::new();
+        output
+            .try_reserve(capacity)
+            .map_err(|_| DriverError::BufferTooLarge)?;
+        let mut remaining = size;
+        let mut cursor = address;
+        while remaining > 0 {
+            let chunk_size = legacy_read_chunk_size(remaining)?;
+            let mut bytes = self.read_memory_legacy_chunk(process_id, cursor, chunk_size)?;
+            if bytes.len() > chunk_size as usize {
+                return Err(DriverError::InvalidResponse);
+            }
+            if bytes.len() < chunk_size as usize {
+                return Err(DriverError::LegacyPartialRead {
+                    requested: chunk_size,
+                    transferred: u32::try_from(bytes.len())
+                        .map_err(|_| DriverError::InvalidResponse)?,
+                });
+            }
+            output.append(&mut bytes);
+            cursor = cursor
+                .checked_add(u64::from(chunk_size))
+                .ok_or(DriverError::InvalidResponse)?;
+            remaining -= u64::from(chunk_size);
+        }
+        Ok(output)
+    }
+
+    fn read_memory_legacy_chunk(
+        &self,
+        process_id: u64,
+        address: u64,
+        size: u32,
+    ) -> Result<Vec<u8>, DriverError> {
+        let mut request = Vec::with_capacity(20);
+        request.extend_from_slice(&process_id.to_le_bytes());
+        request.extend_from_slice(&address.to_le_bytes());
+        request.extend_from_slice(&size.to_le_bytes());
+        for attempt in 0..=LEGACY_READ_RETRIES {
+            let (status, response) = self.send_command(CMD_READ_MEMORY, &request)?;
+            if status == STATUS_OK {
+                return Ok(response);
+            }
+            if attempt == LEGACY_READ_RETRIES {
+                return Err(DriverError::LegacyReadFailed(status));
+            }
+            tracing::debug!(
+                process_id,
+                address = format_args!("0x{address:016X}"),
+                size,
+                status,
+                "Retrying transient legacy Kernel Driver read failure"
+            );
+        }
+        unreachable!("bounded legacy read attempts always return")
     }
 
     /// Issues one version-2 read on a fresh TCP connection and closes that
@@ -429,7 +524,10 @@ impl DriverClient {
             return Err(DriverError::BufferTooLarge);
         }
         let request_id = DRIVER_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-        let high_volume = matches!(command_id, CMD_READ_MEMORY_V2 | CMD_BATCH_READ_V2);
+        let high_volume = matches!(
+            command_id,
+            CMD_READ_MEMORY | CMD_READ_MEMORY_V2 | CMD_BATCH_READ_V2
+        );
         let high_volume_id =
             high_volume.then(|| HIGH_VOLUME_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
         let log_request = !high_volume
@@ -520,6 +618,7 @@ fn command_name(command_id: u8) -> &'static str {
         #[cfg(test)]
         CMD_GET_PROCESS_ID => "get_process_id",
         CMD_GET_DRIVER_INFO => "get_driver_info",
+        CMD_READ_MEMORY => "read_memory",
         CMD_READ_MEMORY_V2 => "read_memory_v2",
         CMD_BATCH_READ_V2 => "batch_read_v2",
         _ => "unknown",
@@ -799,6 +898,182 @@ mod tests {
         assert_eq!(result.bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(result.evidence.mapping, DriverMappingKind::Resident4K);
         assert_eq!(result.evidence.failing_address, ADDRESS);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_read_memory_returns_an_exact_payload_over_the_persistent_direct_command() {
+        const PROCESS_ID: u64 = 0x1122_3344;
+        const ADDRESS: u64 = 0x7FFE_1000;
+        const SIZE: u32 = 4;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut command_connection, _) = listener.accept().unwrap();
+
+            let mut encrypted_header = [0u8; 6];
+            command_connection
+                .read_exact(&mut encrypted_header)
+                .unwrap();
+            let header = xor_cipher(&encrypted_header);
+            assert_eq!(header[0], PACKET_ID_COMMAND);
+            assert_eq!(header[1], 0x07);
+            assert_eq!(u32::from_le_bytes(header[2..6].try_into().unwrap()), 20);
+
+            let mut encrypted_request = vec![0u8; 20];
+            command_connection
+                .read_exact(&mut encrypted_request)
+                .unwrap();
+            let mut encrypted_packet = encrypted_header.to_vec();
+            encrypted_packet.extend_from_slice(&encrypted_request);
+            let request = xor_cipher(&encrypted_packet);
+            assert_eq!(
+                u64::from_le_bytes(request[6..14].try_into().unwrap()),
+                PROCESS_ID
+            );
+            assert_eq!(
+                u64::from_le_bytes(request[14..22].try_into().unwrap()),
+                ADDRESS
+            );
+            assert_eq!(
+                u32::from_le_bytes(request[22..26].try_into().unwrap()),
+                SIZE
+            );
+
+            let bytes = [0xDE, 0xAD, 0xBE, 0xEF];
+            let mut response = Vec::with_capacity(6 + bytes.len());
+            response.push(PACKET_ID_RESPONSE);
+            response.push(STATUS_OK);
+            response.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            response.extend_from_slice(&bytes);
+            command_connection
+                .write_all(&xor_cipher(&response))
+                .unwrap();
+        });
+
+        let client = DriverClient::connect(&driver_address).unwrap();
+        let bytes = client
+            .read_memory_legacy(PROCESS_ID, ADDRESS, u64::from(SIZE))
+            .unwrap();
+
+        assert_eq!(bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_read_memory_preserves_an_explicit_driver_read_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut command_connection, _) = listener.accept().unwrap();
+            for _ in 0..=LEGACY_READ_RETRIES {
+                let mut request = [0u8; 26];
+                command_connection.read_exact(&mut request).unwrap();
+
+                let response = [PACKET_ID_RESPONSE, 0x01, 0, 0, 0, 0];
+                command_connection
+                    .write_all(&xor_cipher(&response))
+                    .unwrap();
+            }
+        });
+
+        let client = DriverClient::connect(&driver_address).unwrap();
+        let error = client.read_memory_legacy(7, 0x1000, 4).unwrap_err();
+
+        assert!(matches!(error, DriverError::LegacyReadFailed(0x01)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_read_memory_retries_one_transient_driver_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut command_connection, _) = listener.accept().unwrap();
+            let mut request = [0u8; 26];
+            command_connection.read_exact(&mut request).unwrap();
+            let failed = [PACKET_ID_RESPONSE, 0x01, 0, 0, 0, 0];
+            command_connection.write_all(&xor_cipher(&failed)).unwrap();
+
+            command_connection.read_exact(&mut request).unwrap();
+            let bytes = [0xDE, 0xAD, 0xBE, 0xEF];
+            let mut succeeded = Vec::with_capacity(6 + bytes.len());
+            succeeded.push(PACKET_ID_RESPONSE);
+            succeeded.push(STATUS_OK);
+            succeeded.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            succeeded.extend_from_slice(&bytes);
+            command_connection
+                .write_all(&xor_cipher(&succeeded))
+                .unwrap();
+        });
+
+        let client = DriverClient::connect(&driver_address).unwrap();
+
+        assert_eq!(
+            client.read_memory_legacy(7, 0x1000, 4).unwrap(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_read_memory_rejects_a_short_successful_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut command_connection, _) = listener.accept().unwrap();
+            let mut request = [0u8; 26];
+            command_connection.read_exact(&mut request).unwrap();
+
+            let payload = [0xAA, 0xBB];
+            let mut response = Vec::with_capacity(6 + payload.len());
+            response.push(PACKET_ID_RESPONSE);
+            response.push(STATUS_OK);
+            response.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            response.extend_from_slice(&payload);
+            command_connection
+                .write_all(&xor_cipher(&response))
+                .unwrap();
+        });
+
+        let client = DriverClient::connect(&driver_address).unwrap();
+        let error = client.read_memory_legacy(7, 0x1000, 4).unwrap_err();
+
+        assert!(matches!(
+            error,
+            DriverError::LegacyPartialRead {
+                requested: 4,
+                transferred: 2
+            }
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn protocol_negotiation_selects_legacy_reads_for_the_version_one_driver() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut encrypted_request = [0u8; 6];
+            connection.read_exact(&mut encrypted_request).unwrap();
+            let request = xor_cipher(&encrypted_request);
+            assert_eq!(
+                request,
+                [PACKET_ID_COMMAND, CMD_GET_DRIVER_INFO, 0, 0, 0, 0]
+            );
+
+            let response = [PACKET_ID_RESPONSE, STATUS_OK, 1, 0, 0, 0, b'1'];
+            connection.write_all(&xor_cipher(&response)).unwrap();
+        });
+
+        let client = DriverClient::connect(&driver_address).unwrap();
+
+        assert_eq!(
+            client.negotiate_read_protocol().unwrap(),
+            DriverReadProtocol::Legacy
+        );
         server.join().unwrap();
     }
 

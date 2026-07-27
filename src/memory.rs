@@ -1,5 +1,6 @@
 use crate::driver::{
-    DriverClient, DriverPagingEvidence, DriverReadOutcome as WireReadOutcome, DriverReadResult,
+    DriverClient, DriverPagingEvidence, DriverReadOutcome as WireReadOutcome, DriverReadProtocol,
+    DriverReadResult,
 };
 use anyhow::Context;
 use rayon::prelude::*;
@@ -497,11 +498,20 @@ impl MemoryReader for CapturedRanges {
 pub struct LiveMemory<'a> {
     driver: &'a DriverClient,
     pid: u64,
+    read_protocol: DriverReadProtocol,
 }
 
 impl<'a> LiveMemory<'a> {
-    pub fn new(driver: &'a DriverClient, pid: u64) -> Self {
-        Self { driver, pid }
+    pub fn with_protocol(
+        driver: &'a DriverClient,
+        pid: u64,
+        read_protocol: DriverReadProtocol,
+    ) -> Self {
+        Self {
+            driver,
+            pid,
+            read_protocol,
+        }
     }
 }
 
@@ -511,6 +521,42 @@ impl MemoryReader for LiveMemory<'_> {
     }
 
     fn read_outcome(&self, address: u64, size: usize) -> MemoryReadResult {
+        if self.read_protocol == DriverReadProtocol::Legacy {
+            return match self
+                .driver
+                .read_memory_legacy(self.pid, address, size as u64)
+            {
+                Ok(bytes) => MemoryReadResult::success(address, size, bytes),
+                Err(error @ crate::driver::DriverError::LegacyPartialRead { .. }) => {
+                    MemoryReadResult::failure(
+                        address,
+                        size,
+                        MemoryReadOutcome::Partial,
+                        format!(
+                            "Kernel Driver legacy read was partial at 0x{address:016X}+0x{size:X}: {error}"
+                        ),
+                    )
+                }
+                Err(error @ crate::driver::DriverError::LegacyReadFailed(_)) => {
+                    MemoryReadResult::failure(
+                        address,
+                        size,
+                        MemoryReadOutcome::Failed,
+                        format!(
+                            "Kernel Driver legacy read failed at 0x{address:016X}+0x{size:X}: {error}"
+                        ),
+                    )
+                }
+                Err(error) => MemoryReadResult::failure(
+                    address,
+                    size,
+                    MemoryReadOutcome::TransportFailed,
+                    format!(
+                        "Kernel Driver transport failed at 0x{address:016X}+0x{size:X}: {error}"
+                    ),
+                ),
+            };
+        }
         match self
             .driver
             .read_memory_result(self.pid, address, size as u64)
@@ -537,6 +583,12 @@ impl MemoryReader for LiveMemory<'_> {
     }
 
     fn read_batch_outcomes(&self, requests: &[(u64, usize)]) -> Vec<MemoryReadResult> {
+        if self.read_protocol == DriverReadProtocol::Legacy {
+            return requests
+                .iter()
+                .map(|&(address, size)| self.read_outcome(address, size))
+                .collect();
+        }
         // The TCP stream is protected by one mutex, so all driver operations
         // remain deliberately single-flight. Preserve partial accounting by
         // falling back to individual reads when a protocol batch fails.
@@ -677,22 +729,34 @@ impl MemoryReader for ProcessMemory {
 
 pub enum SelectedMemory {
     Process(ProcessMemory),
-    Driver { client: DriverClient, pid: u64 },
+    Driver {
+        client: DriverClient,
+        pid: u64,
+        read_protocol: DriverReadProtocol,
+    },
 }
 
 impl MemoryReader for SelectedMemory {
     fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
         match self {
             Self::Process(memory) => memory.read_bytes(address, size),
-            Self::Driver { client, pid } => LiveMemory::new(client, *pid).read_bytes(address, size),
+            Self::Driver {
+                client,
+                pid,
+                read_protocol,
+            } => LiveMemory::with_protocol(client, *pid, *read_protocol).read_bytes(address, size),
         }
     }
 
     fn read_batch_results(&self, requests: &[(u64, usize)]) -> Vec<anyhow::Result<Vec<u8>>> {
         match self {
             Self::Process(memory) => memory.read_batch_results(requests),
-            Self::Driver { client, pid } => {
-                LiveMemory::new(client, *pid).read_batch_results(requests)
+            Self::Driver {
+                client,
+                pid,
+                read_protocol,
+            } => {
+                LiveMemory::with_protocol(client, *pid, *read_protocol).read_batch_results(requests)
             }
         }
     }
@@ -700,8 +764,12 @@ impl MemoryReader for SelectedMemory {
     fn read_outcome(&self, address: u64, size: usize) -> MemoryReadResult {
         match self {
             Self::Process(memory) => memory.read_outcome(address, size),
-            Self::Driver { client, pid } => {
-                LiveMemory::new(client, *pid).read_outcome(address, size)
+            Self::Driver {
+                client,
+                pid,
+                read_protocol,
+            } => {
+                LiveMemory::with_protocol(client, *pid, *read_protocol).read_outcome(address, size)
             }
         }
     }
@@ -709,9 +777,12 @@ impl MemoryReader for SelectedMemory {
     fn read_batch_outcomes(&self, requests: &[(u64, usize)]) -> Vec<MemoryReadResult> {
         match self {
             Self::Process(memory) => memory.read_batch_outcomes(requests),
-            Self::Driver { client, pid } => {
-                LiveMemory::new(client, *pid).read_batch_outcomes(requests)
-            }
+            Self::Driver {
+                client,
+                pid,
+                read_protocol,
+            } => LiveMemory::with_protocol(client, *pid, *read_protocol)
+                .read_batch_outcomes(requests),
         }
     }
 }
@@ -784,9 +855,13 @@ impl AttachedProcess {
             MemoryTransport::Driver => {
                 let client = DriverClient::connect(driver_address)
                     .context("connect explicit kernel-driver memory transport")?;
-                client
-                    .require_read_protocol_v2()
-                    .context("negotiate trustworthy Kernel Driver read protocol")?;
+                let read_protocol = client
+                    .negotiate_read_protocol()
+                    .context("negotiate Kernel Driver read protocol")?;
+                tracing::info!(
+                    read_protocol = ?read_protocol,
+                    "Kernel Driver read protocol negotiated"
+                );
                 let module_base = client
                     .get_module_base(selected_pid, process.to_owned())
                     .context("resolve target module through kernel driver")?;
@@ -794,6 +869,7 @@ impl AttachedProcess {
                     SelectedMemory::Driver {
                         client,
                         pid: selected_pid,
+                        read_protocol,
                     },
                     selected_pid,
                     module_base,
@@ -1060,7 +1136,10 @@ impl MemoryReader for FakeMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
 
     struct FakeWindowLookup(Option<(u32, u32)>);
 
@@ -1183,6 +1262,139 @@ mod tests {
             assert_eq!(evidence.failing_address, 0xDEAD_BEEF);
             assert_eq!(evidence.physical_copy_transferred, transferred as u32);
         }
+    }
+
+    #[test]
+    fn live_memory_uses_the_negotiated_legacy_direct_read_protocol() {
+        let xor = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ b"MySecretKey12345"[index % 16])
+                .collect::<Vec<_>>()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut command_connection, _) = listener.accept().unwrap();
+            let mut request = [0u8; 26];
+            command_connection.read_exact(&mut request).unwrap();
+
+            let bytes = [0xDE, 0xAD, 0xBE, 0xEF];
+            let mut response = vec![0xBB, 0x00, 4, 0, 0, 0];
+            response.extend_from_slice(&bytes);
+            command_connection.write_all(&xor(&response)).unwrap();
+        });
+        let client = DriverClient::connect(&driver_address).unwrap();
+        let memory =
+            LiveMemory::with_protocol(&client, 7, crate::driver::DriverReadProtocol::Legacy);
+
+        assert_eq!(
+            memory.read_bytes(0x1000, 4).unwrap(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_live_memory_batches_as_individual_direct_reads() {
+        let xor = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ b"MySecretKey12345"[index % 16])
+                .collect::<Vec<_>>()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut persistent_connection, _) = listener.accept().unwrap();
+            for value in [0xAA, 0xBB] {
+                let mut encrypted_request = [0u8; 26];
+                persistent_connection
+                    .read_exact(&mut encrypted_request)
+                    .unwrap();
+                let request = xor(&encrypted_request);
+                assert_eq!(request[1], 0x07);
+                let mut response = vec![0xBB, 0x00, 4, 0, 0, 0];
+                response.extend_from_slice(&[value; 4]);
+                persistent_connection.write_all(&xor(&response)).unwrap();
+            }
+        });
+        let client = DriverClient::connect(&driver_address).unwrap();
+        let memory =
+            LiveMemory::with_protocol(&client, 7, crate::driver::DriverReadProtocol::Legacy);
+
+        let outcomes = memory.read_batch_outcomes(&[(0x1000, 4), (0x2000, 4)]);
+
+        assert!(outcomes.iter().all(MemoryReadResult::is_full_success));
+        assert_eq!(outcomes[0].bytes, vec![0xAA; 4]);
+        assert_eq!(outcomes[1].bytes, vec![0xBB; 4]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn driver_attachment_uses_the_protocol_advertised_by_the_server() {
+        fn xor(bytes: &[u8]) -> Vec<u8> {
+            bytes
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ b"MySecretKey12345"[index % 16])
+                .collect()
+        }
+
+        fn read_packet(stream: &mut std::net::TcpStream) -> Vec<u8> {
+            let mut encrypted_header = [0u8; 6];
+            stream.read_exact(&mut encrypted_header).unwrap();
+            let header = xor(&encrypted_header);
+            let size = u32::from_le_bytes(header[2..6].try_into().unwrap()) as usize;
+            let mut encrypted_data = vec![0u8; size];
+            stream.read_exact(&mut encrypted_data).unwrap();
+            let mut encrypted_packet = encrypted_header.to_vec();
+            encrypted_packet.extend_from_slice(&encrypted_data);
+            xor(&encrypted_packet)
+        }
+
+        fn write_response(stream: &mut std::net::TcpStream, payload: &[u8]) {
+            let mut response = vec![0xBB, 0x00];
+            response.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            response.extend_from_slice(payload);
+            stream.write_all(&xor(&response)).unwrap();
+        }
+
+        const MODULE_BASE: u64 = 0x7FF7_D83A_0000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let driver_address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut persistent_connection, _) = listener.accept().unwrap();
+            let info = read_packet(&mut persistent_connection);
+            assert_eq!(info[1], 0x02);
+            write_response(&mut persistent_connection, b"1");
+
+            let module = read_packet(&mut persistent_connection);
+            assert_eq!(module[1], 0x06);
+            write_response(&mut persistent_connection, &MODULE_BASE.to_le_bytes());
+
+            let read = read_packet(&mut persistent_connection);
+            assert_eq!(read[1], 0x07);
+            write_response(&mut persistent_connection, &[1, 2, 3, 4]);
+        });
+
+        let attached = AttachedProcess::attach_pid(
+            MemoryTransport::Driver,
+            7,
+            "TslGame.exe",
+            &driver_address,
+            MemoryTuning::default(),
+        )
+        .unwrap();
+
+        assert_eq!(attached.module_base, MODULE_BASE);
+        assert_eq!(
+            attached.memory.read_bytes(0x1000, 4).unwrap(),
+            vec![1, 2, 3, 4]
+        );
+        server.join().unwrap();
     }
 
     struct CountingMemory {

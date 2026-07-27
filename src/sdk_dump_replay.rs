@@ -1000,10 +1000,10 @@ fn run_driver_protocol_replay(
     let server = DriverReplayServer::start(Arc::clone(&memory), malformed_batch_once);
     let client = crate::driver::DriverClient::connect(&server.address)
         .expect("connect production DriverClient to replay server");
-    client
-        .require_read_protocol_v2()
+    let protocol = client
+        .negotiate_read_protocol()
         .expect("negotiate replay read protocol");
-    let live = crate::memory::LiveMemory::new(&client, REPLAY_PROCESS_ID);
+    let live = crate::memory::LiveMemory::with_protocol(&client, REPLAY_PROCESS_ID, protocol);
     let result = (|| {
         let captured = crate::bootstrap::capture_executable_sections(&live, MODULE_BASE)?;
         assert_eq!(captured.identity, module.identity);
