@@ -178,7 +178,13 @@ pub struct DecodedCatalogEntry {
     pub target: PatternTargetKind,
     pub decoder: PatternDecoderKind,
     pub decoded: DecodedCandidateCatalog,
+    xe_decrypt_storage_candidates: Vec<DecodedXeDecryptStorageCandidate>,
     gnames_root_recipes: Vec<DecodedGNamesRootRecipe>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DecodedXeDecryptStorageCandidate {
+    pub routine_storage_rva: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -569,6 +575,58 @@ fn decode_instructions(module: &CapturedModule, rva: u32) -> Option<Vec<Instruct
     (!instructions.is_empty()).then_some(instructions)
 }
 
+fn decode_xe_decrypt_storage_candidates(
+    module: &CapturedModule,
+    decoded: &DecodedCandidateCatalog,
+) -> Vec<DecodedXeDecryptStorageCandidate> {
+    decoded
+        .raw_site_rvas
+        .iter()
+        .filter_map(|site_rva| decode_instructions(module, *site_rva))
+        .flat_map(|instructions| {
+            instructions
+                .windows(8)
+                .filter_map(|window| {
+                    let guard = &window[0];
+                    let source = &window[1];
+                    let branch = &window[2];
+                    let routine = &window[3];
+                    let source_argument = &window[4];
+                    let key_argument = &window[5];
+                    let call = &window[6];
+                    let result = &window[7];
+                    let guarded = guard.mnemonic() == Mnemonic::Cmp
+                        && guard.op0_kind() == OpKind::Memory
+                        && guard.memory_base() == Register::RIP
+                        && guard.try_immediate(1).ok() == Some(0);
+                    let source_loaded = rip_load(source, Register::RCX).is_some();
+                    let branches_to_fallback = branch.mnemonic() == Mnemonic::Jne
+                        && branch.op0_kind() == OpKind::NearBranch64;
+                    let keyed = key_argument.mnemonic() == Mnemonic::Mov
+                        && key_argument.op0_kind() == OpKind::Register
+                        && key_argument.op0_register() == Register::ECX
+                        && key_argument.op1_kind() == OpKind::Immediate32;
+                    (guarded
+                        && source_loaded
+                        && branches_to_fallback
+                        && register_move(source_argument, Register::RDX, Register::RCX)
+                        && keyed
+                        && indirect_rax_call(call)
+                        && register_move(result, Register::RDX, Register::RAX))
+                    .then(|| rip_load(routine, Register::RAX))
+                    .flatten()
+                    .filter(|rva| *rva != 0 && *rva < module.identity.image_size)
+                    .map(|routine_storage_rva| DecodedXeDecryptStorageCandidate {
+                        routine_storage_rva,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn register_move(instruction: &Instruction, target: Register, source: Register) -> bool {
     instruction.mnemonic() == Mnemonic::Mov
         && instruction.op0_kind() == OpKind::Register
@@ -866,21 +924,29 @@ impl ValidatedPatternCatalog {
                     entry.max_matches
                 );
             }
-            let gnames_root_recipes = match entry.decoder {
-                PatternDecoderKind::GNamesUnrealNamesAccessorV1 => {
-                    decode_gnames_root_recipes(module, &decoded)
-                }
-                _ => Vec::new(),
-            };
-            if entry.decoder == PatternDecoderKind::GNamesUnrealNamesAccessorV1 {
-                decoded.decoded_candidate_count =
-                    gnames_root_recipes.len().try_into().unwrap_or(u32::MAX);
+            let (xe_decrypt_storage_candidates, gnames_root_recipes, typed_candidate_count) =
+                match entry.decoder {
+                    PatternDecoderKind::XeDecryptStorageV1 => {
+                        let candidates = decode_xe_decrypt_storage_candidates(module, &decoded);
+                        let count = candidates.len().try_into().unwrap_or(u32::MAX);
+                        (candidates, Vec::new(), Some(count))
+                    }
+                    PatternDecoderKind::GNamesUnrealNamesAccessorV1 => {
+                        let recipes = decode_gnames_root_recipes(module, &decoded);
+                        let count = recipes.len().try_into().unwrap_or(u32::MAX);
+                        (Vec::new(), recipes, Some(count))
+                    }
+                    _ => (Vec::new(), Vec::new(), None),
+                };
+            if let Some(count) = typed_candidate_count {
+                decoded.decoded_candidate_count = count;
             }
             entries.push(DecodedCatalogEntry {
                 id: entry.id.clone(),
                 target: entry.target,
                 decoder: entry.decoder,
                 decoded,
+                xe_decrypt_storage_candidates,
                 gnames_root_recipes,
             });
         }
@@ -966,6 +1032,12 @@ impl DecodedPatternCatalog {
             .collect()
     }
 
+    pub fn xe_decrypt_storage_candidates(&self) -> BTreeSet<DecodedXeDecryptStorageCandidate> {
+        self.entries_for(PatternTargetKind::XeDecrypt)
+            .flat_map(|entry| entry.xe_decrypt_storage_candidates.iter().copied())
+            .collect()
+    }
+
     /// Initialization smoke gate only.  This proves that a research-seeded
     /// grammar still enumerates decodable current-module instructions; it does
     /// not accept any candidate or replace target-specific live semantics.
@@ -994,6 +1066,11 @@ impl DecodedPatternCatalog {
     pub fn rip_relative_targets(&self, target: PatternTargetKind) -> BTreeSet<u32> {
         let mut targets = BTreeSet::new();
         for entry in self.entries_for(target) {
+            if entry.decoder == PatternDecoderKind::XeDecryptStorageV1 {
+                // XeDecrypt has a closed candidate type and a target-specific
+                // accessor; never reinterpret its other RIP operands here.
+                continue;
+            }
             for candidate in &entry.decoded.candidates {
                 for address in &candidate.rip_relative_targets {
                     if let Ok(rva) = u32::try_from(*address) {
@@ -1311,10 +1388,18 @@ patterns:
             decoded.decoded_candidate_count(PatternTargetKind::XeDecrypt),
             1
         );
+        assert_eq!(
+            decoded.xe_decrypt_storage_candidates(),
+            BTreeSet::from([DecodedXeDecryptStorageCandidate {
+                routine_storage_rva: storage_rva,
+            }]),
+            "the closed XeDecrypt decoder must exclude guard and source-data RIP operands"
+        );
         assert!(
             decoded
                 .rip_relative_targets(PatternTargetKind::XeDecrypt)
-                .contains(&storage_rva)
+                .is_empty(),
+            "typed XeDecrypt candidates must not leak through the generic RIP-target accessor"
         );
     }
 
@@ -1383,6 +1468,7 @@ patterns:
                     raw_site_rvas: vec![],
                     candidates: vec![],
                 },
+                xe_decrypt_storage_candidates: vec![],
                 gnames_root_recipes: vec![],
             }],
         };
@@ -1451,7 +1537,7 @@ patterns:
             .unwrap();
         let mut bytes = vec![0x90; 0x40];
         for start in [0x00usize, 0x10] {
-            bytes[start..start + 3].copy_from_slice(&[0x48, 0x8B, 0x05]);
+            bytes[start..start + 3].copy_from_slice(&[0x48, 0x8B, 0x15]);
             let target = 0x30i64;
             let displacement = target - (start as i64 + 7);
             bytes[start + 3..start + 7].copy_from_slice(&(displacement as i32).to_le_bytes());
@@ -1469,9 +1555,9 @@ patterns:
             writable_sections: vec![],
         };
         let decoded = catalog.decode_all(&module).unwrap();
-        assert_eq!(decoded.raw_site_count(PatternTargetKind::XeDecrypt), 2);
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::GObjects), 2);
         assert_eq!(
-            decoded.rip_relative_targets(PatternTargetKind::XeDecrypt),
+            decoded.rip_relative_targets(PatternTargetKind::GObjects),
             BTreeSet::from([0x30])
         );
     }

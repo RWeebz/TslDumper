@@ -1424,9 +1424,26 @@ fn decoded_xe_executable_extent(
     memory: &impl crate::memory::MemoryReader,
     function_address: u64,
 ) -> anyhow::Result<u32> {
-    let bytes = memory.read_bytes(function_address, MAX_XE_EXECUTABLE_EXTENT)?;
-    let extent = crate::decrypt::decoded_xe_routine_extent(function_address, &bytes)?;
-    u32::try_from(extent).map_err(|_| anyhow::anyhow!("XeDecrypt executable extent exceeds u32"))
+    let mut probe_size = MIN_XE_EXECUTABLE_EXTENT as usize;
+    loop {
+        let bytes = memory
+            .read_bytes(function_address, probe_size)
+            .with_context(|| {
+                format!(
+                    "read 0x{probe_size:X}-byte XeDecrypt extent probe at 0x{function_address:016X}"
+                )
+            })?;
+        match crate::decrypt::decoded_xe_routine_extent(function_address, &bytes) {
+            Ok(extent) => {
+                return u32::try_from(extent)
+                    .map_err(|_| anyhow::anyhow!("XeDecrypt executable extent exceeds u32"));
+            }
+            Err(_) if probe_size < MAX_XE_EXECUTABLE_EXTENT => {
+                probe_size = probe_size.saturating_mul(2).min(MAX_XE_EXECUTABLE_EXTENT);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn discover_xe_decrypt(
@@ -1615,11 +1632,7 @@ pub(crate) fn discover_xe_decrypt_from_catalog(
     use crate::pattern_catalog::PatternTargetKind;
 
     let mut evidence = catalog_family_evidence(catalog, PatternTargetKind::XeDecrypt);
-    let targets = catalog_rip_targets(
-        catalog,
-        PatternTargetKind::XeDecrypt,
-        captured_module.identity.image_size,
-    );
+    let targets = catalog.xe_decrypt_storage_candidates();
     if targets.is_empty() {
         anyhow::bail!(
             "validated XeDecrypt catalog alternatives decoded no in-image routine-storage targets"
@@ -1629,7 +1642,8 @@ pub(crate) fn discover_xe_decrypt_from_catalog(
     let mut candidates = BTreeMap::<XeDecryptSemanticIdentity, DiscoveredDecrypt>::new();
     let mut viable_storage_targets = 0u32;
     let mut read_failures = Vec::new();
-    for storage_rva in targets {
+    for target in targets {
+        let storage_rva = target.routine_storage_rva;
         match discovered_xe_from_storage(memory, module_base, storage_rva, &keyed_storage_rvas) {
             Ok(candidate) => match xe_decrypt_semantic_identity(memory, module_base, &candidate) {
                 Ok(identity) => {

@@ -1373,10 +1373,21 @@ mod tests {
         component_reads: Mutex<BTreeMap<u64, u32>>,
         velocity_epoch_started: Mutex<Option<Instant>>,
         registry_reads: AtomicUsize,
+        read_limit_by_start: BTreeMap<u64, u64>,
     }
 
     impl MemoryReader for TemporalReplayMemory {
         fn read_bytes(&self, address: u64, size: usize) -> anyhow::Result<Vec<u8>> {
+            if let Some(limit) = self.read_limit_by_start.get(&address) {
+                let end = address
+                    .checked_add(u64::try_from(size)?)
+                    .context("replay read range overflow")?;
+                if end > *limit {
+                    anyhow::bail!(
+                        "replay read at 0x{address:016X}+0x{size:X} crosses the readable routine boundary 0x{limit:016X}"
+                    );
+                }
+            }
             if (GOBJECTS_ARRAY..GOBJECTS_ARRAY + 0x10_000).contains(&address) {
                 self.registry_reads.fetch_add(1, Ordering::Relaxed);
             }
@@ -1561,6 +1572,27 @@ mod tests {
         bytes[cursor..cursor + 3].copy_from_slice(&[0x48, 0x31, 0xD0]); // xor rax, rdx
         cursor += 6; // retain three NOPs so the decoded extent is bounded but >= 16
         bytes[cursor] = 0xC3;
+        bytes
+    }
+
+    fn xe_consumer(site_rva: u32, routine_storage_rva: u32, tag: u8) -> Vec<u8> {
+        let mut bytes = write_rip_instruction([0x48, 0x83, 0x3D], site_rva, XE_KEYED_STORAGE_RVA);
+        bytes.push(0);
+        bytes.extend(write_rip_instruction(
+            [0x48, 0x8B, 0x0D],
+            site_rva + bytes.len() as u32,
+            GNAMES_STORAGE_RVA,
+        ));
+        bytes.extend([0x75, 0x17]);
+        bytes.extend(write_rip_instruction(
+            [0x48, 0x8B, 0x05],
+            site_rva + bytes.len() as u32,
+            routine_storage_rva,
+        ));
+        bytes.extend([0x48, 0x8B, 0xD1]);
+        bytes.push(0xB9);
+        bytes.extend(0x41A7_002Du32.to_le_bytes());
+        bytes.extend([0xFF, 0xD0, 0x48, 0x8B, 0xD0, tag, 0xC3]);
         bytes
     }
 
@@ -2337,25 +2369,12 @@ mod tests {
                 ExecutableSection {
                     name: ".xe".into(),
                     rva: xe_site,
-                    bytes: {
-                        let mut bytes =
-                            write_rip_instruction([0x48, 0x8B, 0x05], xe_site, XE_STORAGE_RVA);
-                        bytes.extend([0x90, 0x90, 0xC3]);
-                        bytes
-                    },
+                    bytes: xe_consumer(xe_site, XE_STORAGE_RVA, 0x90),
                 },
                 ExecutableSection {
                     name: ".xe-alias".into(),
                     rva: xe_alias_site,
-                    bytes: {
-                        let mut bytes = write_rip_instruction(
-                            [0x48, 0x8B, 0x05],
-                            xe_alias_site,
-                            XE_ALIAS_STORAGE_RVA,
-                        );
-                        bytes.extend([0x90, 0x91, 0xC3]);
-                        bytes
-                    },
+                    bytes: xe_consumer(xe_alias_site, XE_ALIAS_STORAGE_RVA, 0x91),
                 },
                 ExecutableSection {
                     name: ".gnames".into(),
@@ -2449,13 +2468,13 @@ mod tests {
                 catalog_entry(
                     "xe",
                     PatternTargetKind::XeDecrypt,
-                    "48 8B 05 ?? ?? ?? ?? 90 90",
+                    "48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0 90",
                     PatternDecoderKind::XeDecryptStorageV1,
                 ),
                 catalog_entry(
                     "xe-alias",
                     PatternTargetKind::XeDecrypt,
-                    "48 8B 05 ?? ?? ?? ?? 90 91",
+                    "48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0 91",
                     PatternDecoderKind::XeDecryptStorageV1,
                 ),
                 catalog_entry(
@@ -2516,6 +2535,7 @@ mod tests {
                 component_reads: Mutex::new(BTreeMap::new()),
                 velocity_epoch_started: Mutex::new(None),
                 registry_reads: AtomicUsize::new(0),
+                read_limit_by_start: BTreeMap::new(),
             },
         }
     }
@@ -2727,6 +2747,40 @@ mod tests {
         }));
         drop(staging);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn current_schema_replay_accepts_bounded_xedecrypt_routine_reads() {
+        let mut replay = current_schema_replay();
+        for storage_rva in [
+            XE_STORAGE_RVA,
+            XE_KEYED_STORAGE_RVA,
+            XE_SECONDARY_STORAGE_RVA,
+        ] {
+            let routine = replay
+                .memory
+                .read_u64(REPLAY_MODULE_BASE + u64::from(storage_rva))
+                .expect("replay routine storage is readable");
+            replay
+                .memory
+                .read_limit_by_start
+                .insert(routine, routine + 64);
+        }
+
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::first_milestone(),
+            "bounded-xe-routine-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .expect("bounded readable XeDecrypt routines must complete live capture");
+
+        assert_eq!(result.summary.names_reported, 64);
+        assert_eq!(result.summary.objects_reported, 39);
     }
 
     #[test]
