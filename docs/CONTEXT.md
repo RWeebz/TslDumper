@@ -4,7 +4,7 @@ This document is the normative domain and production-authority guide for the
 Dumper workspace. ADRs record why the architecture changed; this document states
 the rules contributors must apply now. If historical documentation conflicts
 with this guide, follow ADR 0009 as scoped by ADRs 0014, 0021, 0022, 0023, 0026,
-and 0027 and this guide.
+0027, and 0028 and this guide.
 
 ## Production authority models
 
@@ -18,7 +18,7 @@ Production has two explicit, non-fallback authority models:
    mapped state varies by invocation.
    It may supply the reviewed XeDecrypt, GNames, GObjects, UObject, and V3
    reflection recipes needed to emit C++ SDK headers, NamesDump, ObjectsDump,
-   and a schema-16 SDK index with a distinct pinned authority binding. It
+   and a schema-17 SDK index with a distinct pinned authority binding. It
    performs no Runtime Semantic Discovery and stops after transactional SDK
    publication. A later explicit detached Offset Generator session may consume
    the pinned index only for exact reflected-property workflows.
@@ -425,9 +425,9 @@ _Avoid_: Runtime Discovery Request, offset checklist, interactive live traversal
 ### Runtime Discovery Target
 
 A consumer-selected terminal role such as Actor List, Actor GC List, Local Pawn,
-Camera Manager, or Root Component. Selecting a target includes every prerequisite edge
-needed to reach and validate that terminal; prerequisite offsets are not
-independent user choices.
+Camera Manager, Root Component, or Component Transform. Selecting a target
+includes every prerequisite edge needed to reach and validate that terminal;
+prerequisite offsets are not independent user choices.
 
 Each selected target is independently atomic: it contributes either one
 complete accepted recipe or one typed omission. One target's omission does not
@@ -462,6 +462,13 @@ additionally records every candidate's raw and Xe-decoded values, rejection
 predicates, dependency failures, and ephemeral live addresses using canonical
 `0x...` strings. Those debug fields are diagnostic only and never enter the
 authoritative provenance artifact.
+
+The selected Discovery Report also contains a **Live Runtime Capture Catalog**.
+Its eager-target inventory exactly matches the capture request and records each
+target outcome, its dependency-closed publication-selection state, and the
+status of every required Runtime Discovery ID. Absence from this inventory
+means the discovery is not part of eager live capture; it must not be inferred
+from an unrelated reflected item or external-coverage placeholder.
 
 For the full production pipeline, `--output <directory>` is the single artifact
 destination. That directory contains the SDK tree and fixed files
@@ -693,11 +700,11 @@ remain visible and save losslessly, while capability checks block publication.
 The optional, versioned, numeric-free portion of detached publication intent
 that inventories the reviewed external-consumer symbol set. Each entry is
 classified as Core, Core Supporting, GObjects Reflection, Runtime Semantic
-Discovery, deterministic composition, an explicit compatibility mapping, or a
-typed unresolved requirement. It may name canonical catalog items, target
-recipes, projections, and missing Runtime Discovery IDs; it may not contain an
-offset, RVA, address, pointer recipe, accepted value, historical value, or
-fallback.
+Discovery, deterministic composition, an explicit compatibility mapping, a
+typed unresolved requirement, or a suspicious candidate. It may name canonical
+catalog items, target recipes, projections, and missing Runtime Discovery IDs;
+it may not contain an offset, RVA, address, pointer recipe, accepted value,
+historical value, or fallback.
 
 When present, the contract is complete and closed. Unknown, missing, duplicate,
 or semantically changed mappings block publication. Accepted entries must map
@@ -708,6 +715,12 @@ Rust or C++ placeholder. Legacy names do not rename canonical authority:
 `LOCAL_PLAYER` maps to the `LOCAL_PLAYERS` array contract, the flattened legacy
 Actors entry maps to the separate Actor Container and Actor Array roles, and
 legacy `MESH_3P` maps to canonical `MESH_3P_WEAPON`.
+
+A suspicious candidate pairs one independently authorized canonical item with
+an unresolved external requirement for research presentation. It never aliases,
+renames, or transfers authority between them. The canonical item may emit with
+its own exact provenance; the unresolved external name receives no constant and
+retains its non-unique discovery status and missing-authority diagnostic.
 
 _Avoid_: external values manifest, compatibility fallback table, accepted
 address inventory.
@@ -1060,7 +1073,7 @@ the module interface.
 Build-pinned tests additionally cover the complete identity conjunction before
 memory reads, bounded locator cardinality/extraction, fixed corruption cases,
 one complete walk per registry, the reviewed V3 address-selected decoder,
-retained-only rendering, transactional publication of the schema-16 index and
+retained-only rendering, transactional publication of the schema-17 index and
 canonical companion set, the absence of semantic and post-SDK work, and
 byte-identical output across Memory Transports. Detached tests bind the sibling
 overlay, derive TUI capabilities from authority, preserve unsupported manifest

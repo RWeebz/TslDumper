@@ -3426,6 +3426,27 @@ mod tests {
         gnames.inner_storage_rva = Some(gnames.storage_rva - 0x20);
         gnames.inner_resume_operation = Some(2);
         snapshot.runtime_request = RuntimeDiscoveryRequest::all_supported();
+        for discovery in crate::runtime_selection::RuntimeDiscoveryTargetId::ALL
+            .into_iter()
+            .flat_map(crate::runtime_selection::RuntimeDiscoveryTargetId::required_discoveries)
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if snapshot
+                .runtime_discoveries
+                .iter()
+                .all(|record| record.id != discovery)
+            {
+                snapshot.runtime_discoveries.push(
+                    crate::capture_profile::unsupported_optional_record(
+                        discovery,
+                        snapshot.provenance.build.clone(),
+                        snapshot.provenance.capture_id.clone(),
+                        "TUI fixture retained a typed eager omission",
+                    ),
+                );
+            }
+        }
         snapshot.runtime_target_outcomes = crate::live_capture::build_target_outcomes(&snapshot);
         snapshot.verify_eager_runtime_accounting().unwrap();
         snapshot

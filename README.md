@@ -96,7 +96,7 @@ are replaced.
 ## Dump the build-pinned SDK
 
 This route produces the raw and canonical C++ SDKs, Canonical Name Overlay,
-schema-16 pinned SDK index, and text dumps without semantic discovery or runtime
+schema-17 pinned SDK index, and text dumps without semantic discovery or runtime
 offset generation. It fails unless the complete target identity matches the
 reviewed build pinned in the source.
 
@@ -134,7 +134,7 @@ mixed manifest publishes nothing.
 
 ## Generate selected offsets from an existing capture
 
-The SDK index must use schema 16 (schema 15 is the only readable prior schema).
+The SDK index must use schema 17 (schema 16 is the only readable prior schema).
 A semantic index must contain complete eager outcomes for all supported runtime
 targets; `offset-selections.toml` chooses only which outcomes to publish. A pinned index instead
 requires its capture-bound sibling Canonical Name Overlay and supports only

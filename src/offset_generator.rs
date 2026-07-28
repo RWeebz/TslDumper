@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 9;
+pub const SELECTION_SCHEMA_VERSION: u32 = 10;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
-pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 1;
+pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 2;
 
 const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
     "XENUINE_DECRYPT",
@@ -122,6 +122,9 @@ impl SelectionManifest {
         {
             output.insert("OBJECT_ID".into());
         }
+        if let Some(coverage) = &self.external_consumer_coverage {
+            output.extend(external_coverage_placeholder_items(coverage));
+        }
         Ok(output)
     }
 
@@ -143,7 +146,7 @@ impl ExternalConsumerCoverageContract {
     /// The reviewed semantic inventory from the external `address.rs` audit.
     /// It intentionally contains no numeric value, address, RVA, pointer
     /// recipe, or previous capture result.
-    pub fn external_address_table_v1() -> Self {
+    pub fn external_address_table_v2() -> Self {
         use ExternalConsumerAuthorityClass as Authority;
         use ExternalConsumerCompatibility as Compatibility;
         use ExternalConsumerCoverageMapping as Mapping;
@@ -167,6 +170,15 @@ impl ExternalConsumerCoverageContract {
                 missing_authority: ExternalConsumerMissingAuthority::RuntimeSemanticDiscovery,
             },
         };
+        let suspicious =
+            |external_name: &str, candidate_item: &str, discovery| ExternalConsumerCoverageEntry {
+                external_name: external_name.into(),
+                mapping: Mapping::SuspiciousCandidate {
+                    candidate_item: candidate_item.into(),
+                    discovery,
+                    missing_authority: ExternalConsumerMissingAuthority::RuntimeSemanticDiscovery,
+                },
+            };
 
         Self {
             version: EXTERNAL_CONSUMER_COVERAGE_VERSION,
@@ -218,10 +230,15 @@ impl ExternalConsumerCoverageContract {
                 canonical("GENDER", "GENDER", Authority::GObjectsReflection),
                 unresolved("BONE_ARRAY", RuntimeOffsetId::BoneArray),
                 canonical("MESH", "MESH", Authority::GObjectsReflection),
-                unresolved("COMPONENT_TO_WORLD", RuntimeOffsetId::ComponentToWorld),
-                unresolved(
+                canonical(
+                    "COMPONENT_TO_WORLD",
+                    "COMPONENT_TO_WORLD",
+                    Authority::RuntimeSemanticDiscovery,
+                ),
+                canonical(
                     "ACTOR_ROOT_COMPONENT_POSITION",
-                    RuntimeOffsetId::RootComponentTranslation,
+                    "ACTOR_ROOT_COMPONENT_POSITION",
+                    Authority::RuntimeSemanticDiscovery,
                 ),
                 unresolved("COMPONENT_VELOCITY", RuntimeOffsetId::ComponentVelocity),
                 canonical(
@@ -264,7 +281,11 @@ impl ExternalConsumerCoverageContract {
                     "TRAJECTORY_CONFIG",
                     Authority::GObjectsReflection,
                 ),
-                unresolved("TRAJECTORY_GRAVITY_Z", RuntimeOffsetId::TrajectoryGravityZ),
+                suspicious(
+                    "TRAJECTORY_GRAVITY_Z",
+                    "GRAVITY_SCALE",
+                    RuntimeOffsetId::TrajectoryGravityZ,
+                ),
                 compatibility(
                     "MESH_3P",
                     Compatibility::CanonicalItem {
@@ -352,6 +373,11 @@ pub enum ExternalConsumerCoverageMapping {
         mapping: ExternalConsumerCompatibility,
     },
     Unresolved {
+        discovery: RuntimeOffsetId,
+        missing_authority: ExternalConsumerMissingAuthority,
+    },
+    SuspiciousCandidate {
+        candidate_item: String,
         discovery: RuntimeOffsetId,
         missing_authority: ExternalConsumerMissingAuthority,
     },
@@ -660,17 +686,17 @@ pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
         .and_then(|value| u32::try_from(value).ok());
     if schema_version == Some(4) {
         anyhow::bail!(
-            "selection manifest schema 4 predates Runtime Publication Selection, the locked Combined Selected Offset Layout, and External Consumer Coverage; rebuild and save a schema-9 manifest instead of silently inserting publication intent"
+            "selection manifest schema 4 predates Runtime Publication Selection, the locked Combined Selected Offset Layout, and External Consumer Coverage; rebuild and save a schema-10 manifest instead of silently inserting publication intent"
         );
     }
     if schema_version == Some(5) {
         anyhow::bail!(
-            "selection manifest schema 5 predates locked Core layout items, Runtime Publication Selection, and External Consumer Coverage; create a schema-9 manifest"
+            "selection manifest schema 5 predates locked Core layout items, Runtime Publication Selection, and External Consumer Coverage; create a schema-10 manifest"
         );
     }
     if matches!(schema_version, Some(7 | 8)) {
         anyhow::bail!(
-            "selection manifest schema {} requires explicit interactive migration to schema 9 so dependency-closed recipes and External Consumer Coverage are reviewed",
+            "selection manifest schema {} requires explicit interactive migration to schema 10 so dependency-closed recipes and External Consumer Coverage are reviewed",
             schema_version.expect("matched schema")
         );
     }
@@ -712,7 +738,7 @@ pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestRe
     }
     if matches!(schema_version, Some(5 | 6)) {
         anyhow::bail!(
-            "selection manifest schema {} cannot represent Runtime Publication Selection, locked Core identities, and External Consumer Coverage; create a schema-9 manifest",
+            "selection manifest schema {} cannot represent Runtime Publication Selection, locked Core identities, and External Consumer Coverage; create a schema-10 manifest",
             schema_version.expect("matched schema")
         );
     }
@@ -781,6 +807,32 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
                 );
             }
         }
+        for entry in &coverage.entries {
+            let ExternalConsumerCoverageMapping::SuspiciousCandidate { candidate_item, .. } =
+                &entry.mapping
+            else {
+                continue;
+            };
+            let expected_path = external_suspicious_candidate_path(candidate_item)
+                .context("External Consumer Coverage has an unknown suspicious candidate")?;
+            let selection = manifest
+                .reflection
+                .iter()
+                .find(|selection| selection.name == *candidate_item)
+                .with_context(|| {
+                    format!(
+                        "suspicious candidate {candidate_item} has no exact reflection selection"
+                    )
+                })?;
+            if !matches!(
+                &selection.selector,
+                ReflectionSelector::ExactPath { path } if path == &expected_path
+            ) {
+                anyhow::bail!(
+                    "suspicious candidate {candidate_item} does not retain its reviewed exact reflection path"
+                );
+            }
+        }
     }
     manifest
         .layout
@@ -798,7 +850,7 @@ pub fn validate_external_consumer_coverage(
             EXTERNAL_CONSUMER_COVERAGE_VERSION
         );
     }
-    let expected = ExternalConsumerCoverageContract::external_address_table_v1()
+    let expected = ExternalConsumerCoverageContract::external_address_table_v2()
         .entries
         .into_iter()
         .map(|entry| (entry.external_name, entry.mapping))
@@ -879,10 +931,41 @@ pub fn external_coverage_required_items(
                     items.insert(item.clone());
                 }
             },
+            ExternalConsumerCoverageMapping::SuspiciousCandidate { candidate_item, .. } => {
+                items.insert(candidate_item.clone());
+            }
             ExternalConsumerCoverageMapping::Unresolved { .. } => {}
         }
     }
     items
+}
+
+pub fn external_coverage_placeholder_items(
+    coverage: &ExternalConsumerCoverageContract,
+) -> BTreeSet<String> {
+    coverage
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.mapping,
+                ExternalConsumerCoverageMapping::SuspiciousCandidate { .. }
+            )
+        })
+        .map(|entry| entry.external_name.clone())
+        .collect()
+}
+
+pub fn external_suspicious_candidate_path(candidate_item: &str) -> Option<Vec<SdkSelector>> {
+    match candidate_item {
+        "GRAVITY_SCALE" => Some(vec![SdkSelector {
+            package: "TslGame".into(),
+            owner_kind: crate::sdk_snapshot::AggregateKind::Class,
+            owner: "*2a398b1137".into(),
+            property: "GravityScale".into(),
+        }]),
+        _ => None,
+    }
 }
 
 pub fn validate_manifest_for_generation(manifest: &SelectionManifest) -> anyhow::Result<()> {
@@ -2023,7 +2106,7 @@ mod tests {
 
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 9);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 10);
         for legacy in [
             "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
             "last_generated_sdk={game_version='old'}",
@@ -2039,7 +2122,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_nine_manifest_round_trips_closed_targets_layout_and_compatibility() {
+    fn schema_ten_manifest_round_trips_closed_targets_layout_and_compatibility() {
         let manifest = reviewed_manifest(SelectionManifest {
             runtime_targets: [
                 crate::runtime_selection::RuntimeDiscoveryTargetId::LocalPawn,
@@ -2069,7 +2152,7 @@ mod tests {
 
     #[test]
     fn external_consumer_coverage_is_a_complete_typed_forty_four_symbol_contract() {
-        let contract = ExternalConsumerCoverageContract::external_address_table_v1();
+        let contract = ExternalConsumerCoverageContract::external_address_table_v2();
         assert_eq!(contract.entries.len(), 44);
         validate_external_consumer_coverage(&contract).unwrap();
         assert_eq!(
@@ -2081,8 +2164,32 @@ mod tests {
                     ExternalConsumerCoverageMapping::Unresolved { .. }
                 ))
                 .count(),
-            5
+            2
         );
+        assert_eq!(
+            contract
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry.mapping,
+                    ExternalConsumerCoverageMapping::SuspiciousCandidate { .. }
+                ))
+                .count(),
+            1
+        );
+        let trajectory = contract
+            .entries
+            .iter()
+            .find(|entry| entry.external_name == "TRAJECTORY_GRAVITY_Z")
+            .unwrap();
+        assert!(matches!(
+            &trajectory.mapping,
+            ExternalConsumerCoverageMapping::SuspiciousCandidate {
+                candidate_item,
+                discovery: RuntimeOffsetId::TrajectoryGravityZ,
+                missing_authority: ExternalConsumerMissingAuthority::RuntimeSemanticDiscovery,
+            } if candidate_item == "GRAVITY_SCALE"
+        ));
 
         let mut duplicate = contract.clone();
         duplicate.entries.push(duplicate.entries[0].clone());
@@ -2125,10 +2232,31 @@ mod tests {
         let manifest = load_manifest(&manifest_path).unwrap();
         assert_eq!(manifest.external_consumer_coverage, Some(contract));
         validate_manifest_for_generation(&manifest).unwrap();
+
+        let mut retargeted = manifest;
+        let gravity_scale = retargeted
+            .reflection
+            .iter_mut()
+            .find(|selection| selection.name == "GRAVITY_SCALE")
+            .unwrap();
+        gravity_scale.selector = ReflectionSelector::ExactPath {
+            path: vec![SdkSelector {
+                package: "Engine".into(),
+                owner_kind: crate::sdk_snapshot::AggregateKind::Class,
+                owner: "CharacterMovementComponent".into(),
+                property: "GravityScale".into(),
+            }],
+        };
+        assert!(
+            validate_manifest_for_generation(&retargeted)
+                .unwrap_err()
+                .to_string()
+                .contains("reviewed exact reflection path")
+        );
     }
 
     #[test]
-    fn schema_nine_save_only_round_trips_layout_review_errors() {
+    fn schema_ten_save_only_round_trips_layout_review_errors() {
         let root = std::env::temp_dir().join(format!(
             "offset_manifest_review_{}_{}",
             std::process::id(),
@@ -2215,7 +2343,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("schema 5"), "{error}");
-        assert!(error.contains("schema-9"), "{error}");
+        assert!(error.contains("schema-10"), "{error}");
         let _ = std::fs::remove_dir_all(root);
     }
 

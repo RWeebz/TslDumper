@@ -224,9 +224,10 @@ impl CaptureRequest {
             RuntimeOffsetId::RootComponent => self
                 .runtime_discovery
                 .includes(RuntimeDiscoveryTargetId::RootComponent),
-            RuntimeOffsetId::ComponentToWorld
-            | RuntimeOffsetId::RootComponentTranslation
-            | RuntimeOffsetId::ComponentVelocity => false,
+            RuntimeOffsetId::ComponentToWorld | RuntimeOffsetId::RootComponentTranslation => self
+                .runtime_discovery
+                .includes(RuntimeDiscoveryTargetId::ComponentTransform),
+            RuntimeOffsetId::ComponentVelocity => false,
             RuntimeOffsetId::BoneArray | RuntimeOffsetId::TrajectoryGravityZ => false,
         };
         requested_target
@@ -602,6 +603,8 @@ mod tests {
             RuntimeOffsetId::ActorsArray,
             RuntimeOffsetId::PlayerCameraManager,
             RuntimeOffsetId::RootComponent,
+            RuntimeOffsetId::ComponentToWorld,
+            RuntimeOffsetId::RootComponentTranslation,
         ] {
             assert!(!request.should_run(id), "{id:?} was not requested");
         }
@@ -625,6 +628,8 @@ mod tests {
             RuntimeOffsetId::ControllerPawn,
             RuntimeOffsetId::PlayerCameraManager,
             RuntimeOffsetId::RootComponent,
+            RuntimeOffsetId::ComponentToWorld,
+            RuntimeOffsetId::RootComponentTranslation,
         ] {
             assert!(request.should_run(id), "{id:?} was not eagerly requested");
         }

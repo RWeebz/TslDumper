@@ -3,10 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Schema 16 retains the validated GNames intermediate checkpoint and the
-/// complete eager Runtime Discovery Target outcome set. Earlier semantic
-/// schemas cannot be promoted because they do not prove either contract.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 16;
+/// Schema 17 retains the validated GNames intermediate checkpoint and the
+/// expanded complete eager Runtime Discovery Target outcome set. Schema 16 is
+/// readable for pinned exact-reflection workflows but cannot satisfy the new
+/// eager semantic-capture contract.
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdkLoadStage {
@@ -826,6 +827,11 @@ pub enum RuntimeTargetRecipe {
         actor_list: RuntimePathRecipe,
         path: RuntimePathRecipe,
     },
+    ComponentTransform {
+        actor_list: RuntimePathRecipe,
+        component_to_world: RuntimePathRecipe,
+        root_component_translation: RuntimePathRecipe,
+    },
 }
 
 impl RuntimeTargetRecipe {
@@ -876,6 +882,18 @@ impl RuntimeTargetRecipe {
             Self::RootComponent { actor_list, path } => vec![
                 (RuntimeOffsetId::ActorsArray, actor_list),
                 (RuntimeOffsetId::RootComponent, path),
+            ],
+            Self::ComponentTransform {
+                actor_list,
+                component_to_world,
+                root_component_translation,
+            } => vec![
+                (RuntimeOffsetId::ActorsArray, actor_list),
+                (RuntimeOffsetId::ComponentToWorld, component_to_world),
+                (
+                    RuntimeOffsetId::RootComponentTranslation,
+                    root_component_translation,
+                ),
             ],
         }
     }
@@ -949,6 +967,19 @@ impl RuntimeTargetRecipe {
             (RuntimeDiscoveryTargetId::RootComponent, Self::RootComponent { actor_list, path }) => {
                 actor_list.validate(RuntimeOffsetId::ActorsArray, build)?;
                 path.validate(RuntimeOffsetId::RootComponent, build)?;
+            }
+            (
+                RuntimeDiscoveryTargetId::ComponentTransform,
+                Self::ComponentTransform {
+                    actor_list,
+                    component_to_world,
+                    root_component_translation,
+                },
+            ) => {
+                actor_list.validate(RuntimeOffsetId::ActorsArray, build)?;
+                component_to_world.validate(RuntimeOffsetId::ComponentToWorld, build)?;
+                root_component_translation
+                    .validate(RuntimeOffsetId::RootComponentTranslation, build)?;
             }
             _ => anyhow::bail!(
                 "Runtime Discovery Target {target:?} contains the wrong target-specific recipe"
@@ -2948,7 +2979,7 @@ impl SdkSnapshot {
 
     #[cfg(test)]
     pub fn enum_reference_for(&self, source: &SdkPropertyIdentity) -> Option<SdkEnumReference> {
-        if matches!(self.schema_version, 15 | SDK_INDEX_SCHEMA_VERSION) {
+        if matches!(self.schema_version, 16 | SDK_INDEX_SCHEMA_VERSION) {
             return self
                 .enum_references
                 .iter()
@@ -2959,7 +2990,7 @@ impl SdkSnapshot {
     }
 
     pub(crate) fn enum_references_for_navigation(&self) -> Vec<SdkEnumReference> {
-        if matches!(self.schema_version, 15 | SDK_INDEX_SCHEMA_VERSION) {
+        if matches!(self.schema_version, 16 | SDK_INDEX_SCHEMA_VERSION) {
             self.enum_references.clone()
         } else {
             Vec::new()
@@ -3328,7 +3359,7 @@ impl SdkSnapshot {
             13 => anyhow::bail!(
                 "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target and cannot be promoted; recapture with the current Dumper before offline generation"
             ),
-            15 | SDK_INDEX_SCHEMA_VERSION => {}
+            16 | SDK_INDEX_SCHEMA_VERSION => {}
             schema => anyhow::bail!(
                 "unsupported SDK index schema {schema} (expected {SDK_INDEX_SCHEMA_VERSION})"
             ),
@@ -3384,7 +3415,7 @@ impl SdkSnapshot {
                 "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target; it cannot be promoted and a new capture is required"
             );
         }
-        if self.schema_version != 15 && self.schema_version != SDK_INDEX_SCHEMA_VERSION {
+        if self.schema_version != 16 && self.schema_version != SDK_INDEX_SCHEMA_VERSION {
             anyhow::bail!(
                 "unsupported SDK index schema {} (expected {})",
                 self.schema_version,
@@ -4646,10 +4677,10 @@ mod tests {
         });
         engine.classes[0].properties[0].cpp_type = "EMode".into();
         engine.classes[0].properties[0].property_class = "EnumProperty".into();
-        snapshot.schema_version = 15;
+        snapshot.schema_version = 16;
         snapshot.populate_test_enum_references();
         let path = write_temp(
-            "schema15_enum_navigation",
+            "schema16_enum_navigation",
             &serde_json::to_vec(&snapshot).unwrap(),
         );
 
@@ -5538,7 +5569,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_sixteen_round_trips_both_closed_authority_variants() {
+    fn schema_seventeen_round_trips_both_closed_authority_variants() {
         let semantic = fixture();
         let semantic_json = serde_json::to_value(&semantic).unwrap();
         assert_eq!(
@@ -5562,7 +5593,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_sixteen_rejects_missing_unknown_and_legacy_authority() {
+    fn schema_seventeen_rejects_missing_unknown_and_legacy_authority() {
         let snapshot = fixture();
         let mut document = serde_json::to_value(&snapshot).unwrap();
         document.as_object_mut().unwrap().remove("authority_model");

@@ -800,6 +800,47 @@ where
                 );
             }
         }
+        if self
+            .handoff
+            .request
+            .should_run(RuntimeOffsetId::ComponentToWorld)
+            || self
+                .handoff
+                .request
+                .should_run(RuntimeOffsetId::RootComponentTranslation)
+        {
+            if let Some(primary) = actor_array
+                .as_ref()
+                .filter(|discovery| discovery.record.outcome.value().is_some())
+            {
+                let discovery =
+                    crate::runtime_offsets::discover_component_transform_from_retained_actors(
+                        self.memory,
+                        decrypt,
+                        &self.handoff.objects,
+                        &self.snapshot,
+                        &primary.actor_addresses,
+                        self.handoff.request.runtime_sampling,
+                    );
+                self.snapshot
+                    .runtime_discoveries
+                    .extend(discovery.into_records());
+            } else {
+                for id in [
+                    RuntimeOffsetId::ComponentToWorld,
+                    RuntimeOffsetId::RootComponentTranslation,
+                ] {
+                    self.snapshot.runtime_discoveries.push(
+                        crate::capture_profile::unsupported_optional_record(
+                            id,
+                            self.snapshot.provenance.build.clone(),
+                            self.snapshot.provenance.capture_id.clone(),
+                            "blocked by unresolved Actor List target prerequisite",
+                        ),
+                    );
+                }
+            }
+        }
 
         self.snapshot.runtime_discoveries.extend(
             self.handoff
@@ -835,6 +876,8 @@ fn requested_runtime_ids(request: &CaptureRequest) -> Vec<RuntimeOffsetId> {
         RuntimeOffsetId::ControllerPawn,
         RuntimeOffsetId::PlayerCameraManager,
         RuntimeOffsetId::RootComponent,
+        RuntimeOffsetId::ComponentToWorld,
+        RuntimeOffsetId::RootComponentTranslation,
     ]
     .into_iter()
     .filter(|id| request.should_run(*id))
@@ -995,6 +1038,13 @@ fn build_target_outcome(
                 actor_list: path(RuntimeOffsetId::ActorsArray),
                 path: path(RuntimeOffsetId::RootComponent),
             },
+            RuntimeDiscoveryTargetId::ComponentTransform => {
+                RuntimeTargetRecipe::ComponentTransform {
+                    actor_list: path(RuntimeOffsetId::ActorsArray),
+                    component_to_world: path(RuntimeOffsetId::ComponentToWorld),
+                    root_component_translation: path(RuntimeOffsetId::RootComponentTranslation),
+                }
+            }
         })
     } else {
         None
@@ -2536,6 +2586,57 @@ mod tests {
                 read_limit_by_start: BTreeMap::new(),
             },
         }
+    }
+
+    #[test]
+    fn eager_runtime_capture_publishes_component_transform_records_and_target() {
+        let replay = current_schema_replay();
+        let result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::eager_runtime(),
+            "component-transform-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .unwrap();
+
+        let capture = LiveRuntimeCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            result.capture.snapshot,
+            result.runtime_handoff,
+        )
+        .capture_for_publication()
+        .unwrap();
+
+        for id in [
+            RuntimeOffsetId::ComponentToWorld,
+            RuntimeOffsetId::RootComponentTranslation,
+        ] {
+            let record = capture
+                .snapshot
+                .runtime_discoveries
+                .iter()
+                .find(|record| record.id == id)
+                .unwrap_or_else(|| panic!("missing eager runtime record {id:?}"));
+            assert!(
+                matches!(record.outcome, DiscoveryOutcome::Unique { .. }),
+                "{id:?} was not accepted: {:?}",
+                record.outcome
+            );
+        }
+        let target = capture
+            .snapshot
+            .runtime_target_outcomes
+            .iter()
+            .find(|outcome| outcome.target == RuntimeDiscoveryTargetId::ComponentTransform)
+            .expect("Component Transform target outcome");
+        assert!(matches!(target.outcome, DiscoveryOutcome::Unique { .. }));
     }
 
     #[test]

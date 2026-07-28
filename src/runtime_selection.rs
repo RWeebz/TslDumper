@@ -20,16 +20,18 @@ pub enum RuntimeDiscoveryTargetId {
     LocalPawn,
     CameraManager,
     RootComponent,
+    ComponentTransform,
 }
 
 impl RuntimeDiscoveryTargetId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ActorList,
         Self::ActorGcList,
         Self::PlayerController,
         Self::LocalPawn,
         Self::CameraManager,
         Self::RootComponent,
+        Self::ComponentTransform,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,6 +42,7 @@ impl RuntimeDiscoveryTargetId {
             Self::LocalPawn => "Local Pawn",
             Self::CameraManager => "Camera Manager",
             Self::RootComponent => "Root Component",
+            Self::ComponentTransform => "Component Transform",
         }
     }
 
@@ -48,6 +51,7 @@ impl RuntimeDiscoveryTargetId {
             Self::ActorGcList => &[Self::ActorList],
             Self::LocalPawn | Self::CameraManager => &[Self::PlayerController],
             Self::RootComponent => &[Self::ActorList],
+            Self::ComponentTransform => &[Self::ActorList],
             Self::ActorList | Self::PlayerController => &[],
         }
     }
@@ -60,6 +64,7 @@ impl RuntimeDiscoveryTargetId {
             Self::LocalPawn => &["LOCAL_PAWN", "CONTROLLER_PAWN"],
             Self::CameraManager => &["PLAYER_CAMERA_MANAGER"],
             Self::RootComponent => &["ROOT_COMPONENT"],
+            Self::ComponentTransform => &["COMPONENT_TO_WORLD", "ACTOR_ROOT_COMPONENT_POSITION"],
         }
     }
 
@@ -71,6 +76,7 @@ impl RuntimeDiscoveryTargetId {
             Self::LocalPawn => "LOCAL_PAWN_RECIPE",
             Self::CameraManager => "CAMERA_MANAGER_RECIPE",
             Self::RootComponent => "ROOT_COMPONENT_RECIPE",
+            Self::ComponentTransform => "COMPONENT_TRANSFORM_RECIPE",
         }
     }
 
@@ -97,6 +103,11 @@ impl RuntimeDiscoveryTargetId {
                 RuntimeOffsetId::PlayerCameraManager,
             ],
             Self::RootComponent => &[RuntimeOffsetId::ActorsArray, RuntimeOffsetId::RootComponent],
+            Self::ComponentTransform => &[
+                RuntimeOffsetId::ActorsArray,
+                RuntimeOffsetId::ComponentToWorld,
+                RuntimeOffsetId::RootComponentTranslation,
+            ],
         }
     }
 
@@ -118,6 +129,10 @@ impl RuntimeDiscoveryTargetId {
             ],
             Self::CameraManager => &[RuntimeOffsetId::PlayerCameraManager],
             Self::RootComponent => &[RuntimeOffsetId::RootComponent],
+            Self::ComponentTransform => &[
+                RuntimeOffsetId::ComponentToWorld,
+                RuntimeOffsetId::RootComponentTranslation,
+            ],
         }
     }
 }
@@ -436,6 +451,43 @@ mod tests {
     }
 
     #[test]
+    fn component_transform_is_dependency_closed_and_owns_two_runtime_discoveries() {
+        let request = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::ComponentTransform]
+                .into_iter()
+                .collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            request.expanded_targets,
+            [
+                RuntimeDiscoveryTargetId::ActorList,
+                RuntimeDiscoveryTargetId::ComponentTransform,
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ComponentTransform.canonical_aliases(),
+            ["COMPONENT_TO_WORLD", "ACTOR_ROOT_COMPONENT_POSITION"]
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ComponentTransform.recipe_symbol(),
+            "COMPONENT_TRANSFORM_RECIPE"
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ComponentTransform.own_discoveries(),
+            [
+                RuntimeOffsetId::ComponentToWorld,
+                RuntimeOffsetId::RootComponentTranslation,
+            ]
+        );
+        request.validate().unwrap();
+    }
+
+    #[test]
     fn request_compiler_rejects_dependency_cycles() {
         let dependencies = BTreeMap::from([
             (
@@ -449,6 +501,7 @@ mod tests {
             (RuntimeDiscoveryTargetId::PlayerController, vec![]),
             (RuntimeDiscoveryTargetId::LocalPawn, vec![]),
             (RuntimeDiscoveryTargetId::CameraManager, vec![]),
+            (RuntimeDiscoveryTargetId::ComponentTransform, vec![]),
         ]);
         let error = compile_with_dependencies(
             [RuntimeDiscoveryTargetId::RootComponent]

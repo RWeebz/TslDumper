@@ -9,9 +9,10 @@ use crate::offset_generator::{
     ExternalConsumerAuthorityClass, ExternalConsumerCompatibility,
     ExternalConsumerCoverageContract, ExternalConsumerCoverageMapping,
     ExternalConsumerMissingAuthority, FNameDecoderRole, GeneratedDecoderFunction,
-    ReflectionSelector, SelectionManifest, classify_manifest, external_coverage_required_items,
-    resolve_fname_decoders, validate_external_consumer_coverage,
-    validate_generated_decoder_function, validate_manifest_for_generation,
+    ReflectionSelector, SelectionManifest, classify_manifest, external_coverage_placeholder_items,
+    external_coverage_required_items, external_suspicious_candidate_path, resolve_fname_decoders,
+    validate_external_consumer_coverage, validate_generated_decoder_function,
+    validate_manifest_for_generation,
 };
 use crate::runtime_publication::{
     AuthorityEvidence, GNamesRootRecipe, GObjectsRegistryRecipe, HexU32, HexU64,
@@ -35,8 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 10;
-pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 4;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 11;
+pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +169,11 @@ pub enum SelectedAliasAuthority {
         discovery: RuntimeOffsetId,
         edge_index: u32,
     },
+    RuntimeOffsetCompositionAlias {
+        target: RuntimeDiscoveryTargetId,
+        discovery: RuntimeOffsetId,
+        edge_indices: Vec<u32>,
+    },
     ReviewedBuildPinned {
         binding: ReviewedBuildPinnedAuthority,
         capture_id: CaptureId,
@@ -256,6 +262,10 @@ pub enum PublishedTargetRecipe {
     },
     RootComponent {
         path: PublishedPathRecipe,
+    },
+    ComponentTransform {
+        component_to_world: PublishedPathRecipe,
+        root_component_translation: PublishedPathRecipe,
     },
 }
 
@@ -346,6 +356,14 @@ impl PublishedTargetRecipe {
             RuntimeTargetRecipe::RootComponent { path, .. } => {
                 Self::RootComponent { path: path.into() }
             }
+            RuntimeTargetRecipe::ComponentTransform {
+                component_to_world,
+                root_component_translation,
+                ..
+            } => Self::ComponentTransform {
+                component_to_world: component_to_world.into(),
+                root_component_translation: root_component_translation.into(),
+            },
         };
         if !published_recipe_matches_target(&published, target) {
             anyhow::bail!("runtime target outcome recipe does not match target {target:?}");
@@ -364,9 +382,32 @@ pub struct SelectedDiscoveryReport {
     pub core_detectors: Vec<SelectedCoreDetectorReport>,
     pub capture_request: RuntimeDiscoveryRequest,
     pub publication_selection: RuntimeDiscoveryRequest,
+    pub live_runtime_capture_catalog: LiveRuntimeCaptureCatalog,
     pub target_outcomes: Vec<SelectedTargetReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_consumer_coverage: Option<ExternalConsumerCoverageReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveRuntimeCaptureCatalog {
+    pub eager_targets: Vec<LiveRuntimeCaptureTargetCatalogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveRuntimeCaptureTargetCatalogEntry {
+    pub target: RuntimeDiscoveryTargetId,
+    pub target_status: DiscoveryStatus,
+    pub selected_for_publication: bool,
+    pub required_discoveries: Vec<LiveRuntimeCaptureDiscoveryCatalogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveRuntimeCaptureDiscoveryCatalogEntry {
+    pub discovery: RuntimeOffsetId,
+    pub status: DiscoveryStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +432,12 @@ pub enum ExternalConsumerCoverageOutcome {
         emitted_items: Vec<String>,
     },
     Unresolved {
+        discovery_status: DiscoveryStatus,
+        missing_authority: ExternalConsumerMissingAuthority,
+        diagnostic: String,
+    },
+    Suspicious {
+        emitted_candidate_items: Vec<String>,
         discovery_status: DiscoveryStatus,
         missing_authority: ExternalConsumerMissingAuthority,
         diagnostic: String,
@@ -459,6 +506,7 @@ pub fn generate_artifacts(
             .collect(),
         capture_request: snapshot.runtime_request.clone(),
         publication_selection: catalog.request.clone(),
+        live_runtime_capture_catalog: build_live_runtime_capture_catalog(snapshot, &catalog)?,
         target_outcomes: snapshot
             .runtime_target_outcomes
             .iter()
@@ -520,6 +568,58 @@ pub fn generate_artifacts(
         (&runtime_sdk_path, runtime_sdk.as_slice()),
     ])?;
     Ok((provenance_path, report_path))
+}
+
+fn build_live_runtime_capture_catalog(
+    snapshot: &SdkSnapshot,
+    catalog: &SelectedOffsetCatalog,
+) -> anyhow::Result<LiveRuntimeCaptureCatalog> {
+    Ok(LiveRuntimeCaptureCatalog {
+        eager_targets: snapshot
+            .runtime_request
+            .selected_targets
+            .iter()
+            .copied()
+            .map(|target| {
+                let target_status = snapshot
+                    .runtime_target_outcomes
+                    .iter()
+                    .find(|outcome| outcome.target == target)
+                    .with_context(|| {
+                        format!(
+                            "eager live runtime target {target:?} has no retained target outcome"
+                        )
+                    })?
+                    .outcome
+                    .status();
+                let required_discoveries = target
+                    .required_discoveries()
+                    .iter()
+                    .copied()
+                    .map(|discovery| {
+                        let status = snapshot
+                            .runtime_discoveries
+                            .iter()
+                            .find(|record| record.id == discovery)
+                            .with_context(|| {
+                                format!(
+                                    "eager live runtime target {target:?} has no retained {discovery:?} discovery record"
+                                )
+                            })?
+                            .outcome
+                            .status();
+                        Ok(LiveRuntimeCaptureDiscoveryCatalogEntry { discovery, status })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(LiveRuntimeCaptureTargetCatalogEntry {
+                    target,
+                    target_status,
+                    selected_for_publication: catalog.request.includes(target),
+                    required_discoveries,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    })
 }
 
 fn prerequisite_status(
@@ -922,7 +1022,7 @@ fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyho
         .with_context(|| format!("{label} has no numeric schema_version"))?;
     if version != u64::from(expected) {
         anyhow::bail!(
-            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-16 SDK index and reviewed schema-9 manifest"
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-17 SDK index and reviewed schema-10 manifest"
         );
     }
     Ok(())
@@ -1058,8 +1158,79 @@ fn validate_report(report: &SelectedDiscoveryReport) -> anyhow::Result<()> {
             "selected Discovery Report outcomes do not exactly match the eager capture request"
         );
     }
+    validate_live_runtime_capture_catalog(report)?;
     if let Some(coverage) = &report.external_consumer_coverage {
         validate_external_consumer_coverage_report(coverage)?;
+    }
+    Ok(())
+}
+
+fn validate_live_runtime_capture_catalog(report: &SelectedDiscoveryReport) -> anyhow::Result<()> {
+    let expected_targets = report
+        .capture_request
+        .selected_targets
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    let actual_targets = report
+        .live_runtime_capture_catalog
+        .eager_targets
+        .iter()
+        .map(|entry| entry.target)
+        .collect::<Vec<_>>();
+    if actual_targets != expected_targets {
+        anyhow::bail!(
+            "live runtime capture catalog does not exactly match the eager capture request"
+        );
+    }
+
+    let mut discovery_statuses = BTreeMap::new();
+    for entry in &report.live_runtime_capture_catalog.eager_targets {
+        let outcome = report
+            .target_outcomes
+            .iter()
+            .find(|outcome| outcome.target == entry.target)
+            .context("live runtime capture catalog target has no matching target outcome")?;
+        if entry.target_status != outcome.status
+            || entry.selected_for_publication != report.publication_selection.includes(entry.target)
+        {
+            anyhow::bail!(
+                "live runtime capture catalog metadata disagrees for {:?}",
+                entry.target
+            );
+        }
+        let expected_discoveries = entry.target.required_discoveries();
+        let actual_discoveries = entry
+            .required_discoveries
+            .iter()
+            .map(|discovery| discovery.discovery)
+            .collect::<Vec<_>>();
+        if actual_discoveries != expected_discoveries {
+            anyhow::bail!(
+                "live runtime capture catalog discoveries disagree for {:?}",
+                entry.target
+            );
+        }
+        for discovery in &entry.required_discoveries {
+            if let Some(previous) = discovery_statuses.insert(discovery.discovery, discovery.status)
+                && previous != discovery.status
+            {
+                anyhow::bail!(
+                    "live runtime capture catalog reports inconsistent status for {:?}",
+                    discovery.discovery
+                );
+            }
+        }
+        let all_required_discoveries_unique = entry
+            .required_discoveries
+            .iter()
+            .all(|discovery| discovery.status == DiscoveryStatus::Unique);
+        if (entry.target_status == DiscoveryStatus::Unique) != all_required_discoveries_unique {
+            anyhow::bail!(
+                "live runtime capture catalog target status disagrees with required discoveries for {:?}",
+                entry.target
+            );
+        }
     }
     Ok(())
 }
@@ -1102,6 +1273,22 @@ fn validate_external_consumer_coverage_report(
                 "External Consumer Coverage unresolved outcome for {} is incomplete",
                 entry.external_name
             ),
+            (
+                ExternalConsumerCoverageMapping::SuspiciousCandidate {
+                    candidate_item,
+                    missing_authority,
+                    ..
+                },
+                ExternalConsumerCoverageOutcome::Suspicious {
+                    emitted_candidate_items,
+                    discovery_status,
+                    missing_authority: outcome_authority,
+                    diagnostic,
+                },
+            ) if emitted_candidate_items == std::slice::from_ref(candidate_item)
+                && discovery_status != &DiscoveryStatus::Unique
+                && missing_authority == outcome_authority
+                && !diagnostic.trim().is_empty() => {}
             (
                 ExternalConsumerCoverageMapping::CanonicalItem { .. }
                 | ExternalConsumerCoverageMapping::Compatibility { .. },
@@ -1407,6 +1594,36 @@ fn add_runtime_aliases(
             )?;
         }
     }
+    if request.includes(RuntimeDiscoveryTargetId::ComponentTransform) {
+        add_runtime_edge_alias(
+            snapshot,
+            request,
+            items,
+            "COMPONENT_TO_WORLD",
+            RuntimeDiscoveryTargetId::ComponentTransform,
+            RuntimeOffsetId::ComponentToWorld,
+            RuntimePathRole::SceneComponent,
+            RuntimePathRole::ComponentTransform,
+        )?;
+        add_runtime_composition_alias(
+            snapshot,
+            request,
+            items,
+            "ACTOR_ROOT_COMPONENT_POSITION",
+            RuntimeDiscoveryTargetId::ComponentTransform,
+            RuntimeOffsetId::RootComponentTranslation,
+            &[
+                (
+                    RuntimePathRole::SceneComponent,
+                    RuntimePathRole::ComponentTransform,
+                ),
+                (
+                    RuntimePathRole::ComponentTransform,
+                    RuntimePathRole::RootComponentTranslation,
+                ),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -1450,6 +1667,59 @@ fn add_runtime_edge_alias(
                 target,
                 discovery,
                 edge_index,
+            },
+        },
+    )
+}
+
+fn add_runtime_composition_alias(
+    snapshot: &SdkSnapshot,
+    request: &RuntimeDiscoveryRequest,
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+    name: &str,
+    target: RuntimeDiscoveryTargetId,
+    discovery: RuntimeOffsetId,
+    roles: &[(RuntimePathRole, RuntimePathRole)],
+) -> anyhow::Result<()> {
+    let Some(record) = accepted_runtime_record(snapshot, discovery) else {
+        return Ok(());
+    };
+    if runtime_alias_authority(snapshot, request, record, target).is_none() {
+        return Ok(());
+    }
+    let path = record
+        .path
+        .as_ref()
+        .context("accepted composed Runtime Offset Alias record is missing its path")?;
+    let edge_indices = roles
+        .iter()
+        .map(|(source, destination)| {
+            runtime_edge_index(path, *source, *destination).with_context(|| {
+                format!("accepted {discovery:?} recipe has no {source:?}-to-{destination:?} edge")
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let value = edge_indices.iter().try_fold(0u64, |total, edge_index| {
+        let edge = path
+            .edges
+            .get(usize::try_from(*edge_index).expect("u32 edge index fits usize"))
+            .context("accepted composed Runtime Offset Alias edge index is invalid")?;
+        let RuntimePathLocation::MemberOffset(offset) = edge.location else {
+            anyhow::bail!("accepted composed Runtime Offset Alias {name} cites a non-member edge");
+        };
+        total
+            .checked_add(u64::from(offset))
+            .context("accepted composed Runtime Offset Alias overflowed")
+    })?;
+    insert_item(
+        items,
+        SelectedCatalogItem::Alias {
+            name: name.into(),
+            value: HexU64(value),
+            authority: SelectedAliasAuthority::RuntimeOffsetCompositionAlias {
+                target,
+                discovery,
+                edge_indices,
             },
         },
     )
@@ -1648,6 +1918,9 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
         if catalog.request.compatibility.local_player_alias {
             planned.insert("LOCAL_PLAYER".to_owned());
         }
+        if let Some(coverage) = &catalog.external_consumer_coverage {
+            planned.extend(external_coverage_placeholder_items(coverage));
+        }
     }
     catalog.layout.validate_plan(&planned)?;
     let item_names = catalog
@@ -1773,6 +2046,10 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             }
             SelectedCatalogItem::Alias {
                 authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
+                ..
+            }
+            | SelectedCatalogItem::Alias {
+                authority: SelectedAliasAuthority::RuntimeOffsetCompositionAlias { .. },
                 ..
             } => {
                 if pinned_binding.is_some() {
@@ -1921,11 +2198,87 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 RuntimePathRole::LocalPlayer,
                 RuntimePathRole::PlayerController,
             ),
+            ("COMPONENT_TO_WORLD", RuntimeOffsetId::ComponentToWorld) => (
+                RuntimePathRole::SceneComponent,
+                RuntimePathRole::ComponentTransform,
+            ),
             _ => anyhow::bail!("selected catalog contains an unknown Runtime Offset Alias {name}"),
         };
         if (edge.source, edge.destination) != expected_roles || u64::from(offset.0) != value.0 {
             anyhow::bail!(
                 "Runtime Offset Alias {name} value does not match its authoritative recipe edge"
+            );
+        }
+    }
+    for item in &catalog.items {
+        let SelectedCatalogItem::Alias {
+            name,
+            value,
+            authority:
+                SelectedAliasAuthority::RuntimeOffsetCompositionAlias {
+                    target,
+                    discovery,
+                    edge_indices,
+                },
+        } = item
+        else {
+            continue;
+        };
+        if name != "ACTOR_ROOT_COMPONENT_POSITION"
+            || *target != RuntimeDiscoveryTargetId::ComponentTransform
+            || *discovery != RuntimeOffsetId::RootComponentTranslation
+            || edge_indices.as_slice() != [0, 1]
+        {
+            anyhow::bail!(
+                "selected catalog contains an unknown Runtime Offset composition alias {name}"
+            );
+        }
+        let recipe = recipes.get(target).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Runtime Offset composition alias {name} cites unavailable target recipe {target:?}"
+            )
+        })?;
+        let path = published_discovery_paths(recipe)
+            .into_iter()
+            .find_map(|(id, path)| (id == *discovery).then_some(path))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Runtime Offset composition alias {name} cites discovery {discovery:?} outside its target recipe"
+                )
+            })?;
+        let expected_roles = [
+            (
+                RuntimePathRole::SceneComponent,
+                RuntimePathRole::ComponentTransform,
+            ),
+            (
+                RuntimePathRole::ComponentTransform,
+                RuntimePathRole::RootComponentTranslation,
+            ),
+        ];
+        let mut total = 0u64;
+        for (edge_index, expected_roles) in edge_indices.iter().zip(expected_roles) {
+            let edge = usize::try_from(*edge_index)
+                .ok()
+                .and_then(|index| path.edges.get(index))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Runtime Offset composition alias {name} cites an invalid edge")
+                })?;
+            let PublishedPathLocation::MemberOffset(offset) = edge.location else {
+                anyhow::bail!("Runtime Offset composition alias {name} cites a non-member edge");
+            };
+            if (edge.source, edge.destination) != expected_roles {
+                anyhow::bail!(
+                    "Runtime Offset composition alias {name} cites the wrong semantic edge"
+                );
+            }
+            total = total
+                .checked_add(u64::from(offset.0))
+                .context("Runtime Offset composition alias overflowed")?;
+        }
+        if total != value.0 {
+            anyhow::bail!(
+                "Runtime Offset composition alias {name} value does not match its authoritative recipe-edge composition"
             );
         }
     }
@@ -2064,6 +2417,39 @@ fn validate_external_consumer_catalog(
                     );
                 }
             }
+            ExternalConsumerCoverageMapping::SuspiciousCandidate { candidate_item, .. } => {
+                validate_external_canonical_authority(
+                    catalog,
+                    candidate_item,
+                    ExternalConsumerAuthorityClass::GObjectsReflection,
+                )?;
+                let expected_path = external_suspicious_candidate_path(candidate_item)
+                    .context("External Consumer Coverage has an unknown suspicious candidate")?;
+                if !matches!(
+                    catalog
+                        .items
+                        .iter()
+                        .find(|item| item.name() == candidate_item),
+                    Some(SelectedCatalogItem::Alias {
+                        authority: SelectedAliasAuthority::PropertyOffsetAlias { path, .. },
+                        ..
+                    }) if path == &expected_path
+                ) {
+                    anyhow::bail!(
+                        "suspicious candidate {candidate_item} does not retain its reviewed exact reflection path"
+                    );
+                }
+                if catalog
+                    .items
+                    .iter()
+                    .any(|item| item.name() == entry.external_name)
+                {
+                    anyhow::bail!(
+                        "suspicious external consumer symbol {} unexpectedly has an authority-bearing selected item",
+                        entry.external_name
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -2113,7 +2499,8 @@ fn validate_external_canonical_authority(
                     .iter()
                     .find(|candidate| candidate.name() == item),
                 Some(SelectedCatalogItem::Alias {
-                    authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
+                    authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. }
+                        | SelectedAliasAuthority::RuntimeOffsetCompositionAlias { .. },
                     ..
                 })
             ) {
@@ -2164,6 +2551,9 @@ fn external_mapping_items(mapping: &ExternalConsumerCoverageMapping) -> Vec<Stri
             ],
             ExternalConsumerCompatibility::CanonicalItem { item } => vec![item.clone()],
         },
+        ExternalConsumerCoverageMapping::SuspiciousCandidate { candidate_item, .. } => {
+            vec![candidate_item.clone()]
+        }
         ExternalConsumerCoverageMapping::Unresolved { .. } => Vec::new(),
     }
 }
@@ -2205,6 +2595,39 @@ fn resolve_external_consumer_coverage(
                         ),
                     };
                     ExternalConsumerCoverageOutcome::Unresolved {
+                        discovery_status,
+                        missing_authority: *missing_authority,
+                        diagnostic: crate::runtime_publication::redact_hex_values(&diagnostic),
+                    }
+                }
+                ExternalConsumerCoverageMapping::SuspiciousCandidate {
+                    candidate_item,
+                    discovery,
+                    missing_authority,
+                } => {
+                    let record = snapshot
+                        .runtime_discoveries
+                        .iter()
+                        .find(|record| record.id == *discovery);
+                    let (discovery_status, diagnostic) = match record {
+                        Some(record) if record.outcome.status() == DiscoveryStatus::Unique => {
+                            anyhow::bail!(
+                                "External Consumer Coverage still marks {} suspicious even though {discovery:?} is uniquely accepted",
+                                entry.external_name
+                            );
+                        }
+                        Some(record) => (
+                            record.outcome.status(),
+                            discovery_diagnostic(&record.outcome)
+                                .unwrap_or_else(|| missing_authority_diagnostic(*discovery)),
+                        ),
+                        None => (
+                            DiscoveryStatus::Unsupported,
+                            missing_authority_diagnostic(*discovery),
+                        ),
+                    };
+                    ExternalConsumerCoverageOutcome::Suspicious {
+                        emitted_candidate_items: vec![candidate_item.clone()],
                         discovery_status,
                         missing_authority: *missing_authority,
                         diagnostic: crate::runtime_publication::redact_hex_values(&diagnostic),
@@ -2406,6 +2829,14 @@ fn validate_published_path(
             RuntimePathRole::PlayerCameraManager,
         ),
         RuntimeOffsetId::RootComponent => (RuntimePathRole::Actor, RuntimePathRole::RootComponent),
+        RuntimeOffsetId::ComponentToWorld => (
+            RuntimePathRole::SceneComponent,
+            RuntimePathRole::ComponentTransform,
+        ),
+        RuntimeOffsetId::RootComponentTranslation => (
+            RuntimePathRole::ComponentTransform,
+            RuntimePathRole::RootComponentTranslation,
+        ),
         _ => anyhow::bail!("selected catalog contains unsupported recipe discovery {id:?}"),
     };
     if !path
@@ -2542,9 +2973,9 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct PathRecipe { pub edges: &'static [PathEdge], pub array: Option<ArrayGeometry> }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum RuntimeTarget { ActorList, ActorGcList, PlayerController, LocalPawn, CameraManager, RootComponent }\n\
+         pub enum RuntimeTarget { ActorList, ActorGcList, PlayerController, LocalPawn, CameraManager, RootComponent, ComponentTransform }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum RuntimeDiscovery { ActorsArray, ActorsForGc, GameInstance, LocalPlayers, PlayerController, AcknowledgedPawn, ControllerPawn, PlayerCameraManager, RootComponent }\n\
+         pub enum RuntimeDiscovery { ActorsArray, ActorsForGc, GameInstance, LocalPlayers, PlayerController, AcknowledgedPawn, ControllerPawn, PlayerCameraManager, RootComponent, ComponentToWorld, RootComponentTranslation }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct DiscoveryPath { pub discovery: RuntimeDiscovery, pub path: PathRecipe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -3170,6 +3601,18 @@ fn alias_source_comment(authority: &SelectedAliasAuthority) -> String {
         } => {
             format!("Runtime semantic discovery: {target:?}/{discovery:?} recipe edge {edge_index}")
         }
+        SelectedAliasAuthority::RuntimeOffsetCompositionAlias {
+            target,
+            discovery,
+            edge_indices,
+        } => format!(
+            "Runtime semantic discovery: {target:?}/{discovery:?} recipe edges {}",
+            edge_indices
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ),
         SelectedAliasAuthority::ReviewedBuildPinned {
             binding,
             path,
@@ -3225,6 +3668,9 @@ fn published_recipe_matches_target(
         ) | (
             PublishedTargetRecipe::RootComponent { .. },
             RuntimeDiscoveryTargetId::RootComponent
+        ) | (
+            PublishedTargetRecipe::ComponentTransform { .. },
+            RuntimeDiscoveryTargetId::ComponentTransform
         )
     )
 }
@@ -3258,6 +3704,16 @@ fn published_discovery_paths(
         PublishedTargetRecipe::RootComponent { path } => {
             vec![(RuntimeOffsetId::RootComponent, path)]
         }
+        PublishedTargetRecipe::ComponentTransform {
+            component_to_world,
+            root_component_translation,
+        } => vec![
+            (RuntimeOffsetId::ComponentToWorld, component_to_world),
+            (
+                RuntimeOffsetId::RootComponentTranslation,
+                root_component_translation,
+            ),
+        ],
     }
 }
 
@@ -3523,6 +3979,27 @@ mod tests {
 
     fn eagerize_capture(snapshot: &mut SdkSnapshot) {
         snapshot.runtime_request = RuntimeDiscoveryRequest::all_supported();
+        for discovery in RuntimeDiscoveryTargetId::ALL
+            .into_iter()
+            .flat_map(RuntimeDiscoveryTargetId::required_discoveries)
+            .copied()
+            .collect::<BTreeSet<_>>()
+        {
+            if snapshot
+                .runtime_discoveries
+                .iter()
+                .all(|record| record.id != discovery)
+            {
+                snapshot.runtime_discoveries.push(
+                    crate::capture_profile::unsupported_optional_record(
+                        discovery,
+                        snapshot.provenance.build.clone(),
+                        snapshot.provenance.capture_id.clone(),
+                        "selected-publication fixture retained a typed eager omission",
+                    ),
+                );
+            }
+        }
         snapshot.runtime_target_outcomes = crate::live_capture::build_target_outcomes(snapshot);
         snapshot.verify_eager_runtime_accounting().unwrap();
     }
@@ -3633,6 +4110,36 @@ mod tests {
             properties: vec![inline_value],
             functions: vec![],
         });
+        snapshot.packages.insert(
+            "TslGame".into(),
+            SdkPackage {
+                classes: vec![SdkAggregate {
+                    kind: AggregateKind::Class,
+                    metaclass: "Class".into(),
+                    package: "TslGame".into(),
+                    name: "*2a398b1137".into(),
+                    cpp_name: "U_2a398b1137".into(),
+                    super_cpp_name: Some("UAnimInstance".into()),
+                    super_size: 0x3a8,
+                    size: 0x418,
+                    alignment: 8,
+                    properties: vec![SdkProperty {
+                        name: "GravityScale".into(),
+                        property_class: "FloatProperty".into(),
+                        cpp_type: "float".into(),
+                        offset: 0x3bc,
+                        element_size: 4,
+                        array_dim: 1,
+                        size: 4,
+                        flags: 0,
+                        bool_mask: None,
+                        normalized_type: NormalizedType::default(),
+                    }],
+                    functions: vec![],
+                }],
+                ..SdkPackage::default()
+            },
+        );
 
         let template = snapshot
             .runtime_discoveries
@@ -3646,6 +4153,9 @@ mod tests {
             (RuntimeOffsetId::PlayerCameraManager, 0x130),
             (RuntimeOffsetId::RootComponent, 0x138),
         ] {
+            snapshot
+                .runtime_discoveries
+                .retain(|record| record.id != id);
             let value = RuntimeDiscoveryValue::MemberOffset { offset };
             let (source, destination) = match id {
                 RuntimeOffsetId::AcknowledgedPawn => (
@@ -3690,8 +4200,6 @@ mod tests {
         }
         for id in [
             RuntimeOffsetId::BoneArray,
-            RuntimeOffsetId::ComponentToWorld,
-            RuntimeOffsetId::RootComponentTranslation,
             RuntimeOffsetId::ComponentVelocity,
             RuntimeOffsetId::TrajectoryGravityZ,
         ] {
@@ -3719,6 +4227,7 @@ mod tests {
             RuntimeDiscoveryTargetId::LocalPawn,
             RuntimeDiscoveryTargetId::CameraManager,
             RuntimeDiscoveryTargetId::RootComponent,
+            RuntimeDiscoveryTargetId::ComponentTransform,
         ]
         .into_iter()
         .collect();
@@ -3772,10 +4281,25 @@ mod tests {
                     ],
                 },
             }))
+            .chain(std::iter::once(ReflectionSelection {
+                name: "GRAVITY_SCALE".into(),
+                selector: ReflectionSelector::ExactPath {
+                    path: vec![SdkSelector {
+                        package: "TslGame".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "*2a398b1137".into(),
+                        property: "GravityScale".into(),
+                    }],
+                },
+            }))
             .collect();
         manifest.external_consumer_coverage =
-            Some(ExternalConsumerCoverageContract::external_address_table_v1());
+            Some(ExternalConsumerCoverageContract::external_address_table_v2());
         complete_layout(&mut manifest);
+        manifest.layout.add_group("Suspicious".into()).unwrap();
+        for item in ["GRAVITY_SCALE", "TRAJECTORY_GRAVITY_Z"] {
+            manifest.layout.assign_to_group(item, "Suspicious").unwrap();
+        }
         validate_manifest_for_generation(&manifest).unwrap();
         snapshot.verify().unwrap();
         (snapshot, manifest)
@@ -3822,6 +4346,9 @@ mod tests {
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
         };
+        snapshot
+            .runtime_discoveries
+            .retain(|record| record.id != RuntimeOffsetId::ActorsForGc);
         snapshot.runtime_discoveries.push(RuntimeDiscoveryRecord {
             id: RuntimeOffsetId::ActorsForGc,
             outcome: DiscoveryOutcome::Unique { value },
@@ -4199,6 +4726,16 @@ mod tests {
     fn complete_external_consumer_coverage_publishes_accepted_items_and_typed_omissions() {
         let (snapshot, manifest) = external_coverage_fixture();
         let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let mut incomplete_capture = snapshot.clone();
+        incomplete_capture
+            .runtime_discoveries
+            .retain(|record| record.id != RuntimeOffsetId::ComponentToWorld);
+        assert!(
+            build_live_runtime_capture_catalog(&incomplete_capture, &catalog)
+                .unwrap_err()
+                .to_string()
+                .contains("no retained ComponentToWorld discovery record")
+        );
         let coverage = catalog
             .external_consumer_coverage
             .as_ref()
@@ -4231,6 +4768,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(root_dependencies, [RuntimeDiscoveryTargetId::ActorList]);
+        assert!(catalog.items.iter().any(|item| matches!(
+            item,
+            SelectedCatalogItem::Recipe {
+                target: RuntimeDiscoveryTargetId::ComponentTransform,
+                dependencies,
+                ..
+            } if dependencies == &[RuntimeDiscoveryTargetId::ActorList]
+        )));
         assert_eq!(
             catalog
                 .items
@@ -4268,6 +4813,79 @@ mod tests {
                 })
             ));
         }
+        assert!(matches!(
+            catalog
+                .items
+                .iter()
+                .find(|item| item.name() == "COMPONENT_TO_WORLD"),
+            Some(SelectedCatalogItem::Alias {
+                value: HexU64(0xc0),
+                authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            catalog
+                .items
+                .iter()
+                .find(|item| item.name() == "ACTOR_ROOT_COMPONENT_POSITION"),
+            Some(SelectedCatalogItem::Alias {
+                value: HexU64(0xd0),
+                authority: SelectedAliasAuthority::RuntimeOffsetCompositionAlias { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            catalog
+                .items
+                .iter()
+                .find(|item| item.name() == "GRAVITY_SCALE"),
+            Some(SelectedCatalogItem::Alias {
+                value: HexU64(0x3bc),
+                authority: SelectedAliasAuthority::PropertyOffsetAlias { .. },
+                ..
+            })
+        ));
+        assert!(
+            !catalog
+                .items
+                .iter()
+                .any(|item| item.name() == "TRAJECTORY_GRAVITY_Z")
+        );
+        assert_eq!(
+            catalog
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == "Suspicious")
+                .map(|group| group.items.as_slice()),
+            Some(
+                [
+                    "GRAVITY_SCALE".to_owned(),
+                    "TRAJECTORY_GRAVITY_Z".to_owned()
+                ]
+                .as_slice()
+            )
+        );
+        let mut retargeted_candidate = catalog.clone();
+        let SelectedCatalogItem::Alias {
+            authority: SelectedAliasAuthority::PropertyOffsetAlias { path, .. },
+            ..
+        } = retargeted_candidate
+            .items
+            .iter_mut()
+            .find(|item| item.name() == "GRAVITY_SCALE")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        *path = vec![selector("World", "CurrentLevel")];
+        assert!(
+            validate_catalog(&retargeted_candidate)
+                .unwrap_err()
+                .to_string()
+                .contains("reviewed exact reflection path")
+        );
 
         let root = std::env::temp_dir().join(format!(
             "external-consumer-coverage-{}-{}",
@@ -4282,7 +4900,72 @@ mod tests {
         let (provenance_path, report_path) =
             generate_artifacts(&snapshot, &manifest, &rust_path).unwrap();
         assert_eq!(load_provenance(&provenance_path).unwrap(), catalog);
+        assert!(
+            std::fs::read_to_string(&report_path)
+                .unwrap()
+                .contains("\"live_runtime_capture_catalog\"")
+        );
         let report = load_discovery_report(&report_path).unwrap();
+        let component_capture = report
+            .live_runtime_capture_catalog
+            .eager_targets
+            .iter()
+            .find(|entry| entry.target == RuntimeDiscoveryTargetId::ComponentTransform)
+            .expect("Component Transform is explicitly cataloged as an eager live capture");
+        assert_eq!(
+            report.live_runtime_capture_catalog.eager_targets.len(),
+            RuntimeDiscoveryTargetId::ALL.len()
+        );
+        assert_eq!(component_capture.target_status, DiscoveryStatus::Unique);
+        assert!(component_capture.selected_for_publication);
+        assert_eq!(
+            component_capture
+                .required_discoveries
+                .iter()
+                .map(|entry| (entry.discovery, entry.status))
+                .collect::<Vec<_>>(),
+            vec![
+                (RuntimeOffsetId::ActorsArray, DiscoveryStatus::Unique),
+                (RuntimeOffsetId::ComponentToWorld, DiscoveryStatus::Unique),
+                (
+                    RuntimeOffsetId::RootComponentTranslation,
+                    DiscoveryStatus::Unique,
+                ),
+            ]
+        );
+        assert!(
+            report
+                .live_runtime_capture_catalog
+                .eager_targets
+                .iter()
+                .flat_map(|entry| &entry.required_discoveries)
+                .all(|entry| entry.discovery != RuntimeOffsetId::TrajectoryGravityZ),
+            "deferred TrajectoryGravityZ must not masquerade as an eager live capture"
+        );
+        assert!(
+            !report
+                .live_runtime_capture_catalog
+                .eager_targets
+                .iter()
+                .find(|entry| entry.target == RuntimeDiscoveryTargetId::ActorGcList)
+                .expect("Actor GC List is still cataloged as an eager live attempt")
+                .selected_for_publication
+        );
+        let mut tampered_report = report.clone();
+        tampered_report
+            .live_runtime_capture_catalog
+            .eager_targets
+            .iter_mut()
+            .find(|entry| entry.target == RuntimeDiscoveryTargetId::ComponentTransform)
+            .unwrap()
+            .required_discoveries[1]
+            .status = DiscoveryStatus::Missing;
+        assert!(
+            validate_report(&tampered_report)
+                .unwrap_err()
+                .to_string()
+                .contains("target status disagrees")
+        );
         let coverage_report = report
             .external_consumer_coverage
             .expect("Discovery Report contains External Consumer Coverage");
@@ -4308,7 +4991,18 @@ mod tests {
                     ExternalConsumerCoverageOutcome::Unresolved { .. }
                 ))
                 .count(),
-            5
+            2
+        );
+        assert_eq!(
+            coverage_report
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry.outcome,
+                    ExternalConsumerCoverageOutcome::Suspicious { .. }
+                ))
+                .count(),
+            1
         );
         assert!(
             coverage_report
@@ -4323,6 +5017,16 @@ mod tests {
                         diagnostic,
                         ..
                     } => *discovery_status != DiscoveryStatus::Unique && !diagnostic.is_empty(),
+                    ExternalConsumerCoverageOutcome::Suspicious {
+                        emitted_candidate_items,
+                        discovery_status,
+                        diagnostic,
+                        ..
+                    } => {
+                        !emitted_candidate_items.is_empty()
+                            && *discovery_status != DiscoveryStatus::Unique
+                            && !diagnostic.is_empty()
+                    }
                 })
         );
         let header = std::fs::read_to_string(runtime_sdk_path_for(&rust_path)).unwrap();
@@ -4334,15 +5038,12 @@ mod tests {
         let rust = std::fs::read_to_string(&rust_path).unwrap();
         compile_rust_catalog(&rust);
         assert!(rust.contains("pub const OBJECT_ID: u32 = 0x10"));
+        assert!(rust.contains("pub const COMPONENT_TO_WORLD: u64 = 0xC0"));
+        assert!(rust.contains("pub const ACTOR_ROOT_COMPONENT_POSITION: u64 = 0xD0"));
+        assert!(rust.contains("pub const GRAVITY_SCALE: u64 = 0x3BC"));
         assert_eq!(rust.matches("pub const ACTOR_LIST_RECIPE:").count(), 1);
         assert_eq!(rust.matches("RuntimeDiscovery::ActorsArray").count(), 1);
-        for unresolved in [
-            "BONE_ARRAY",
-            "COMPONENT_TO_WORLD",
-            "ACTOR_ROOT_COMPONENT_POSITION",
-            "COMPONENT_VELOCITY",
-            "TRAJECTORY_GRAVITY_Z",
-        ] {
+        for unresolved in ["BONE_ARRAY", "COMPONENT_VELOCITY", "TRAJECTORY_GRAVITY_Z"] {
             assert!(
                 !rust.contains(&format!("pub const {unresolved}:")),
                 "unresolved coverage entry {unresolved} must not receive a Rust placeholder"
@@ -5133,6 +5834,9 @@ mod tests {
         ]);
         snapshot
             .runtime_discoveries
+            .retain(|record| record.id != RuntimeOffsetId::RootComponent);
+        snapshot
+            .runtime_discoveries
             .push(crate::sdk_snapshot::RuntimeDiscoveryRecord {
                 id: RuntimeOffsetId::RootComponent,
                 outcome: DiscoveryOutcome::Unique { value: root_value },
@@ -5254,6 +5958,89 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| item.name() == "ROOT_COMPONENT")
+        );
+    }
+
+    #[test]
+    fn component_transform_recipe_publishes_world_transform_and_composed_position_aliases() {
+        let (snapshot, mut manifest) = fixture();
+        manifest
+            .runtime_targets
+            .insert(RuntimeDiscoveryTargetId::ComponentTransform);
+        complete_layout(&mut manifest);
+
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let aliases = catalog
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SelectedCatalogItem::Alias {
+                    name,
+                    value,
+                    authority,
+                } if matches!(
+                    name.as_str(),
+                    "COMPONENT_TO_WORLD" | "ACTOR_ROOT_COMPONENT_POSITION"
+                ) =>
+                {
+                    Some((name.as_str(), (*value, authority)))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(aliases["COMPONENT_TO_WORLD"].0, HexU64(0xC0));
+        assert_eq!(aliases["ACTOR_ROOT_COMPONENT_POSITION"].0, HexU64(0xD0));
+        assert!(matches!(
+            aliases["COMPONENT_TO_WORLD"].1,
+            SelectedAliasAuthority::RuntimeOffsetAlias {
+                target: RuntimeDiscoveryTargetId::ComponentTransform,
+                discovery: RuntimeOffsetId::ComponentToWorld,
+                edge_index: 0,
+            }
+        ));
+        assert!(matches!(
+            aliases["ACTOR_ROOT_COMPONENT_POSITION"].1,
+            SelectedAliasAuthority::RuntimeOffsetCompositionAlias {
+                target: RuntimeDiscoveryTargetId::ComponentTransform,
+                discovery: RuntimeOffsetId::RootComponentTranslation,
+                edge_indices,
+            } if edge_indices == &[0, 1]
+        ));
+
+        let recipe = catalog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SelectedCatalogItem::Recipe {
+                    target: RuntimeDiscoveryTargetId::ComponentTransform,
+                    recipe,
+                    ..
+                } => Some(recipe),
+                _ => None,
+            })
+            .expect("Component Transform recipe");
+        assert_eq!(recipe_paths(recipe).len(), 2);
+
+        let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
+        assert!(rust.contains("pub const COMPONENT_TO_WORLD: u64 = 0xC0;"));
+        assert!(rust.contains("pub const ACTOR_ROOT_COMPONENT_POSITION: u64 = 0xD0;"));
+        assert!(rust.contains("pub const COMPONENT_TRANSFORM_RECIPE: TargetRecipe"));
+
+        let mut tampered = catalog;
+        let SelectedCatalogItem::Alias { value, .. } = tampered
+            .items
+            .iter_mut()
+            .find(|item| item.name() == "ACTOR_ROOT_COMPONENT_POSITION")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        *value = HexU64(0xD1);
+        assert!(
+            validate_catalog(&tampered)
+                .unwrap_err()
+                .to_string()
+                .contains("composition")
         );
     }
 

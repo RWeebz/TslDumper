@@ -3239,7 +3239,7 @@ mod tests {
         snapshot.populate_test_enum_references();
         snapshot.verify().unwrap();
         let mut previous_schema = snapshot.clone();
-        previous_schema.schema_version = 15;
+        previous_schema.schema_version = 16;
         previous_schema.verify().unwrap();
         let mut browser = SdkDeclarationBrowser::new(
             Arc::new(snapshot),

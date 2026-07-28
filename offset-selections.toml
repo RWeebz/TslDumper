@@ -1,9 +1,10 @@
-schema_version = 9
+schema_version = 10
 profile = "first_milestone"
 runtime_targets = [
     "local_pawn",
     "camera_manager",
     "root_component",
+    "component_transform",
 ]
 
 [[reflection]]
@@ -468,11 +469,23 @@ owner_kind = "class"
 owner = "TslPlayerStateBase"
 property = "AccountId"
 
+[[reflection]]
+name = "GRAVITY_SCALE"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "*2a398b1137"
+property = "GravityScale"
+
 [compatibility]
 local_player_alias = false
 
 [external_consumer_coverage]
-version = 1
+version = 2
 
 [[external_consumer_coverage.entries]]
 external_name = "XENUINE_DECRYPT"
@@ -594,15 +607,15 @@ authority = "g_objects_reflection"
 
 [[external_consumer_coverage.entries]]
 external_name = "COMPONENT_TO_WORLD"
-kind = "unresolved"
-discovery = "component_to_world"
-missing_authority = "runtime_semantic_discovery"
+kind = "canonical_item"
+item = "COMPONENT_TO_WORLD"
+authority = "runtime_semantic_discovery"
 
 [[external_consumer_coverage.entries]]
 external_name = "ACTOR_ROOT_COMPONENT_POSITION"
-kind = "unresolved"
-discovery = "root_component_translation"
-missing_authority = "runtime_semantic_discovery"
+kind = "canonical_item"
+item = "ACTOR_ROOT_COMPONENT_POSITION"
+authority = "runtime_semantic_discovery"
 
 [[external_consumer_coverage.entries]]
 external_name = "COMPONENT_VELOCITY"
@@ -660,7 +673,8 @@ authority = "g_objects_reflection"
 
 [[external_consumer_coverage.entries]]
 external_name = "TRAJECTORY_GRAVITY_Z"
-kind = "unresolved"
+kind = "suspicious_candidate"
+candidate_item = "GRAVITY_SCALE"
 discovery = "trajectory_gravity_z"
 missing_authority = "runtime_semantic_discovery"
 
@@ -811,7 +825,10 @@ items = [
 name = "Actor & Character"
 items = [
     "ROOT_COMPONENT_RECIPE",
+    "COMPONENT_TRANSFORM_RECIPE",
     "ROOT_COMPONENT",
+    "COMPONENT_TO_WORLD",
+    "ACTOR_ROOT_COMPONENT_POSITION",
     "RELATIVE_LOCATION",
     "MESH",
     "ANIM_SCRIPT_INSTANCE",
@@ -842,6 +859,13 @@ items = [
     "LAST_VEHICLE_PAWN",
     "SEAT_INDEX",
     "REPLICATED_MOVEMENT",
+]
+
+[[layout.groups]]
+name = "Suspicious"
+items = [
+    "GRAVITY_SCALE",
+    "TRAJECTORY_GRAVITY_Z",
 ]
 
 [[layout.groups]]

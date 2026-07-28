@@ -77,7 +77,7 @@ enum Commands {
     /// Initialize or inspect the closed Pattern Catalog input
     #[command(name = "pattern-catalog")]
     PatternCatalog(PatternCatalogArgs),
-    /// Browse schema-16 semantic or pinned SDK indexes and curate allowed offsets
+    /// Browse schema-17 semantic or pinned SDK indexes and curate allowed offsets
     #[command(name = "offset-generator")]
     OffsetGenerator(OffsetGeneratorArgs),
 }
@@ -205,7 +205,7 @@ struct PatternCatalogInitArgs {
 
 #[derive(Args, Debug, Clone)]
 struct OffsetGeneratorArgs {
-    /// Existing schema-16 SDK index (pinned indexes require a sibling canonical overlay)
+    /// Existing schema-17 SDK index (pinned indexes require a sibling canonical overlay)
     #[arg(long, default_value = "output/sdk-index.json")]
     index: PathBuf,
     /// Rolling offset selection manifest
@@ -541,7 +541,7 @@ fn run_selected_semantic_workflow(
             if !interactive_terminal() {
                 if !manifest_existed {
                     anyhow::bail!(
-                        "Runtime Publication Selection requires a terminal or an existing schema-9 manifest; the enriched SDK index was preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
+                        "Runtime Publication Selection requires a terminal or an existing schema-10 manifest; the enriched SDK index was preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
                         pattern_catalog.display(),
                         selections_path.display(),
                         output.display()
@@ -1263,8 +1263,8 @@ mod tests {
             events: Rc<RefCell<Vec<String>>>,
             eager_calls: Cell<u32>,
             gworld_calls: Cell<u32>,
-            attempts: RefCell<[u32; 6]>,
-            reads: RefCell<[u32; 6]>,
+            attempts: RefCell<[u32; 7]>,
+            reads: RefCell<[u32; 7]>,
         }
         impl FakeCaptureAdapter {
             fn capture_eager(&self) {
@@ -1294,8 +1294,8 @@ mod tests {
             events: events.clone(),
             eager_calls: Cell::new(0),
             gworld_calls: Cell::new(0),
-            attempts: RefCell::new([0; 6]),
-            reads: RefCell::new([0; 6]),
+            attempts: RefCell::new([0; 7]),
+            reads: RefCell::new([0; 7]),
         };
         let attachment = AttachmentProbe(events.clone());
         let (_, decision) = coordinate_eager_runtime_and_detached_selection(
@@ -1318,8 +1318,8 @@ mod tests {
 
         assert_eq!(adapter.eager_calls.get(), 1);
         assert_eq!(adapter.gworld_calls.get(), 1);
-        assert_eq!(*adapter.attempts.borrow(), [1; 6]);
-        assert_eq!(*adapter.reads.borrow(), [1, 0, 1, 1, 1, 1]);
+        assert_eq!(*adapter.attempts.borrow(), [1; 7]);
+        assert_eq!(*adapter.reads.borrow(), [1, 0, 1, 1, 1, 1, 1]);
         assert_eq!(
             events.borrow().as_slice(),
             [
@@ -1335,6 +1335,7 @@ mod tests {
                 "target::LocalPawn",
                 "target::CameraManager",
                 "target::RootComponent",
+                "target::ComponentTransform",
                 "detach",
                 "selection",
                 "publish",
@@ -1362,13 +1363,13 @@ mod tests {
     }
 
     #[test]
-    fn offset_generator_help_explains_schema_sixteen_pinned_companion_and_authority_gate() {
+    fn offset_generator_help_explains_schema_seventeen_pinned_companion_and_authority_gate() {
         let mut command = Cli::command();
         let offset_generator = command
             .find_subcommand_mut("offset-generator")
             .expect("offset-generator command");
         let help = offset_generator.render_long_help().to_string();
-        assert!(help.contains("schema-16 semantic or pinned SDK indexes"));
+        assert!(help.contains("schema-17 semantic or pinned SDK indexes"));
         assert!(help.contains("pinned indexes require a sibling canonical overlay"));
         assert!(help.contains("selectors supported by the index authority"));
     }
