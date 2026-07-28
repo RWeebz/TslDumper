@@ -119,13 +119,18 @@ enum AliasAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct AliasEditorState {
+    buffer: String,
+    action: AliasAction,
+    error: Option<String>,
+    edited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum InputMode {
     Normal,
     Search(String),
-    Alias {
-        buffer: String,
-        action: AliasAction,
-    },
+    Alias(AliasEditorState),
     GroupName {
         buffer: String,
         rename: Option<usize>,
@@ -133,14 +138,42 @@ enum InputMode {
     GroupPicker(GroupPickerState),
     KindFilter(KindFilterState),
     LayoutGrab(LayoutGrabState),
+    Notice(NoticeState),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupPickerAction {
+    Add {
+        path: Vec<SdkSelector>,
+        alias: String,
+    },
+    Move {
+        item: String,
+        current_group: String,
+    },
+}
+
+impl GroupPickerAction {
+    fn current_group(&self) -> Option<&str> {
+        match self {
+            Self::Add { .. } => None,
+            Self::Move { current_group, .. } => Some(current_group),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GroupPickerState {
-    item: String,
-    current_group: String,
+    action: GroupPickerAction,
     filter: String,
     highlighted: usize,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NoticeState {
+    title: String,
+    message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,22 +666,33 @@ impl TuiState {
     #[cfg(test)]
     pub fn add_selected_with_alias(&mut self, alias: String) -> anyhow::Result<()> {
         let path = self.active_path().context("no SDK property is selected")?;
-        self.add_path_with_alias(path, alias)
+        self.add_path_with_alias_to_group(path, alias, UNASSIGNED_GROUP)
     }
 
-    fn add_path_with_alias(&mut self, path: Vec<SdkSelector>, alias: String) -> anyhow::Result<()> {
+    fn add_path_with_alias_to_group(
+        &mut self,
+        path: Vec<SdkSelector>,
+        alias: String,
+        destination: &str,
+    ) -> anyhow::Result<()> {
         if !self.capabilities.select_reflected_properties {
             anyhow::bail!("the loaded SDK authority cannot select reflected properties");
         }
         self.validate_unique_alias(&alias, None)?;
-        let alias_key = alias.clone();
-        self.manifest.reflection.push(ReflectionSelection {
-            name: alias,
+
+        let mut candidate = self.manifest.clone();
+        candidate.reflection.push(ReflectionSelection {
+            name: alias.clone(),
             selector: ReflectionSelector::ExactPath { path },
         });
-        self.manifest.reconcile_layout()?;
-        self.collapsed_layout_groups.remove(UNASSIGNED_GROUP);
-        self.layout_selection = Some(LayoutSelectionAnchor::Item(alias_key));
+        candidate.reconcile_layout()?;
+        candidate.layout.assign_to_group(&alias, destination)?;
+
+        self.manifest = candidate;
+        self.collapsed_layout_groups.remove(destination);
+        self.saved_view = SavedView::Layout;
+        self.layout_sort = LayoutSort::Layout;
+        self.layout_selection = Some(LayoutSelectionAnchor::Item(alias));
         self.dirty = true;
         self.refresh_resolutions();
         Ok(())
@@ -685,6 +729,56 @@ impl TuiState {
             anyhow::bail!("alias '{alias}' is already saved");
         }
         Ok(())
+    }
+
+    fn alias_validation_error(&self, alias: &str, action: &AliasAction) -> Option<String> {
+        let except = match action {
+            AliasAction::Add(_) => None,
+            AliasAction::Rename(index) => Some(*index),
+        };
+        self.validate_unique_alias(alias, except)
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    fn begin_alias_editor(&mut self, buffer: String, action: AliasAction) {
+        let error = self.alias_validation_error(&buffer, &action);
+        self.input_mode = InputMode::Alias(AliasEditorState {
+            buffer,
+            action,
+            error,
+            edited: false,
+        });
+        self.message.clear();
+    }
+
+    fn show_notice(&mut self, title: impl Into<String>, message: impl Into<String>) {
+        self.input_mode = InputMode::Notice(NoticeState {
+            title: title.into(),
+            message: message.into(),
+        });
+    }
+
+    fn begin_add_alias(&mut self) {
+        if !self.capabilities.select_reflected_properties {
+            self.show_notice(
+                "Unable to add selected offset",
+                "The loaded SDK authority cannot select reflected properties.",
+            );
+            return;
+        }
+        let Some(path) = self.active_path() else {
+            self.show_notice(
+                "Unable to add selected offset",
+                "Select an SDK property row in the Browser, then press a again.",
+            );
+            return;
+        };
+        let alias = path
+            .last()
+            .map(|step| suggested_alias(&step.property))
+            .unwrap_or_default();
+        self.begin_alias_editor(alias, AliasAction::Add(path));
     }
 
     pub fn retarget_saved_to_selected(&mut self, index: usize) -> anyhow::Result<()> {
@@ -1421,10 +1515,35 @@ impl TuiState {
             .position(|group| group.name == current_group)
             .unwrap_or(0);
         self.input_mode = InputMode::GroupPicker(GroupPickerState {
-            item: name,
-            current_group,
+            action: GroupPickerAction::Move {
+                item: name,
+                current_group,
+            },
             filter: String::new(),
             highlighted,
+            error: None,
+        });
+        self.message.clear();
+        Ok(())
+    }
+
+    fn begin_add_group_picker(
+        &mut self,
+        path: Vec<SdkSelector>,
+        alias: String,
+    ) -> anyhow::Result<()> {
+        let highlighted = self
+            .manifest
+            .layout
+            .groups
+            .iter()
+            .position(|group| group.name == UNASSIGNED_GROUP)
+            .context("Selected Offset Layout does not contain the reserved Unassigned group")?;
+        self.input_mode = InputMode::GroupPicker(GroupPickerState {
+            action: GroupPickerAction::Add { path, alias },
+            filter: String::new(),
+            highlighted,
+            error: None,
         });
         Ok(())
     }
@@ -1447,16 +1566,25 @@ impl TuiState {
         match code {
             KeyCode::Esc => {
                 self.input_mode = InputMode::Normal;
-                self.message = format!("group assignment for {} cancelled", picker.item);
+                self.message = match &picker.action {
+                    GroupPickerAction::Add { alias, .. } => {
+                        format!("add of {alias} cancelled; nothing was added")
+                    }
+                    GroupPickerAction::Move { item, .. } => {
+                        format!("group assignment for {item} cancelled; layout unchanged")
+                    }
+                };
             }
             KeyCode::Backspace => {
                 picker.filter.pop();
                 picker.highlighted = 0;
+                picker.error = None;
                 self.input_mode = InputMode::GroupPicker(picker);
             }
             KeyCode::Char(character) => {
                 picker.filter.push(character);
                 picker.highlighted = 0;
+                picker.error = None;
                 self.input_mode = InputMode::GroupPicker(picker);
             }
             KeyCode::Up => {
@@ -1485,35 +1613,60 @@ impl TuiState {
                     .get(picker.highlighted)
                     .cloned()
                 else {
-                    self.message = "no Layout Group matches the picker filter".into();
+                    picker.error = Some(format!(
+                        "No Layout Group matches '{}'. Edit the filter or press Esc to cancel.",
+                        picker.filter
+                    ));
                     self.input_mode = InputMode::GroupPicker(picker);
                     return;
                 };
-                match self
-                    .manifest
-                    .layout
-                    .assign_to_group(&picker.item, &destination)
-                {
-                    Ok(false) => {
-                        self.message = format!(
-                            "{} already belongs to [{destination}]; layout unchanged",
-                            picker.item
-                        );
-                        self.input_mode = InputMode::Normal;
+                match picker.action.clone() {
+                    GroupPickerAction::Add { path, alias } => {
+                        match self.add_path_with_alias_to_group(path, alias.clone(), &destination) {
+                            Ok(()) => {
+                                self.input_mode = InputMode::Normal;
+                                self.restore_layout_selection();
+                                self.message = if destination == UNASSIGNED_GROUP {
+                                    format!(
+                                        "added {alias} to [Unassigned]; generation remains blocked until it is moved to a named Layout Group"
+                                    )
+                                } else {
+                                    format!("added {alias} to [{destination}]")
+                                };
+                            }
+                            Err(error) => {
+                                picker.error = Some(format!(
+                                    "Could not add {alias} to [{destination}]: {error}. Nothing was added."
+                                ));
+                                self.input_mode = InputMode::GroupPicker(picker);
+                            }
+                        }
                     }
-                    Ok(true) => {
-                        self.collapsed_layout_groups.remove(&destination);
-                        self.layout_selection =
-                            Some(LayoutSelectionAnchor::Item(picker.item.clone()));
-                        self.layout_sort = LayoutSort::Layout;
-                        self.dirty = true;
-                        self.input_mode = InputMode::Normal;
-                        self.restore_layout_selection();
-                        self.message = format!("moved {} to [{destination}]", picker.item);
-                    }
-                    Err(error) => {
-                        self.message = error.to_string();
-                        self.input_mode = InputMode::GroupPicker(picker);
+                    GroupPickerAction::Move { item, .. } => {
+                        match self.manifest.layout.assign_to_group(&item, &destination) {
+                            Ok(false) => {
+                                self.message = format!(
+                                    "{item} already belongs to [{destination}]; layout unchanged"
+                                );
+                                self.input_mode = InputMode::Normal;
+                            }
+                            Ok(true) => {
+                                self.collapsed_layout_groups.remove(&destination);
+                                self.layout_selection =
+                                    Some(LayoutSelectionAnchor::Item(item.clone()));
+                                self.layout_sort = LayoutSort::Layout;
+                                self.dirty = true;
+                                self.input_mode = InputMode::Normal;
+                                self.restore_layout_selection();
+                                self.message = format!("moved {item} to [{destination}]");
+                            }
+                            Err(error) => {
+                                picker.error = Some(format!(
+                                    "Could not move {item} to [{destination}]: {error}. Layout unchanged."
+                                ));
+                                self.input_mode = InputMode::GroupPicker(picker);
+                            }
+                        }
                     }
                 }
             }
@@ -2299,6 +2452,67 @@ impl TuiState {
         self.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
+    fn handle_alias_key(&mut self, code: KeyCode) {
+        let InputMode::Alias(mut editor) = self.input_mode.clone() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.message = match editor.action {
+                    AliasAction::Add(_) => "add cancelled; nothing was added".into(),
+                    AliasAction::Rename(_) => "rename cancelled; layout unchanged".into(),
+                };
+            }
+            KeyCode::Backspace => {
+                editor.buffer.pop();
+                editor.edited = true;
+                editor.error = self.alias_validation_error(&editor.buffer, &editor.action);
+                self.input_mode = InputMode::Alias(editor);
+            }
+            KeyCode::Char(character) => {
+                editor.buffer.push(character);
+                editor.edited = true;
+                editor.error = self.alias_validation_error(&editor.buffer, &editor.action);
+                self.input_mode = InputMode::Alias(editor);
+            }
+            KeyCode::Enter => {
+                editor.error = self.alias_validation_error(&editor.buffer, &editor.action);
+                if editor.error.is_some() {
+                    self.input_mode = InputMode::Alias(editor);
+                    return;
+                }
+                match editor.action.clone() {
+                    AliasAction::Add(path) => {
+                        if let Err(error) = self.begin_add_group_picker(path, editor.buffer.clone())
+                        {
+                            editor.error = Some(format!(
+                                "Cannot choose a Layout Group: {error}. Nothing was added."
+                            ));
+                            self.input_mode = InputMode::Alias(editor);
+                        }
+                    }
+                    AliasAction::Rename(index) => {
+                        match self.rename_saved(index, editor.buffer.clone()) {
+                            Ok(()) => self.input_mode = InputMode::Normal,
+                            Err(error) => {
+                                editor.error = Some(format!("Could not rename: {error}"));
+                                self.input_mode = InputMode::Alias(editor);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => self.input_mode = InputMode::Alias(editor),
+        }
+    }
+
+    fn handle_notice_key(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Enter | KeyCode::Esc) {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
     fn handle_key_event(&mut self, key: KeyEvent) {
         if self.save_progress.is_some() {
             return;
@@ -2341,6 +2555,10 @@ impl TuiState {
             self.handle_search_key(code, now);
             return;
         }
+        if matches!(self.input_mode, InputMode::Alias(_)) {
+            self.handle_alias_key(code);
+            return;
+        }
         if matches!(self.input_mode, InputMode::GroupPicker(_)) {
             self.handle_group_picker_key(code);
             return;
@@ -2353,27 +2571,11 @@ impl TuiState {
             self.handle_layout_grab_key(code);
             return;
         }
+        if matches!(self.input_mode, InputMode::Notice(_)) {
+            self.handle_notice_key(code);
+            return;
+        }
         match &mut self.input_mode {
-            InputMode::Alias { buffer, action } => match code {
-                KeyCode::Esc => self.input_mode = InputMode::Normal,
-                KeyCode::Backspace => {
-                    buffer.pop();
-                }
-                KeyCode::Char(character) => buffer.push(character),
-                KeyCode::Enter => {
-                    let alias = buffer.clone();
-                    let action = action.clone();
-                    let result = match action {
-                        AliasAction::Add(path) => self.add_path_with_alias(path, alias),
-                        AliasAction::Rename(index) => self.rename_saved(index, alias),
-                    };
-                    match result {
-                        Ok(()) => self.input_mode = InputMode::Normal,
-                        Err(error) => self.message = error.to_string(),
-                    }
-                }
-                _ => {}
-            },
             InputMode::GroupName { buffer, rename } => match code {
                 KeyCode::Esc => self.input_mode = InputMode::Normal,
                 KeyCode::Backspace => {
@@ -2392,9 +2594,11 @@ impl TuiState {
             },
             InputMode::Normal => self.handle_normal_key(code),
             InputMode::Search(_)
+            | InputMode::Alias(_)
             | InputMode::GroupPicker(_)
             | InputMode::KindFilter(_)
-            | InputMode::LayoutGrab(_) => {
+            | InputMode::LayoutGrab(_)
+            | InputMode::Notice(_) => {
                 unreachable!("transient layout modes are handled before borrowing input state")
             }
         }
@@ -2473,26 +2677,15 @@ impl TuiState {
                 }
             }
             KeyCode::Backspace => self.breadcrumb_back(),
-            KeyCode::Char('a') => {
-                if let Some(path) = self.active_path() {
-                    let alias = path
-                        .last()
-                        .map(|step| suggested_alias(&step.property))
-                        .unwrap_or_default();
-                    self.input_mode = InputMode::Alias {
-                        buffer: alias,
-                        action: AliasAction::Add(path),
-                    };
-                }
-            }
+            KeyCode::Char('a') => self.begin_add_alias(),
             KeyCode::Char('e') => {
                 if matches!(self.selected_layout_row(), Some(LayoutRow::Group { .. })) {
                     self.begin_group_name_input(true);
                 } else if let Some(index) = self.selected_saved_index() {
-                    self.input_mode = InputMode::Alias {
-                        buffer: self.manifest.reflection[index].name.clone(),
-                        action: AliasAction::Rename(index),
-                    };
+                    self.begin_alias_editor(
+                        self.manifest.reflection[index].name.clone(),
+                        AliasAction::Rename(index),
+                    );
                 }
             }
             KeyCode::Char('r') => {
@@ -2776,7 +2969,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     let input = match &state.input_mode {
         InputMode::Normal => String::new(),
         InputMode::Search(value) => format!("search> {value}"),
-        InputMode::Alias { buffer, .. } => format!("alias> {buffer}"),
+        InputMode::Alias(editor) => format!("alias> {}", editor.buffer),
         InputMode::GroupName { buffer, .. } => format!("group> {buffer}"),
         InputMode::GroupPicker(picker) => format!("group filter> {}", picker.filter),
         InputMode::KindFilter(picker) => {
@@ -2786,10 +2979,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
             LayoutSelectionAnchor::Group(name) => format!("GRABBED Layout Group [{name}]"),
             LayoutSelectionAnchor::Item(item) => format!("GRABBED item {item}"),
         },
+        InputMode::Notice(_) => "notice> Enter/Esc close".into(),
     };
     frame.render_widget(
         Paragraph::new(format!(
-            "Tab panes  j/k or ↑/↓ move  gg/G first/last  h/l or ←/→ pan  Ctrl-u/d page  / search  Enter expand\na add  n group  e rename  d remove  m choose group  Space grab  o preview sort  O apply  v view\nt target/compat  Backspace path up  s save  X save+generate/publish  q/Esc/Ctrl-C quit\n{}\n{}",
+            "Tab panes  j/k or ↑/↓ move  gg/G first/last  h/l or ←/→ pan  Ctrl-u/d page  / search  Enter expand\na add (alias + group)  n group  e rename  d remove  m choose group  Space grab  o preview sort  O apply  v view\nt target/compat  Backspace path up  s save  X save+generate/publish  q/Esc/Ctrl-C quit\n{}\n{}",
             input, state.message
         ))
         .wrap(Wrap { trim: true })
@@ -2805,11 +2999,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
             InputMode::Search(buffer) => {
                 draw_search_dialog(frame, buffer, state.search_pending_since.is_some());
             }
-            InputMode::Alias { buffer, action } => {
-                draw_alias_dialog(frame, buffer, action);
-            }
+            InputMode::Alias(editor) => draw_alias_dialog(frame, editor),
             InputMode::GroupPicker(picker) => draw_group_picker(frame, picker, state),
             InputMode::KindFilter(picker) => draw_kind_filter(frame, picker),
+            InputMode::Notice(notice) => draw_notice(frame, notice),
             InputMode::Normal | InputMode::GroupName { .. } | InputMode::LayoutGrab(_) => {}
         }
     }
@@ -2920,22 +3113,56 @@ fn draw_search_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, pending: boo
     );
 }
 
-fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, action: &AliasAction) {
-    let area = centered_rect(64, 28, frame.area());
-    let title = match action {
-        AliasAction::Add(_) => "Add selected offset alias",
+fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, editor: &AliasEditorState) {
+    let area = centered_rect(68, 38, frame.area());
+    let title = match &editor.action {
+        AliasAction::Add(_) => "Add selected offset alias · Step 1 of 2",
         AliasAction::Rename(_) => "Rename selected offset alias",
+    };
+    let border_color = if editor.error.is_some() {
+        Color::Red
+    } else {
+        Color::Yellow
+    };
+    let feedback = if let Some(error) = &editor.error {
+        Line::from(Span::styled(
+            format!("Error: {error}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+    } else if editor.edited {
+        Line::from(Span::styled(
+            "Ready: alias is valid and unique.",
+            Style::default().fg(Color::Green),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "Use SCREAMING_SNAKE_CASE; the alias must be unique.",
+            Style::default().fg(Color::Gray),
+        ))
+    };
+    let controls = match (&editor.action, editor.error.is_some()) {
+        (AliasAction::Add(_), true) => "Enter unavailable · Esc cancel entire add · Backspace edit",
+        (AliasAction::Add(_), false) => {
+            "Enter choose group · Esc cancel entire add · Backspace edit"
+        }
+        (AliasAction::Rename(_), true) => "Enter unavailable · Esc cancel · Backspace edit",
+        (AliasAction::Rename(_), false) => "Enter accept · Esc cancel · Backspace edit",
     };
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(format!(
-            "Alias\n{buffer}\n\nEnter accept · Esc cancel · Backspace edit"
-        ))
+        Paragraph::new(vec![
+            Line::from("Alias"),
+            Line::from(editor.buffer.clone()),
+            Line::from(""),
+            feedback,
+            Line::from(""),
+            Line::from(controls),
+        ])
         .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
+                .border_style(Style::default().fg(border_color))
                 .title(title),
         ),
         area,
@@ -2943,22 +3170,55 @@ fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, action: &Alia
 }
 
 fn draw_group_picker(frame: &mut ratatui::Frame<'_>, picker: &GroupPickerState, state: &TuiState) {
-    let area = centered_rect(64, 58, frame.area());
+    let area = centered_rect(70, 64, frame.area());
     frame.render_widget(Clear, area);
     let destinations = state.picker_destinations(picker);
-    let capacity = area.height.saturating_sub(2).max(1) as usize;
+    let border_color = if picker.error.is_some() {
+        Color::Red
+    } else {
+        Color::Yellow
+    };
+    let title = match &picker.action {
+        GroupPickerAction::Add { alias, .. } => {
+            format!("Add {alias} · Step 2 of 2 · Choose Layout Group")
+        }
+        GroupPickerAction::Move { item, .. } => format!("Move {item} to Layout Group"),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(4),
+        ])
+        .split(inner);
+    frame.render_widget(
+        Paragraph::new(format!("Destination filter: {}", picker.filter)),
+        sections[0],
+    );
+    let capacity = sections[1].height.max(1) as usize;
     let start = picker
         .highlighted
         .saturating_add(1)
         .saturating_sub(capacity);
-    let items = destinations
+    let mut items = destinations
         .iter()
         .enumerate()
         .skip(start)
         .take(capacity)
         .map(|(index, group)| {
-            let current = if *group == picker.current_group {
+            let annotation = if picker.action.current_group() == Some(group.as_str()) {
                 "  [current]"
+            } else if matches!(&picker.action, GroupPickerAction::Add { .. })
+                && group == UNASSIGNED_GROUP
+            {
+                "  [no named group; blocks generation]"
             } else {
                 ""
             };
@@ -2970,18 +3230,57 @@ fn draw_group_picker(frame: &mut ratatui::Frame<'_>, picker: &GroupPickerState, 
             } else {
                 Style::default()
             };
-            ListItem::new(Line::from(Span::styled(format!("{group}{current}"), style)))
+            ListItem::new(Line::from(Span::styled(
+                format!("{group}{annotation}"),
+                style,
+            )))
         })
         .collect::<Vec<_>>();
+    if items.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "No matching Layout Groups",
+            Style::default().fg(Color::Red),
+        ))));
+    }
+    frame.render_widget(List::new(items), sections[1]);
+    let feedback = if let Some(error) = &picker.error {
+        Line::from(Span::styled(
+            format!("Error: {error}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+    } else if matches!(&picker.action, GroupPickerAction::Add { .. }) {
+        Line::from("Unassigned means no named group and blocks generation.")
+    } else {
+        Line::from("Selecting the current group leaves the layout unchanged.")
+    };
     frame.render_widget(
-        List::new(items).block(
+        Paragraph::new(vec![
+            feedback,
+            Line::from("↑/↓ choose · type filter · Enter commit · Esc cancel"),
+        ])
+        .wrap(Wrap { trim: false }),
+        sections[2],
+    );
+}
+
+fn draw_notice(frame: &mut ratatui::Frame<'_>, notice: &NoticeState) {
+    let area = centered_rect(64, 30, frame.area());
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                notice.message.clone(),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from("Enter or Esc to close"),
+        ])
+        .wrap(Wrap { trim: false })
+        .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(format!(
-                    "Move {} to Layout Group · filter: {} · Enter commit · Esc cancel",
-                    picker.item, picker.filter
-                )),
+                .border_style(Style::default().fg(Color::Red))
+                .title(notice.title.clone()),
         ),
         area,
     );
@@ -3772,6 +4071,195 @@ mod tests {
                 .iter()
                 .all(|group| group.items.iter().all(|item| item != "LOCATION"))
         );
+    }
+
+    #[test]
+    fn add_alias_dialog_validates_live_and_preserves_the_draft() {
+        let mut state = state();
+        select(&mut state, "Location");
+        state.add_selected_with_alias("LOCATION".into()).unwrap();
+        let committed = state.manifest.clone();
+
+        state.handle_key(KeyCode::Char('a'));
+
+        let duplicate = rendered(&mut state);
+        assert!(duplicate.contains("Add selected offset alias · Step 1 of 2"));
+        assert!(duplicate.contains("alias 'LOCATION' is already saved"));
+        assert!(duplicate.contains("Enter unavailable"));
+
+        state.handle_key(KeyCode::Char('x'));
+        let invalid = rendered(&mut state);
+        assert!(invalid.contains("LOCATIONx"));
+        assert!(invalid.contains("alias must match"));
+        assert_eq!(state.manifest, committed);
+
+        state.handle_key(KeyCode::Enter);
+        assert!(matches!(state.input_mode, InputMode::Alias(_)));
+        assert_eq!(state.manifest, committed);
+
+        state.handle_key(KeyCode::Backspace);
+        state.handle_key(KeyCode::Char('2'));
+        let valid = rendered(&mut state);
+        assert!(valid.contains("Ready: alias is valid and unique"));
+        assert!(valid.contains("Enter choose group"));
+
+        state.handle_key(KeyCode::Enter);
+        assert!(matches!(state.input_mode, InputMode::GroupPicker(_)));
+        assert!(rendered(&mut state).contains("Step 2 of 2"));
+        assert_eq!(state.manifest, committed);
+    }
+
+    #[test]
+    fn add_flow_commits_alias_and_named_group_as_one_transaction() {
+        let mut state = state();
+        state.manifest.layout.add_group("World".into()).unwrap();
+        select(&mut state, "Location");
+        let before = state.manifest.clone();
+        state.dirty = false;
+
+        state.handle_key(KeyCode::Char('a'));
+        state.handle_key(KeyCode::Enter);
+
+        let picker = rendered(&mut state);
+        assert!(picker.contains("Add LOCATION · Step 2 of 2 · Choose Layout Group"));
+        assert!(picker.contains("Unassigned"));
+        assert!(picker.contains("blocks generation"));
+        assert_eq!(state.manifest, before);
+        assert!(!state.dirty);
+
+        state.handle_key(KeyCode::Char('w'));
+        state.handle_key(KeyCode::Enter);
+
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert_eq!(state.manifest.reflection.len(), 1);
+        assert!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == "World")
+                .unwrap()
+                .items
+                .contains(&"LOCATION".into())
+        );
+        assert!(
+            !state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == UNASSIGNED_GROUP)
+                .unwrap()
+                .items
+                .contains(&"LOCATION".into())
+        );
+        assert_eq!(state.message, "added LOCATION to [World]");
+        assert!(state.dirty);
+    }
+
+    #[test]
+    fn add_flow_can_explicitly_choose_unassigned_and_explains_the_consequence() {
+        let mut state = state();
+        select(&mut state, "Location");
+
+        state.handle_key(KeyCode::Char('a'));
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Enter);
+
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == UNASSIGNED_GROUP)
+                .unwrap()
+                .items
+                .contains(&"LOCATION".into())
+        );
+        assert!(state.message.contains("generation remains blocked"));
+    }
+
+    #[test]
+    fn cancelling_add_at_either_step_leaves_the_manifest_unchanged() {
+        let mut state = state();
+        select(&mut state, "Location");
+        let before = state.manifest.clone();
+        state.dirty = false;
+
+        state.handle_key(KeyCode::Char('a'));
+        state.handle_key(KeyCode::Esc);
+
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert_eq!(state.manifest, before);
+        assert!(!state.dirty);
+        assert_eq!(state.message, "add cancelled; nothing was added");
+
+        state.handle_key(KeyCode::Char('a'));
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Esc);
+
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert_eq!(state.manifest, before);
+        assert!(!state.dirty);
+        assert_eq!(
+            state.message,
+            "add of LOCATION cancelled; nothing was added"
+        );
+    }
+
+    #[test]
+    fn group_picker_keeps_a_failed_filter_visible_with_an_inline_reason() {
+        let mut state = state();
+        select(&mut state, "Location");
+        let before = state.manifest.clone();
+
+        state.handle_key(KeyCode::Char('a'));
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Char('z'));
+        state.handle_key(KeyCode::Enter);
+
+        let failed = rendered(&mut state);
+        assert!(failed.contains("No matching Layout Groups"));
+        assert!(failed.contains("No Layout Group matches 'z'"));
+        assert!(failed.contains("group filter> z"));
+        assert!(matches!(state.input_mode, InputMode::GroupPicker(_)));
+        assert_eq!(state.manifest, before);
+    }
+
+    #[test]
+    fn add_without_a_property_opens_an_actionable_notice() {
+        let mut state = state();
+        let before = state.manifest.clone();
+
+        state.handle_key(KeyCode::Char('a'));
+
+        let notice = rendered(&mut state);
+        assert!(notice.contains("Unable to add selected offset"));
+        assert!(notice.contains("Select an SDK property row in the Browser"));
+        assert!(notice.contains("Enter or Esc to close"));
+        assert_eq!(state.manifest, before);
+
+        state.handle_key(KeyCode::Enter);
+        assert!(matches!(state.input_mode, InputMode::Normal));
+    }
+
+    #[test]
+    fn failed_group_commit_is_atomic() {
+        let mut state = state();
+        select(&mut state, "Location");
+        let path = state.active_path().unwrap();
+        let before = state.manifest.clone();
+
+        let error = state
+            .add_path_with_alias_to_group(path, "LOCATION".into(), "Missing Group")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("does not exist"));
+        assert_eq!(state.manifest, before);
+        assert!(!state.dirty);
     }
 
     #[test]
