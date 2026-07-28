@@ -20,8 +20,9 @@ cargo build --release --bin dumper
 ## Dump the SDK and selected offsets
 
 This is the normal interactive workflow. It uses the reviewed Pattern Catalog
-and a reviewed schema-7 `offset-selections.toml` manifest. Existing schema-6
-manifests open in the TUI for explicit migration review.
+and a reviewed schema-9 `offset-selections.toml` manifest. Existing schema-7/8
+manifests open in the TUI for explicit migration review; older schemas require
+a new reviewed manifest.
 
 ```powershell
 $output = ".\output-selected-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
@@ -34,21 +35,28 @@ $output = ".\output-selected-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
   --output $output
 ```
 
-The SDK is captured first, then the Selected Offset Layout TUI opens. Generation
-is blocked while any item remains in `Unassigned`.
+The base SDK checkpoint and all supported runtime outcomes are captured through
+one attachment, then the attachment is dropped before the Selected Offset
+Layout TUI opens. The TUI chooses publication from recorded outcomes and performs
+no live reads. Generation is blocked while any item remains in `Unassigned`.
 
-Useful TUI keys:
+Useful TUI keys (the focused pane has independent vertical and horizontal viewports):
 
-- `Tab` and the arrow keys navigate.
+- `Tab` changes panes; `j`/`k` or Up/Down move vertically, while `h`/`l` or
+  Left/Right pan horizontally.
+- `Ctrl+u`/`Ctrl+d` move by half a page, and `gg`/`G` jump to the first/last row.
 - `Enter` expands or opens the selected item.
 - `m` moves an item to another Layout Group.
 - `Space` grabs an item or group for reordering; `Enter` commits and `Escape`
   cancels.
-- `s` saves the manifest without generating.
-- `g` saves, reattaches to the same game process, and generates.
-- `q` quits.
+- `s` saves the manifest without generating; a progress popup remains visible
+  until the save finishes.
+- `X` saves and generates, or saves and publishes in Runtime Publication review;
+  the popup shows manifest and generation progress before the TUI resumes.
+- `q`, `Escape`, or `Ctrl+C` quits immediately when clean. Unsaved edits open a
+  visible discard confirmation.
 
-After pressing `g`, the output directory contains:
+After pressing `X`, the output directory contains:
 
 - `DUMP/`, `NamesDump.txt`, and `ObjectsDump.txt`
 - `sdk-index.json`
@@ -88,7 +96,7 @@ are replaced.
 ## Dump the build-pinned SDK
 
 This route produces the raw and canonical C++ SDKs, Canonical Name Overlay,
-schema-14 pinned SDK index, and text dumps without semantic discovery or runtime
+schema-16 pinned SDK index, and text dumps without semantic discovery or runtime
 offset generation. It fails unless the complete target identity matches the
 reviewed build pinned in the source.
 
@@ -126,8 +134,9 @@ mixed manifest publishes nothing.
 
 ## Generate selected offsets from an existing capture
 
-The SDK index must use schema 14. A semantic index must contain the Runtime
-Discovery Request required by `offset-selections.toml`. A pinned index instead
+The SDK index must use schema 16 (schema 15 is the only readable prior schema).
+A semantic index must contain complete eager outcomes for all supported runtime
+targets; `offset-selections.toml` chooses only which outcomes to publish. A pinned index instead
 requires its capture-bound sibling Canonical Name Overlay and supports only
 exact reflected Property Offset publication.
 
@@ -139,6 +148,14 @@ Open the TUI:
   --selections .\offset-selections.toml `
   --output .\output-selected\selected-offsets.rs
 ```
+
+Use repeatable startup scopes such as `--kind property --kind function`, or
+press `f` in the browser to edit the five declaration kinds without changing
+the SDK index or selection manifest. `/` opens structured/free-text declaration
+search; `package:`, `owner:`, `property:`, `type:`, and `kind:` are supported.
+Normal mode also supports `j`/`k`, `h`/`l`, `Ctrl+u`/`Ctrl+d`, `gg`, and `G`.
+Use `s` for save-only and uppercase `X` for the progress-tracked
+save-and-generate action.
 
 Generate immediately from an already reviewed manifest:
 

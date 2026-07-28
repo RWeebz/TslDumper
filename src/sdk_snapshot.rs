@@ -3,10 +3,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Schema 13 makes the capture authority explicit. Semantic indexes retain the
-/// schema-12 declaration and evidence contract, while reviewed build-pinned
-/// indexes carry a separate exact-build binding and no semantic evidence.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 14;
+/// Schema 16 retains the validated GNames intermediate checkpoint and the
+/// complete eager Runtime Discovery Target outcome set. Earlier semantic
+/// schemas cannot be promoted because they do not prove either contract.
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdkLoadStage {
+    Reading,
+    Deserializing,
+    Normalizing,
+    Verifying,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -315,6 +323,10 @@ pub struct DecryptValue {
 #[serde(deny_unknown_fields)]
 pub struct GNamesValue {
     pub storage_rva: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_storage_rva: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_resume_operation: Option<u32>,
     pub pointer_read_offset: u32,
     pub chunk_size: u32,
     pub element_count_offset: u32,
@@ -1022,25 +1034,45 @@ impl RuntimePathRecipe {
                     capacity_member_offset,
                 },
             ) => {
-                if !has_edge(
-                    RuntimePathRole::Level,
-                    RuntimePathRole::NativeActorContainer,
-                    *level_to_container_offset,
-                    None,
-                ) || !has_edge(
-                    RuntimePathRole::NativeActorContainer,
-                    RuntimePathRole::ActorArray,
-                    *array_field_offset,
-                    Some(RuntimeTransitionKind::Array),
-                ) {
+                let complete_actor_chain = matches!(
+                    self.edges.as_slice(),
+                    [
+                        RuntimePathEdge {
+                            source: RuntimePathRole::World,
+                            destination: RuntimePathRole::Level,
+                            location: RuntimePathLocation::MemberOffset(_),
+                            transition: RuntimeTransitionKind::UObject,
+                            ..
+                        },
+                        RuntimePathEdge {
+                            source: RuntimePathRole::Level,
+                            destination: RuntimePathRole::NativeActorContainer,
+                            location: RuntimePathLocation::MemberOffset(offset),
+                            transition:
+                                RuntimeTransitionKind::UObject
+                                | RuntimeTransitionKind::NativeContainer,
+                            ..
+                        },
+                        RuntimePathEdge {
+                            source: RuntimePathRole::NativeActorContainer,
+                            destination: RuntimePathRole::ActorArray,
+                            location: RuntimePathLocation::MemberOffset(field_offset),
+                            transition: RuntimeTransitionKind::Array,
+                            ..
+                        }
+                    ] if offset == level_to_container_offset && field_offset == array_field_offset
+                );
+                if !complete_actor_chain {
                     anyhow::bail!(
-                        "actor-array value does not retain separate Level-to-container and container-local array path edges"
+                        "actor-array value does not retain the complete ordered World-to-Level-to-container-to-array path"
                     );
                 }
                 let Some(array) = &self.array else {
                     anyhow::bail!("actor-array value is missing detached array geometry");
                 };
+                let array_edge = self.edges.last().expect("complete Actor path has an edge");
                 if array.owner != RuntimeArrayOwner::NativeContainer
+                    || array_edge.pointer_recipe != array.data_recipe
                     || (
                         array.field_offset,
                         array.data_member_offset,
@@ -1315,6 +1347,13 @@ impl RuntimePathRecipe {
                 },
             ) => (
                 vec![
+                    RuntimePathEdge {
+                        source: World,
+                        destination: Level,
+                        location: MemberOffset(0x30),
+                        pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                        transition: UObject,
+                    },
                     RuntimePathEdge {
                         source: Level,
                         destination: NativeActorContainer,
@@ -1813,6 +1852,29 @@ impl BootstrapDiscoveryRecord {
                 )?;
                 if let Some(value) = record.outcome.value() {
                     validate_rva("GNames storage", value.storage_rva, &record.build)?;
+                    if value.inner_storage_rva.is_some() != value.inner_resume_operation.is_some() {
+                        anyhow::bail!(
+                            "GNames discovery must retain both the inner storage checkpoint and its resume operation"
+                        );
+                    }
+                    if let (Some(inner), Some(resume)) =
+                        (value.inner_storage_rva, value.inner_resume_operation)
+                    {
+                        validate_rva("GNames inner storage", inner, &record.build)?;
+                        let operation_count = if value.root_xe_steps.is_empty() {
+                            1
+                        } else {
+                            value.root_xe_steps.iter().fold(0u32, |count, step| {
+                                count.saturating_add(1 + u32::from(step.dereference_after))
+                            })
+                        }
+                        .saturating_add(u32::from(value.root_pointer_dereferences) * 2);
+                        if resume == 0 || resume >= operation_count {
+                            anyhow::bail!(
+                                "GNames inner checkpoint resume operation {resume} is outside the complete {operation_count}-operation root recipe"
+                            );
+                        }
+                    }
                     if value.chunk_size == 0 {
                         anyhow::bail!("GNames discovery chunk size cannot be zero");
                     }
@@ -2079,7 +2141,7 @@ impl RuntimeDiscoveryRecord {
             }
             (DiscoveryOutcome::Unique { .. }, None) => {
                 anyhow::bail!(
-                    "unique runtime discovery {:?} is missing its required schema-7 detached path recipe; run a new live semantic capture",
+                    "unique runtime discovery {:?} is missing its required detached path recipe; run a new live semantic capture",
                     self.id
                 );
             }
@@ -2191,6 +2253,59 @@ pub struct AggregateIdentity {
     pub package: String,
     pub owner_kind: AggregateKind,
     pub owner: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkEnumIdentity {
+    pub package: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkPropertyIdentity {
+    pub owner: AggregateIdentity,
+    pub name: String,
+    pub offset: u32,
+    pub declaration_index: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnumReferenceContainer {
+    Direct,
+    ArrayElement,
+    SetElement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SdkEnumReferenceOutcome {
+    Resolved {
+        target: SdkEnumIdentity,
+    },
+    Missing {
+        diagnostic: String,
+    },
+    Ambiguous {
+        candidates: Vec<SdkEnumIdentity>,
+        diagnostic: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkEnumReference {
+    pub source: SdkPropertyIdentity,
+    pub container: EnumReferenceContainer,
+    pub outcome: SdkEnumReferenceOutcome,
+}
+
+impl std::fmt::Display for SdkEnumIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "enum {}::{}", self.package, self.name)
+    }
 }
 
 impl std::fmt::Display for AggregateIdentity {
@@ -2632,6 +2747,8 @@ pub struct SdkSnapshot {
     pub packages: BTreeMap<String, SdkPackage>,
     pub declaration_relationships: Vec<SdkDeclarationRelationship>,
     #[serde(default)]
+    pub enum_references: Vec<SdkEnumReference>,
+    #[serde(default)]
     pub bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
     #[serde(default)]
     pub runtime_discoveries: Vec<RuntimeDiscoveryRecord>,
@@ -2639,6 +2756,30 @@ pub struct SdkSnapshot {
     pub runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest,
     #[serde(default)]
     pub runtime_target_outcomes: Vec<crate::runtime_selection::RuntimeTargetOutcomeRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SdkSnapshotWire {
+    schema_version: u32,
+    #[serde(default)]
+    authority_model: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    provenance: SdkProvenance,
+    #[serde(default)]
+    packages: BTreeMap<String, SdkPackage>,
+    #[serde(default)]
+    declaration_relationships: Vec<SdkDeclarationRelationship>,
+    #[serde(default)]
+    enum_references: Vec<SdkEnumReference>,
+    #[serde(default)]
+    bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
+    #[serde(default)]
+    runtime_discoveries: Vec<RuntimeDiscoveryRecord>,
+    #[serde(default)]
+    runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest,
+    #[serde(default)]
+    runtime_target_outcomes: Vec<crate::runtime_selection::RuntimeTargetOutcomeRecord>,
 }
 
 impl Default for SdkSnapshot {
@@ -2649,6 +2790,7 @@ impl Default for SdkSnapshot {
             provenance: SdkProvenance::default(),
             packages: BTreeMap::new(),
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             bootstrap_discoveries: Vec::new(),
             runtime_discoveries: Vec::new(),
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
@@ -2692,13 +2834,6 @@ pub struct ResolvedProperty<'a> {
     pub property: &'a SdkProperty,
 }
 
-#[derive(Debug, Clone)]
-pub struct SdkDeclarationSection<'a> {
-    pub aggregate: &'a SdkAggregate,
-    pub inheritance_distance: usize,
-    pub ancestor_chain: Vec<AggregateIdentity>,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct RequestedOutputs {
     pub cpp_directory: Option<PathBuf>,
@@ -2711,7 +2846,42 @@ pub struct Artifacts {
     pub index_path: Option<PathBuf>,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SdkDeclarationSection<'a> {
+    pub aggregate: &'a SdkAggregate,
+    pub inheritance_distance: usize,
+    pub ancestor_chain: Vec<AggregateIdentity>,
+}
+
 impl SdkSnapshot {
+    /// Verify the enriched same-attachment checkpoint used by detached
+    /// Runtime Publication Selection. The durable base SDK checkpoint remains
+    /// valid with an empty request before eager runtime work begins.
+    pub fn verify_eager_runtime_accounting(&self) -> anyhow::Result<()> {
+        self.verify()?;
+        let expected = crate::runtime_selection::RuntimeDiscoveryRequest::all_supported();
+        if self.runtime_request != expected {
+            anyhow::bail!(
+                "enriched SDK index does not retain the canonical all-supported eager runtime capture request"
+            );
+        }
+        let attempted = self
+            .runtime_target_outcomes
+            .iter()
+            .map(|outcome| outcome.target)
+            .collect::<BTreeSet<_>>();
+        if attempted != expected.selected_targets
+            || self.runtime_target_outcomes.len() != expected.selected_targets.len()
+        {
+            anyhow::bail!(
+                "enriched SDK index does not retain exactly one typed outcome for every supported runtime target"
+            );
+        }
+        Ok(())
+    }
+
     pub fn capture(mut input: CaptureInput) -> CaptureResult {
         let mut diagnostics = Vec::new();
         for (package_name, package) in &mut input.packages {
@@ -2744,12 +2914,14 @@ impl SdkSnapshot {
             provenance: input.provenance,
             packages: input.packages,
             declaration_relationships,
+            enum_references: Vec::new(),
             bootstrap_discoveries: input.bootstrap_discoveries,
             runtime_discoveries: input.runtime_discoveries,
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
         };
         snapshot.normalize_property_types();
+        snapshot.enum_references = derive_enum_references(&snapshot.packages);
         CaptureResult {
             snapshot,
             registries: input.registries,
@@ -2771,6 +2943,26 @@ impl SdkSnapshot {
                     property.normalized_type = normalize_type(property, &by_cpp_name);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn enum_reference_for(&self, source: &SdkPropertyIdentity) -> Option<SdkEnumReference> {
+        if matches!(self.schema_version, 15 | SDK_INDEX_SCHEMA_VERSION) {
+            return self
+                .enum_references
+                .iter()
+                .find(|reference| reference.source == *source)
+                .cloned();
+        }
+        None
+    }
+
+    pub(crate) fn enum_references_for_navigation(&self) -> Vec<SdkEnumReference> {
+        if matches!(self.schema_version, 15 | SDK_INDEX_SCHEMA_VERSION) {
+            self.enum_references.clone()
+        } else {
+            Vec::new()
         }
     }
 
@@ -2809,6 +3001,7 @@ impl SdkSnapshot {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn declaration_sections(
         &self,
         identity: &AggregateIdentity,
@@ -2861,6 +3054,11 @@ impl SdkSnapshot {
     #[cfg(test)]
     pub(crate) fn populate_test_declaration_relationships(&mut self) {
         self.declaration_relationships = default_declaration_relationships(&self.packages);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn populate_test_enum_references(&mut self) {
+        self.enum_references = derive_enum_references(&self.packages);
     }
 
     pub fn resolved_immediate_super(
@@ -3095,65 +3293,76 @@ impl SdkSnapshot {
     }
 
     pub fn load(index: &Path) -> anyhow::Result<Self> {
+        Self::load_with_stages(index, |_| {})
+    }
+
+    pub fn load_with_stages(
+        index: &Path,
+        mut report: impl FnMut(SdkLoadStage),
+    ) -> anyhow::Result<Self> {
+        report(SdkLoadStage::Reading);
         let contents =
             std::fs::read(index).with_context(|| format!("read SDK index {}", index.display()))?;
-        let document = serde_json::from_slice::<serde_json::Value>(&contents)
-            .with_context(|| format!("parse SDK index {}", index.display()))?;
-        let schema_version = document
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64)
-            .context("SDK index does not contain a numeric schema_version")?;
-        if matches!(schema_version, 2..=11) {
-            anyhow::bail!(
-                "SDK index schema {schema_version} contains legacy or post-hoc bootstrap evidence and lacks mandatory exact SDK declaration relationships, complete GObjects item pointer decoding, or exact reflected property names/classes; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
+        // Deserialize the wire envelope and all typed data in one pass. Schema
+        // and authority validation then run over that exact typed value; no
+        // second full JSON DOM is retained alongside the snapshot.
+        report(SdkLoadStage::Deserializing);
+        let wire: SdkSnapshotWire = serde_json::from_slice(&contents).map_err(|error| {
+            let diagnostic = error.to_string();
+            if diagnostic.contains("missing field `schema_version`") {
+                anyhow::anyhow!("SDK index does not contain a numeric schema_version")
+            } else {
+                anyhow::anyhow!(error).context(format!("parse SDK index {}", index.display()))
+            }
+        })?;
+        match wire.schema_version {
+            2..=11 => anyhow::bail!(
+                "SDK index schema {} contains legacy or post-hoc bootstrap evidence and lacks mandatory exact SDK declaration relationships, complete GObjects item pointer decoding, or exact reflected property names/classes; run a new live semantic capture (dumper sdk-dump --sdk-index \"{}\") before offline generation",
+                wire.schema_version,
                 index.display()
-            );
-        }
-        if schema_version == 12 {
-            anyhow::bail!(
+            ),
+            12 => anyhow::bail!(
                 "SDK index schema 12 predates the required authority_model discriminator and cannot be promoted; recapture with the current Dumper before offline generation (semantic: dumper sdk-dump --sdk-index \"{}\", pinned: dumper run --output <DIRECTORY>)",
                 index.display()
-            );
-        }
-        if schema_version == 13 {
-            anyhow::bail!(
+            ),
+            13 => anyhow::bail!(
                 "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target and cannot be promoted; recapture with the current Dumper before offline generation"
-            );
+            ),
+            15 | SDK_INDEX_SCHEMA_VERSION => {}
+            schema => anyhow::bail!(
+                "unsupported SDK index schema {schema} (expected {SDK_INDEX_SCHEMA_VERSION})"
+            ),
         }
-        if schema_version != u64::from(SDK_INDEX_SCHEMA_VERSION) {
-            anyhow::bail!(
-                "unsupported SDK index schema {} (expected {})",
-                schema_version,
-                SDK_INDEX_SCHEMA_VERSION
-            );
-        }
-        let authority = document.get("authority_model").with_context(|| {
+        let authority_wire = wire.authority_model.as_ref().with_context(|| {
             format!(
                 "SDK index schema {SDK_INDEX_SCHEMA_VERSION} is missing the required authority_model discriminator; recapture the managed artifact set"
             )
         })?;
-        let authority_kind = authority
-            .as_object()
-            .and_then(|authority| authority.get("kind"))
-            .and_then(serde_json::Value::as_str)
-            .context(
-                "SDK index authority_model must be a tagged object with kind current_invocation_semantic or reviewed_build_pinned; recapture the managed artifact set",
-            )?;
-        if !matches!(
-            authority_kind,
-            "current_invocation_semantic" | "reviewed_build_pinned"
-        ) {
-            anyhow::bail!(
-                "SDK index authority_model kind `{authority_kind}` is unsupported; recapture with a Dumper that emits schema {SDK_INDEX_SCHEMA_VERSION}"
-            );
-        }
-        let mut snapshot: Self = serde_json::from_slice(&contents)
-            .with_context(|| format!("parse SDK index {}", index.display()))?;
+        let authority_model = serde_json::from_str::<SdkAuthorityModel>(authority_wire.get())
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "SDK index authority_model is unsupported; recapture with a Dumper that emits schema {SDK_INDEX_SCHEMA_VERSION}: {error}"
+                )
+            })?;
+        let mut snapshot = Self {
+            schema_version: wire.schema_version,
+            authority_model,
+            provenance: wire.provenance,
+            packages: wire.packages,
+            declaration_relationships: wire.declaration_relationships,
+            enum_references: wire.enum_references,
+            bootstrap_discoveries: wire.bootstrap_discoveries,
+            runtime_discoveries: wire.runtime_discoveries,
+            runtime_request: wire.runtime_request,
+            runtime_target_outcomes: wire.runtime_target_outcomes,
+        };
         // Normalized boundaries and targets are derived from the captured C++
         // declarations and aggregate identities. Re-derive them on load so a
         // current-schema index captured by an older normalizer gains fixes
         // without importing any post-capture numeric or pointer-recipe input.
+        report(SdkLoadStage::Normalizing);
         snapshot.normalize_property_types();
+        report(SdkLoadStage::Verifying);
         snapshot.verify()?;
         Ok(snapshot)
     }
@@ -3175,7 +3384,7 @@ impl SdkSnapshot {
                 "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target; it cannot be promoted and a new capture is required"
             );
         }
-        if self.schema_version != SDK_INDEX_SCHEMA_VERSION {
+        if self.schema_version != 15 && self.schema_version != SDK_INDEX_SCHEMA_VERSION {
             anyhow::bail!(
                 "unsupported SDK index schema {} (expected {})",
                 self.schema_version,
@@ -3183,6 +3392,7 @@ impl SdkSnapshot {
             );
         }
         self.verify_declaration_relationships()?;
+        self.verify_enum_references()?;
         self.provenance.build.validate()?;
         self.provenance.capture_id.validate()?;
         match &self.authority_model {
@@ -3350,10 +3560,11 @@ impl SdkSnapshot {
             && target_ids != self.runtime_request.selected_targets
         {
             anyhow::bail!(
-                "completed SDK index target outcomes do not exactly match the original Runtime Discovery Request"
+                "completed SDK index target outcomes do not exactly match the retained eager capture request"
             );
         }
         let mut owners = BTreeSet::new();
+        let mut enums = BTreeSet::new();
         for (package_name, package) in &self.packages {
             if package_name.trim().is_empty() {
                 anyhow::bail!("SDK index contains an empty package name");
@@ -3403,6 +3614,69 @@ impl SdkSnapshot {
                     {
                         anyhow::bail!(
                             "SDK index inline struct target is unresolved for {property_identity:?}"
+                        );
+                    }
+                }
+            }
+            for enumeration in &package.enums {
+                if enumeration.package != *package_name {
+                    anyhow::bail!("SDK index enum package does not match its package key");
+                }
+                if enumeration.name.trim().is_empty() || enumeration.cpp_name.trim().is_empty() {
+                    anyhow::bail!("SDK index contains a malformed enum declaration");
+                }
+                let identity = SdkEnumIdentity {
+                    package: enumeration.package.clone(),
+                    name: enumeration.name.clone(),
+                };
+                if !enums.insert(identity.clone()) {
+                    anyhow::bail!("SDK index contains duplicate enum identity {identity}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_enum_references(&self) -> anyhow::Result<()> {
+        let expected = derive_enum_references(&self.packages);
+        if self.enum_references != expected {
+            anyhow::bail!(
+                "SDK index enum references do not exactly match the captured raw property types and enum declarations; recapture the SDK index"
+            );
+        }
+        let mut sources = BTreeSet::new();
+        for reference in &self.enum_references {
+            if !sources.insert(reference.source.clone()) {
+                anyhow::bail!(
+                    "SDK index contains duplicate enum reference evidence for {:?}",
+                    reference.source
+                );
+            }
+            match &reference.outcome {
+                SdkEnumReferenceOutcome::Resolved { target } => {
+                    if !self.packages.get(&target.package).is_some_and(|package| {
+                        package
+                            .enums
+                            .iter()
+                            .any(|enumeration| enumeration.name == target.name)
+                    }) {
+                        anyhow::bail!(
+                            "SDK index enum reference resolves to missing exact target {target}"
+                        );
+                    }
+                }
+                SdkEnumReferenceOutcome::Missing { diagnostic } => {
+                    if diagnostic.trim().is_empty() {
+                        anyhow::bail!("missing enum reference outcome requires a diagnostic");
+                    }
+                }
+                SdkEnumReferenceOutcome::Ambiguous {
+                    candidates,
+                    diagnostic,
+                } => {
+                    if candidates.len() < 2 || diagnostic.trim().is_empty() {
+                        anyhow::bail!(
+                            "ambiguous enum reference outcome requires multiple exact candidates and a diagnostic"
                         );
                     }
                 }
@@ -3535,6 +3809,98 @@ fn validate_relationship_outcome(
         }
     }
     Ok(())
+}
+
+fn derive_enum_references(packages: &BTreeMap<String, SdkPackage>) -> Vec<SdkEnumReference> {
+    let mut enums_by_name = BTreeMap::<String, BTreeSet<SdkEnumIdentity>>::new();
+    for enumeration in packages.values().flat_map(|package| package.enums.iter()) {
+        let identity = SdkEnumIdentity {
+            package: enumeration.package.clone(),
+            name: enumeration.name.clone(),
+        };
+        enums_by_name
+            .entry(enumeration.cpp_name.clone())
+            .or_default()
+            .insert(identity.clone());
+        enums_by_name
+            .entry(enumeration.name.clone())
+            .or_default()
+            .insert(identity);
+    }
+
+    let mut references = Vec::new();
+    for package in packages.values() {
+        for aggregate in package.classes.iter().chain(package.structs.iter()) {
+            let owner = aggregate.identity();
+            for (declaration_index, property) in aggregate.properties.iter().enumerate() {
+                let Some((container, leaf)) = enum_reference_leaf(property) else {
+                    continue;
+                };
+                let candidates = enums_by_name
+                    .get(leaf)
+                    .map(|candidates| candidates.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if candidates.is_empty()
+                    && !property
+                        .property_class
+                        .to_ascii_lowercase()
+                        .contains("enum")
+                {
+                    continue;
+                }
+                let source = SdkPropertyIdentity {
+                    owner: owner.clone(),
+                    name: property.name.clone(),
+                    offset: property.offset,
+                    declaration_index: u32::try_from(declaration_index).unwrap_or(u32::MAX),
+                };
+                let outcome = match candidates.as_slice() {
+                    [target] => SdkEnumReferenceOutcome::Resolved {
+                        target: target.clone(),
+                    },
+                    [] => SdkEnumReferenceOutcome::Missing {
+                        diagnostic: format!(
+                            "captured enum-typed property {}::{} has no exact enum declaration matching `{leaf}`",
+                            owner, property.name
+                        ),
+                    },
+                    _ => SdkEnumReferenceOutcome::Ambiguous {
+                        candidates,
+                        diagnostic: format!(
+                            "captured enum-typed property {}::{} matches multiple exact enum declarations for `{leaf}`",
+                            owner, property.name
+                        ),
+                    },
+                };
+                references.push(SdkEnumReference {
+                    source,
+                    container,
+                    outcome,
+                });
+            }
+        }
+    }
+    references
+}
+
+fn enum_reference_leaf(property: &SdkProperty) -> Option<(EnumReferenceContainer, &str)> {
+    let cpp_type = property.cpp_type.trim();
+    if let Some(element) = cpp_type
+        .strip_prefix("TArray<")
+        .and_then(|value| value.strip_suffix('>'))
+        .map(str::trim)
+    {
+        return Some((EnumReferenceContainer::ArrayElement, element));
+    }
+    if let Some(element) = cpp_type
+        .strip_prefix("TSet<")
+        .and_then(|value| value.strip_suffix('>'))
+        .map(str::trim)
+    {
+        return Some((EnumReferenceContainer::SetElement, element));
+    }
+    (!cpp_type.contains('<') && !cpp_type.ends_with('*'))
+        .then_some((EnumReferenceContainer::Direct, cpp_type))
 }
 
 fn normalize_type(
@@ -3784,6 +4150,8 @@ pub(crate) fn test_required_discoveries(
         outcome: DiscoveryOutcome::Unique {
             value: GNamesValue {
                 storage_rva: gnames_rva,
+                inner_storage_rva: None,
+                inner_resume_operation: None,
                 pointer_read_offset: 0x10,
                 chunk_size: 0x3f30,
                 element_count_offset: 8,
@@ -4165,6 +4533,146 @@ mod tests {
             registries: CapturedRegistries::default(),
         })
         .snapshot
+    }
+
+    #[test]
+    fn enriched_eager_accounting_requires_every_supported_target_exactly_once() {
+        let mut snapshot = fixture();
+        snapshot.runtime_request =
+            crate::runtime_selection::RuntimeDiscoveryRequest::all_supported();
+        snapshot.runtime_target_outcomes = crate::live_capture::build_target_outcomes(&snapshot);
+        snapshot.verify_eager_runtime_accounting().unwrap();
+
+        let mut missing = snapshot.clone();
+        missing.runtime_target_outcomes.pop();
+        let error = missing
+            .verify_eager_runtime_accounting()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("do not exactly match"), "{error}");
+
+        let mut subset = snapshot;
+        subset.runtime_request =
+            crate::runtime_selection::RuntimeDiscoveryRequest::fixed_first_milestone();
+        subset.runtime_target_outcomes = crate::live_capture::build_target_outcomes(&subset);
+        let error = subset
+            .verify_eager_runtime_accounting()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("all-supported eager"), "{error}");
+    }
+
+    #[test]
+    fn current_capture_retains_exact_direct_array_and_set_enum_references() {
+        let mut direct = property("Mode", "EMode", 0x10);
+        direct.property_class = "EnumProperty".into();
+        let mut array = property("Modes", "TArray<EMode>", 0x20);
+        array.property_class = "ArrayProperty".into();
+        let mut set = property("ModeSet", "TSet<EMode>", 0x30);
+        set.property_class = "SetProperty".into();
+        let owner = SdkAggregate {
+            kind: AggregateKind::Class,
+            metaclass: "Class".into(),
+            package: "Game".into(),
+            name: "UsesMode".into(),
+            cpp_name: "AUsesMode".into(),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x100,
+            alignment: 8,
+            properties: vec![direct, array, set],
+            functions: Vec::new(),
+        };
+        let provenance = provenance();
+        let snapshot = SdkSnapshot::capture(CaptureInput {
+            provenance,
+            packages: BTreeMap::from([
+                (
+                    "Game".into(),
+                    SdkPackage {
+                        classes: vec![owner],
+                        ..SdkPackage::default()
+                    },
+                ),
+                (
+                    "Types".into(),
+                    SdkPackage {
+                        enums: vec![SdkEnum {
+                            package: "Types".into(),
+                            name: "EMode".into(),
+                            cpp_name: "EMode".into(),
+                            variants: vec![("Idle".into(), 0)],
+                        }],
+                        ..SdkPackage::default()
+                    },
+                ),
+            ]),
+            bootstrap_discoveries: Vec::new(),
+            runtime_discoveries: Vec::new(),
+            registries: CapturedRegistries::default(),
+        })
+        .snapshot;
+
+        assert_eq!(snapshot.schema_version, SDK_INDEX_SCHEMA_VERSION);
+        assert_eq!(snapshot.enum_references.len(), 3);
+        assert_eq!(
+            snapshot
+                .enum_references
+                .iter()
+                .map(|reference| reference.container)
+                .collect::<Vec<_>>(),
+            [
+                EnumReferenceContainer::Direct,
+                EnumReferenceContainer::ArrayElement,
+                EnumReferenceContainer::SetElement,
+            ]
+        );
+        assert!(snapshot.enum_references.iter().all(|reference| matches!(
+            &reference.outcome,
+            SdkEnumReferenceOutcome::Resolved { target }
+                if target.package == "Types" && target.name == "EMode"
+        )));
+    }
+
+    #[test]
+    fn immediately_preceding_schema_retains_typed_enum_navigation() {
+        let mut snapshot = fixture();
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        engine.enums.push(SdkEnum {
+            package: "Engine".into(),
+            name: "EMode".into(),
+            cpp_name: "EMode".into(),
+            variants: vec![("Idle".into(), 0)],
+        });
+        engine.classes[0].properties[0].cpp_type = "EMode".into();
+        engine.classes[0].properties[0].property_class = "EnumProperty".into();
+        snapshot.schema_version = 15;
+        snapshot.populate_test_enum_references();
+        let path = write_temp(
+            "schema15_enum_navigation",
+            &serde_json::to_vec(&snapshot).unwrap(),
+        );
+
+        let loaded = SdkSnapshot::load(&path).unwrap();
+        let source = SdkPropertyIdentity {
+            owner: AggregateIdentity {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "Actor".into(),
+            },
+            name: "Location".into(),
+            offset: 0x20,
+            declaration_index: 0,
+        };
+        let reference = loaded.enum_reference_for(&source).unwrap();
+        assert!(matches!(
+            reference.outcome,
+            SdkEnumReferenceOutcome::Resolved { target }
+                if target.package == "Engine" && target.name == "EMode"
+        ));
+        assert!(!loaded.enum_references.is_empty());
+        let serialized = serde_json::to_value(&loaded).unwrap();
+        assert_ne!(serialized["enum_references"], serde_json::json!([]));
     }
 
     fn write_temp(label: &str, bytes: &[u8]) -> PathBuf {
@@ -5030,7 +5538,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_fourteen_round_trips_both_closed_authority_variants() {
+    fn schema_sixteen_round_trips_both_closed_authority_variants() {
         let semantic = fixture();
         let semantic_json = serde_json::to_value(&semantic).unwrap();
         assert_eq!(
@@ -5054,7 +5562,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_fourteen_rejects_missing_unknown_and_legacy_authority() {
+    fn schema_sixteen_rejects_missing_unknown_and_legacy_authority() {
         let snapshot = fixture();
         let mut document = serde_json::to_value(&snapshot).unwrap();
         document.as_object_mut().unwrap().remove("authority_model");
@@ -5086,6 +5594,28 @@ mod tests {
         for path in [path, unknown, schema_thirteen, legacy] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn one_pass_loader_reports_typed_startup_stages_in_order() {
+        let snapshot = fixture();
+        let path = write_temp(
+            "one_pass_loader_stages",
+            &serde_json::to_vec(&snapshot).unwrap(),
+        );
+        let mut stages = Vec::new();
+        let loaded = SdkSnapshot::load_with_stages(&path, |stage| stages.push(stage)).unwrap();
+        assert_eq!(loaded, snapshot);
+        assert_eq!(
+            stages,
+            [
+                SdkLoadStage::Reading,
+                SdkLoadStage::Deserializing,
+                SdkLoadStage::Normalizing,
+                SdkLoadStage::Verifying,
+            ]
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

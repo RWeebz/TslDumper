@@ -3,14 +3,14 @@
 //! Adapters attach to a process, capture its PE sections, parse/validate the
 //! catalog, and write detached artifacts. [`LiveCapture`] owns ordered
 //! bootstrap, exactly one complete registry walk each, and declarations.
-//! [`LiveRuntimeCapture`] consumes the verified SDK after the deliberate
-//! detach/reattach seam and owns requested runtime semantic discovery.
+//! [`LiveRuntimeCapture`] consumes the verified durable SDK checkpoint while
+//! the same semantic attachment remains alive and owns eager runtime semantic
+//! discovery. Detached publication selection happens only after it returns.
 
 use crate::capture_profile::CaptureRequest;
 use crate::memory::{MemoryReader, MemoryTuning};
 use crate::runtime_selection::{
-    RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId, RuntimeTargetBlocker,
-    RuntimeTargetOutcomeRecord,
+    RuntimeDiscoveryTargetId, RuntimeTargetBlocker, RuntimeTargetOutcomeRecord,
 };
 use crate::sdk_runtime::{
     TraversalSummary, complete_gnames_stage, complete_gobjects_stage,
@@ -33,23 +33,28 @@ pub struct LiveCaptureResult {
     pub runtime_handoff: RuntimeHandoff,
 }
 
-/// Current-session state retained across the deliberate detach/reattach seam.
-/// It is never serialized into the authoritative SDK index: absolute object
-/// addresses are valid only while the same target PID remains alive.
-#[derive(Debug)]
+/// Current-session state retained across the durable SDK checkpoint inside one
+/// semantic attachment. It is never serialized into the authoritative SDK
+/// index: absolute object addresses never cross into detached selection.
 pub struct RuntimeHandoff {
     provenance: crate::sdk_snapshot::SdkProvenance,
     decrypt_recipe: crate::bootstrap_discovery::DiscoveredDecrypt,
+    decrypt: crate::decrypt::XeDecrypt,
     objects: crate::objects::ObjectSnapshot,
     request: CaptureRequest,
     debug_candidates: Vec<DiscoveryDebugCandidate>,
 }
 
-impl RuntimeHandoff {
-    pub fn set_runtime_request(&mut self, request: RuntimeDiscoveryRequest) -> anyhow::Result<()> {
-        request.validate()?;
-        self.request.runtime_discovery = request;
-        Ok(())
+impl std::fmt::Debug for RuntimeHandoff {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeHandoff")
+            .field("provenance", &self.provenance)
+            .field("decrypt_recipe", &self.decrypt_recipe)
+            .field("objects", &self.objects)
+            .field("request", &self.request)
+            .field("debug_candidates", &self.debug_candidates)
+            .finish_non_exhaustive()
     }
 }
 
@@ -140,19 +145,15 @@ where
             .decode_all(self.module)
             .context("decode every validated Pattern Catalog alternative before live capture")?;
 
-        let pre_gnames = crate::bootstrap_discovery::discover_pre_gnames_bootstrap_from_catalog(
-            self.memory,
-            self.module_base,
-            self.module,
-            &decoded_catalog,
-            self.game_version.clone(),
-        )?;
-        let decrypt = crate::decrypt::XeDecrypt::from_discovery(
-            self.memory,
-            self.module_base,
-            pre_gnames.decrypt_recipe(),
-        )
-        .context("initialize catalog-selected XeDecrypt")?;
+        let mut pre_gnames =
+            crate::bootstrap_discovery::discover_pre_gnames_bootstrap_from_catalog(
+                self.memory,
+                self.module_base,
+                self.module,
+                &decoded_catalog,
+                self.game_version.clone(),
+            )?;
+        let decrypt = pre_gnames.take_runtime_decrypt()?;
         let completed_gnames = complete_gnames_stage(
             self.memory,
             &decrypt,
@@ -192,13 +193,13 @@ where
             &decoded_catalog,
             completed_gobjects,
         )?;
-        self.capture_retained(completed, &decrypt)
+        self.capture_retained(completed, decrypt)
     }
 
     fn capture_retained(
         &self,
         completed: crate::sdk_runtime::CompletedReflectionStage,
-        decrypt: &impl crate::decrypt::PointerDecrypt,
+        decrypt: crate::decrypt::XeDecrypt,
     ) -> anyhow::Result<LiveCaptureResult> {
         tracing::debug!(
             decrypt_storage_rva = format!("0x{:08X}", completed.decrypt_recipe.routine_storage_rva),
@@ -208,7 +209,7 @@ where
         );
         let mut capture = crate::sdk_dump::SdkGenerator::new(
             self.memory,
-            decrypt,
+            &decrypt,
             &completed.names,
             &completed.objects,
             &completed.layout,
@@ -219,13 +220,14 @@ where
         capture.snapshot.bootstrap_discoveries = completed.bootstrap_records;
         let mut summary = completed.summary;
         summary.reflection_omissions = capture.diagnostics.len();
-        capture.snapshot.verify().context(
-            "verify bootstrap and declarations before crossing the runtime reattach seam",
-        )?;
+        capture
+            .snapshot
+            .verify()
+            .context("verify bootstrap and declarations at the durable pre-runtime checkpoint")?;
         let debug_candidates = bootstrap_debug_candidates(
             self.memory,
             self.module_base,
-            decrypt,
+            &decrypt,
             &completed.decrypt_recipe,
             &completed.gnames_recipe,
             &completed.gobjects_recipe,
@@ -234,6 +236,7 @@ where
         let runtime_handoff = RuntimeHandoff {
             provenance: completed.provenance,
             decrypt_recipe: completed.decrypt_recipe,
+            decrypt,
             objects: completed.objects,
             request: self.request.clone(),
             debug_candidates,
@@ -407,10 +410,10 @@ fn bootstrap_debug_candidates(
     candidates
 }
 
-/// The second attachment phase. Its interface accepts only a verified detached
-/// SDK and the private same-session handoff produced by [`LiveCapture`]. The
-/// implementation owns every runtime detector and never reopens either
-/// registry walk.
+/// The eager runtime phase. Its interface accepts only a verified durable SDK
+/// checkpoint and the private same-session handoff produced by [`LiveCapture`].
+/// The implementation owns every runtime detector and never reopens either
+/// registry walk or reinitializes XeDecrypt.
 pub struct LiveRuntimeCapture<'a, M>
 where
     M: MemoryReader,
@@ -445,6 +448,7 @@ where
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn capture(self) -> anyhow::Result<crate::sdk_snapshot::SdkSnapshot> {
         self.capture_with_core_failure_policy(false)
             .map(|capture| capture.snapshot)
@@ -466,31 +470,25 @@ where
         self.handoff.request.runtime_sampling.validate()?;
         self.snapshot
             .verify()
-            .context("verify SDK JSON before runtime reattachment discovery")?;
+            .context("verify reloaded SDK JSON before same-attachment eager runtime discovery")?;
         self.handoff.request.runtime_discovery.validate()?;
         self.snapshot.runtime_request = self.handoff.request.runtime_discovery.clone();
         self.snapshot.runtime_target_outcomes.clear();
         if self.snapshot.provenance != self.handoff.provenance {
-            anyhow::bail!("runtime reattachment received an SDK index from a different capture");
+            anyhow::bail!("eager runtime capture received an SDK index from a different capture");
         }
         if self.module.identity != self.snapshot.provenance.build.module {
             anyhow::bail!(
-                "runtime reattachment module identity {} does not match SDK build {}",
+                "eager runtime module identity {} does not match SDK build {}",
                 self.module.identity,
                 self.snapshot.provenance.build.module
             );
         }
         self.catalog.require_capture_coverage()?;
-        let decoded_catalog = self
-            .catalog
-            .decode_all(self.module)
-            .context("decode validated Pattern Catalog for runtime reattachment")?;
-        let decrypt = crate::decrypt::XeDecrypt::from_discovery(
-            self.memory,
-            self.module_base,
-            &self.handoff.decrypt_recipe,
-        )
-        .context("restore current-session XeDecrypt for runtime reattachment")?;
+        let decoded_catalog = self.catalog.decode_all(self.module).context(
+            "decode validated Pattern Catalog for same-attachment eager runtime capture",
+        )?;
+        let decrypt = &self.handoff.decrypt;
 
         if !self.handoff.request.should_run(RuntimeOffsetId::GWorld) {
             anyhow::bail!(
@@ -501,7 +499,7 @@ where
             self.memory,
             self.module_base,
             &self.handoff.objects,
-            &decrypt,
+            decrypt,
             &self.module.writable_sections,
             &decoded_catalog,
         ) {
@@ -565,7 +563,7 @@ where
             .then(|| {
                 crate::runtime_offsets::discover_actor_array_from_world(
                     self.memory,
-                    &decrypt,
+                    decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
                     discovered_gworld.world_address,
@@ -585,7 +583,7 @@ where
             if let Some(primary) = &actor_array {
                 let discovery = crate::runtime_offsets::discover_actor_gc_array_from_world(
                     self.memory,
-                    &decrypt,
+                    decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
                     discovered_gworld.world_address,
@@ -613,7 +611,7 @@ where
             .then(|| {
                 crate::runtime_offsets::discover_world_ownership_from_world(
                     self.memory,
-                    &decrypt,
+                    decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
                     discovered_gworld.world_address,
@@ -689,7 +687,7 @@ where
                 ] {
                     let discovery = crate::runtime_offsets::discover_selected_pointer_member(
                         self.memory,
-                        &decrypt,
+                        decrypt,
                         &self.handoff.objects,
                         &self.snapshot,
                         &player_controllers,
@@ -722,7 +720,7 @@ where
             if ownership_ready {
                 let discovery = crate::runtime_offsets::discover_selected_pointer_member(
                     self.memory,
-                    &decrypt,
+                    decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
                     &player_controllers,
@@ -773,7 +771,7 @@ where
             if actor_list_ready {
                 let discovery = crate::runtime_offsets::discover_selected_pointer_member(
                     self.memory,
-                    &decrypt,
+                    decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
                     &actors,
@@ -815,7 +813,7 @@ where
             .request
             .requirements()
             .require_accepted(&self.snapshot)
-            .context("runtime reattachment did not complete the selected output profile")
+            .context("eager runtime capture did not complete the selected output profile")
         {
             return Err(RuntimeCaptureFailure::new(self.snapshot, error).into());
         }
@@ -875,7 +873,7 @@ fn blocked_target_outcomes(
         .collect()
 }
 
-fn build_target_outcomes(
+pub(crate) fn build_target_outcomes(
     snapshot: &crate::sdk_snapshot::SdkSnapshot,
 ) -> Vec<RuntimeTargetOutcomeRecord> {
     snapshot
@@ -2541,7 +2539,7 @@ mod tests {
     }
 
     #[test]
-    fn current_schema_replay_crosses_sdk_json_then_runtime_reattach_gate() {
+    fn current_schema_replay_crosses_sdk_json_then_same_attachment_runtime_gate() {
         let replay = current_schema_replay();
         let mut result = LiveCapture::new(
             &replay.memory,
@@ -2683,11 +2681,11 @@ mod tests {
             result.runtime_handoff,
         )
         .capture()
-        .unwrap_or_else(|error| panic!("current-schema runtime reattach failed: {error:#}"));
+        .unwrap_or_else(|error| panic!("current-schema eager runtime capture failed: {error:#}"));
         assert_eq!(
             replay.memory.registry_reads.load(Ordering::Relaxed),
             0,
-            "the runtime reattach phase must not repeat the GObjects walk"
+            "the eager runtime phase must not repeat the GObjects walk"
         );
         assert!(snapshot.runtime_discoveries.iter().all(|record| {
             matches!(
@@ -2784,7 +2782,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_reattach_rejects_module_and_capture_provenance_mismatches() {
+    fn eager_runtime_rejects_module_and_capture_provenance_mismatches() {
         let replay = current_schema_replay();
         let result = LiveCapture::new(
             &replay.memory,
@@ -2839,7 +2837,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_reattach_preserves_typed_gworld_failure_accounting() {
+    fn eager_runtime_preserves_typed_gworld_failure_accounting() {
         let mut replay = current_schema_replay();
         let result = LiveCapture::new(
             &replay.memory,
@@ -3047,7 +3045,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_reattach_preserves_ambiguous_gworld_candidate_accounting() {
+    fn eager_runtime_preserves_ambiguous_gworld_candidate_accounting() {
         let mut replay = current_schema_replay();
         let second_storage = GWORLD_STORAGE_RVA + 8;
         let writable = replay

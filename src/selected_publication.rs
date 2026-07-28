@@ -1,14 +1,23 @@
-//! Transactional publication for the caller-selected Offset Catalog.
+//! Transactional publication for the Combined Selected Offset Catalog.
 //!
-//! This artifact is intentionally separate from the fixed five-symbol Core
-//! Offset Catalog. Property aliases retain exact SDK authority; native runtime
-//! aliases exist only when their complete selected target recipe was accepted.
+//! One physical artifact contains mandatory Core and Core Supporting output
+//! alongside accepted caller-selected items. Property aliases retain exact SDK
+//! authority; native runtime aliases exist only when their complete selected
+//! target recipe was accepted.
 
 use crate::offset_generator::{
-    GeneratedDecoderFunction, ReflectionSelector, SelectionManifest, classify_manifest,
-    resolve_fname_decoders, validate_generated_decoder_function, validate_manifest_for_generation,
+    ExternalConsumerAuthorityClass, ExternalConsumerCompatibility,
+    ExternalConsumerCoverageContract, ExternalConsumerCoverageMapping,
+    ExternalConsumerMissingAuthority, FNameDecoderRole, GeneratedDecoderFunction,
+    ReflectionSelector, SelectionManifest, classify_manifest, external_coverage_required_items,
+    resolve_fname_decoders, validate_external_consumer_coverage,
+    validate_generated_decoder_function, validate_manifest_for_generation,
 };
-use crate::runtime_publication::{HexU32, HexU64, PublishedBuildIdentity};
+use crate::runtime_publication::{
+    AuthorityEvidence, GNamesRootRecipe, GObjectsRegistryRecipe, HexU32, HexU64,
+    OFFSETS_PROVENANCE_SCHEMA_VERSION, OffsetsProvenance, PointerDecoding, Published,
+    PublishedBuildIdentity, RootOperation,
+};
 use crate::runtime_selection::{
     RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId, RuntimeTargetBlocker,
 };
@@ -19,27 +28,78 @@ use crate::sdk_snapshot::{
     RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector, SdkSnapshot,
     SemanticAnchor, ValidationEvidence,
 };
-use crate::selected_layout::SelectedOffsetLayout;
+use crate::selected_layout::{CORE_ITEMS, SelectedOffsetLayout};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 8;
-pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 2;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 10;
+pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedOffsetCatalog {
     pub schema_version: u32,
+    pub artifact_kind: SelectedArtifactKind,
     pub authority_model: SdkAuthorityModel,
     pub build: PublishedBuildIdentity,
     pub capture_id: CaptureId,
     pub request: RuntimeDiscoveryRequest,
     pub availability: Vec<SelectedTargetAvailability>,
     pub layout: SelectedOffsetLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_consumer_coverage: Option<ExternalConsumerCoverageContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<CombinedCoreSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_supporting: Option<CombinedCoreSupportingSection>,
+    #[serde(rename = "selected")]
     pub items: Vec<SelectedCatalogItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedArtifactKind {
+    CombinedSelectedOffsetCatalog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CombinedCoreSection {
+    #[serde(rename = "XENUINE_DECRYPT")]
+    pub xenuine_decrypt: Published<HexU32>,
+    #[serde(rename = "UWORLD")]
+    pub uworld: Published<HexU32>,
+    #[serde(rename = "GNAMES")]
+    pub gnames: Published<GNamesRootRecipe>,
+    #[serde(rename = "CHUNK_SIZE")]
+    pub chunk_size: Published<HexU32>,
+    #[serde(rename = "GOBJECTS")]
+    pub gobjects: Published<GObjectsRegistryRecipe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CombinedCoreSupportingSection {
+    #[serde(rename = "GNAMES_INNER_STORAGE")]
+    pub gnames_inner_storage: CoreSupportingProjection,
+    #[serde(rename = "GOBJECTS_ARRAY_STORAGE")]
+    pub gobjects_array_storage: CoreSupportingProjection,
+    #[serde(rename = "GOBJECTS_COUNT_STORAGE")]
+    pub gobjects_count_storage: CoreSupportingProjection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoreSupportingProjection {
+    pub value: HexU32,
+    pub derived_from: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_operation: Option<u32>,
+    pub provenance: AuthorityEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +120,13 @@ pub enum SelectedCatalogItem {
     Recipe {
         name: String,
         target: RuntimeDiscoveryTargetId,
+        dependencies: Vec<RuntimeDiscoveryTargetId>,
         recipe: PublishedTargetRecipe,
+    },
+    Projection {
+        name: String,
+        value: HexU32,
+        source: SelectedProjectionSource,
     },
     Decoder {
         function: GeneratedDecoderFunction,
@@ -70,10 +136,21 @@ pub enum SelectedCatalogItem {
 impl SelectedCatalogItem {
     fn name(&self) -> &str {
         match self {
-            Self::Alias { name, .. } | Self::Recipe { name, .. } => name,
+            Self::Alias { name, .. }
+            | Self::Recipe { name, .. }
+            | Self::Projection { name, .. } => name,
             Self::Decoder { function } => &function.name,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectedProjectionSource {
+    UObjectNameIndex {
+        decoder: String,
+        role: FNameDecoderRole,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +241,6 @@ pub enum PublishedTargetRecipe {
         path: PublishedPathRecipe,
     },
     ActorGcList {
-        actor_list: PublishedPathRecipe,
         path: PublishedPathRecipe,
     },
     PlayerController {
@@ -173,19 +249,12 @@ pub enum PublishedTargetRecipe {
         player_controller: PublishedPathRecipe,
     },
     LocalPawn {
-        game_instance: PublishedPathRecipe,
-        local_players: PublishedPathRecipe,
-        player_controller: PublishedPathRecipe,
         alternatives: Vec<PublishedPathAlternative>,
     },
     CameraManager {
-        game_instance: PublishedPathRecipe,
-        local_players: PublishedPathRecipe,
-        player_controller: PublishedPathRecipe,
         path: PublishedPathRecipe,
     },
     RootComponent {
-        actor_list: PublishedPathRecipe,
         path: PublishedPathRecipe,
     },
 }
@@ -242,14 +311,16 @@ impl From<&RuntimePathRecipe> for PublishedPathRecipe {
     }
 }
 
-impl From<&RuntimeTargetRecipe> for PublishedTargetRecipe {
-    fn from(recipe: &RuntimeTargetRecipe) -> Self {
-        match recipe {
+impl PublishedTargetRecipe {
+    fn from_target(
+        target: RuntimeDiscoveryTargetId,
+        recipe: &RuntimeTargetRecipe,
+    ) -> anyhow::Result<Self> {
+        let published = match recipe {
             RuntimeTargetRecipe::ActorList { path } => Self::ActorList { path: path.into() },
-            RuntimeTargetRecipe::ActorGcList { actor_list, path } => Self::ActorGcList {
-                actor_list: actor_list.into(),
-                path: path.into(),
-            },
+            RuntimeTargetRecipe::ActorGcList { path, .. } => {
+                Self::ActorGcList { path: path.into() }
+            }
             RuntimeTargetRecipe::PlayerController {
                 game_instance,
                 local_players,
@@ -259,15 +330,7 @@ impl From<&RuntimeTargetRecipe> for PublishedTargetRecipe {
                 local_players: local_players.into(),
                 player_controller: player_controller.into(),
             },
-            RuntimeTargetRecipe::LocalPawn {
-                game_instance,
-                local_players,
-                player_controller,
-                alternatives,
-            } => Self::LocalPawn {
-                game_instance: game_instance.into(),
-                local_players: local_players.into(),
-                player_controller: player_controller.into(),
+            RuntimeTargetRecipe::LocalPawn { alternatives, .. } => Self::LocalPawn {
                 alternatives: alternatives
                     .iter()
                     .map(|alternative| PublishedPathAlternative {
@@ -277,22 +340,17 @@ impl From<&RuntimeTargetRecipe> for PublishedTargetRecipe {
                     })
                     .collect(),
             },
-            RuntimeTargetRecipe::CameraManager {
-                game_instance,
-                local_players,
-                player_controller,
-                path,
-            } => Self::CameraManager {
-                game_instance: game_instance.into(),
-                local_players: local_players.into(),
-                player_controller: player_controller.into(),
-                path: path.into(),
-            },
-            RuntimeTargetRecipe::RootComponent { actor_list, path } => Self::RootComponent {
-                actor_list: actor_list.into(),
-                path: path.into(),
-            },
+            RuntimeTargetRecipe::CameraManager { path, .. } => {
+                Self::CameraManager { path: path.into() }
+            }
+            RuntimeTargetRecipe::RootComponent { path, .. } => {
+                Self::RootComponent { path: path.into() }
+            }
+        };
+        if !published_recipe_matches_target(&published, target) {
+            anyhow::bail!("runtime target outcome recipe does not match target {target:?}");
         }
+        Ok(published)
     }
 }
 
@@ -302,8 +360,53 @@ pub struct SelectedDiscoveryReport {
     pub schema_version: u32,
     pub build: PublishedBuildIdentity,
     pub capture_id: CaptureId,
-    pub request: RuntimeDiscoveryRequest,
+    pub core_complete: bool,
+    pub core_detectors: Vec<SelectedCoreDetectorReport>,
+    pub capture_request: RuntimeDiscoveryRequest,
+    pub publication_selection: RuntimeDiscoveryRequest,
     pub target_outcomes: Vec<SelectedTargetReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_consumer_coverage: Option<ExternalConsumerCoverageReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalConsumerCoverageReport {
+    pub contract_version: u32,
+    pub entries: Vec<ExternalConsumerCoverageResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalConsumerCoverageResult {
+    pub external_name: String,
+    #[serde(flatten)]
+    pub mapping: ExternalConsumerCoverageMapping,
+    pub outcome: ExternalConsumerCoverageOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalConsumerCoverageOutcome {
+    Accepted {
+        emitted_items: Vec<String>,
+    },
+    Unresolved {
+        discovery_status: DiscoveryStatus,
+        missing_authority: ExternalConsumerMissingAuthority,
+        diagnostic: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedCoreDetectorReport {
+    pub discovery: String,
+    pub status: DiscoveryStatus,
+    pub accounting: crate::sdk_snapshot::CandidateAccounting,
+    pub accepted_evidence: Vec<SemanticAnchor>,
+    pub predicates: Vec<ValidationEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,11 +432,33 @@ pub fn generate_artifacts(
     snapshot.verify()?;
     let catalog = resolve_catalog(snapshot, manifest)?;
     let report_path = report_path_for(rust_path);
+    let fixed_report = crate::runtime_publication::discovery_report(snapshot, false);
+    let core_detector_names = [
+        "bootstrap::Decrypt",
+        "bootstrap::GNames",
+        "bootstrap::GObjects",
+        "runtime::GWorld",
+    ];
     let report = SelectedDiscoveryReport {
         schema_version: SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION,
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
-        request: catalog.request.clone(),
+        core_complete: catalog.core.is_some(),
+        core_detectors: fixed_report
+            .detectors
+            .into_iter()
+            .filter(|detector| core_detector_names.contains(&detector.discovery.as_str()))
+            .map(|detector| SelectedCoreDetectorReport {
+                discovery: detector.discovery,
+                status: detector.status,
+                accounting: detector.accounting,
+                accepted_evidence: detector.accepted_evidence,
+                predicates: detector.predicates,
+                rejection_summary: detector.rejection_summary,
+            })
+            .collect(),
+        capture_request: snapshot.runtime_request.clone(),
+        publication_selection: catalog.request.clone(),
         target_outcomes: snapshot
             .runtime_target_outcomes
             .iter()
@@ -373,6 +498,11 @@ pub fn generate_artifacts(
                 },
             })
             .collect(),
+        external_consumer_coverage: catalog
+            .external_consumer_coverage
+            .as_ref()
+            .map(|coverage| resolve_external_consumer_coverage(snapshot, &catalog, coverage))
+            .transpose()?,
     };
     validate_report(&report)?;
     let report_bytes =
@@ -433,11 +563,16 @@ pub fn resolve_catalog(
     if let SdkAuthorityModel::ReviewedBuildPinned { binding } = &snapshot.authority_model {
         return resolve_pinned_catalog(snapshot, manifest, binding);
     }
+    snapshot.verify_eager_runtime_accounting()?;
     validate_manifest_for_generation(manifest)?;
+    let (core, core_supporting) = resolve_combined_core(snapshot)?;
     let request = manifest.runtime_request()?;
-    if snapshot.runtime_request != request {
+    if !request
+        .selected_targets
+        .is_subset(&snapshot.runtime_request.selected_targets)
+    {
         anyhow::bail!(
-            "Offset Manifest Runtime Discovery Request does not match the enriched SDK index; run or resume a matching live semantic capture"
+            "Runtime Publication Selection contains targets that were not attempted by the enriched SDK capture"
         );
     }
     let completed_targets = snapshot
@@ -445,15 +580,39 @@ pub fn resolve_catalog(
         .iter()
         .map(|outcome| outcome.target)
         .collect::<BTreeSet<_>>();
-    if !request.is_empty() && completed_targets != request.selected_targets {
+    if completed_targets != snapshot.runtime_request.selected_targets {
         anyhow::bail!(
-            "SDK index does not contain one outcome for every requested Runtime Discovery Target"
+            "SDK index does not contain one outcome for every eagerly attempted Runtime Discovery Target"
         );
     }
 
     let mut items = BTreeMap::<String, SelectedCatalogItem>::new();
-    for function in resolve_fname_decoders(snapshot)? {
+    let decoder_functions = resolve_fname_decoders(snapshot)?;
+    for function in decoder_functions.iter().cloned() {
         insert_item(&mut items, SelectedCatalogItem::Decoder { function })?;
+    }
+    if manifest
+        .external_consumer_coverage
+        .as_ref()
+        .is_some_and(ExternalConsumerCoverageContract::requires_object_id)
+    {
+        let decoder = decoder_functions
+            .iter()
+            .find(|function| function.input_role == FNameDecoderRole::Index)
+            .context(
+                "External Consumer Coverage requires the accepted UObject name-index decoder",
+            )?;
+        insert_item(
+            &mut items,
+            SelectedCatalogItem::Projection {
+                name: "OBJECT_ID".into(),
+                value: HexU32(decoder.input_offset),
+                source: SelectedProjectionSource::UObjectNameIndex {
+                    decoder: decoder.name.clone(),
+                    role: decoder.input_role,
+                },
+            },
+        )?;
     }
     let resolutions = classify_manifest(snapshot, manifest);
     for (selection, resolution) in manifest.reflection.iter().zip(resolutions) {
@@ -495,15 +654,25 @@ pub fn resolve_catalog(
     }
 
     add_canonical_property_aliases(snapshot, &request, &mut items)?;
-    add_runtime_aliases(snapshot, &request, &mut items)?;
-    for outcome in &snapshot.runtime_target_outcomes {
+    add_runtime_aliases(
+        snapshot,
+        &request,
+        manifest.external_consumer_coverage.is_some(),
+        &mut items,
+    )?;
+    for outcome in snapshot
+        .runtime_target_outcomes
+        .iter()
+        .filter(|outcome| request.includes(outcome.target))
+    {
         if let Some(recipe) = outcome.outcome.value() {
             insert_item(
                 &mut items,
                 SelectedCatalogItem::Recipe {
                     name: recipe_name(outcome.target).into(),
                     target: outcome.target,
-                    recipe: recipe.into(),
+                    dependencies: outcome.target.direct_dependencies().to_vec(),
+                    recipe: PublishedTargetRecipe::from_target(outcome.target, recipe)?,
                 },
             )?;
         }
@@ -522,19 +691,19 @@ pub fn resolve_catalog(
         })
         .collect();
     let planned = manifest.planned_output_symbols()?;
-    let items = manifest.layout.order_items(
-        &planned,
-        items.into_values().collect(),
-        SelectedCatalogItem::name,
-    )?;
+    let items = order_selected_items(&manifest.layout, &planned, items)?;
     let catalog = SelectedOffsetCatalog {
         schema_version: SELECTED_PROVENANCE_SCHEMA_VERSION,
+        artifact_kind: SelectedArtifactKind::CombinedSelectedOffsetCatalog,
         authority_model: snapshot.authority_model.clone(),
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
         request,
         availability,
         layout: manifest.layout.clone(),
+        external_consumer_coverage: manifest.external_consumer_coverage.clone(),
+        core: Some(core),
+        core_supporting: Some(core_supporting),
         items,
     };
     validate_catalog(&catalog)?;
@@ -559,6 +728,12 @@ fn resolve_pinned_catalog(
     if request.compatibility.local_player_alias {
         blockers.insert(
             "compatibility alias LOCAL_PLAYER requires Current-Invocation Semantic Authority / an accepted LocalPlayers runtime recipe"
+                .to_owned(),
+        );
+    }
+    if manifest.external_consumer_coverage.is_some() {
+        blockers.insert(
+            "External Consumer Coverage requires Current-Invocation Semantic Authority and complete runtime publication evidence"
                 .to_owned(),
         );
     }
@@ -624,16 +799,89 @@ fn resolve_pinned_catalog(
     )?;
     let catalog = SelectedOffsetCatalog {
         schema_version: SELECTED_PROVENANCE_SCHEMA_VERSION,
+        artifact_kind: SelectedArtifactKind::CombinedSelectedOffsetCatalog,
         authority_model: snapshot.authority_model.clone(),
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
         request: RuntimeDiscoveryRequest::empty(),
         availability: Vec::new(),
         layout,
+        external_consumer_coverage: None,
+        core: None,
+        core_supporting: None,
         items,
     };
     validate_catalog(&catalog)?;
     Ok(catalog)
+}
+
+fn resolve_combined_core(
+    snapshot: &SdkSnapshot,
+) -> anyhow::Result<(CombinedCoreSection, CombinedCoreSupportingSection)> {
+    let resolved = crate::runtime_publication::resolve_catalog(snapshot)
+        .context("resolve every mandatory Core output for combined selected publication")?;
+    let provenance = resolved.provenance;
+    let inner_storage =
+        provenance.gnames.value.inner_storage_rva.context(
+            "GNAMES did not retain a validated module-resident inner storage checkpoint",
+        )?;
+    let resume_operation = provenance
+        .gnames
+        .value
+        .inner_resume_operation
+        .context("GNAMES inner storage checkpoint has no resume operation")?;
+    let core = CombinedCoreSection {
+        xenuine_decrypt: provenance.xenuine_decrypt,
+        uworld: provenance.uworld,
+        gnames: provenance.gnames,
+        chunk_size: provenance.chunk_size,
+        gobjects: provenance.gobjects,
+    };
+    let core_supporting = CombinedCoreSupportingSection {
+        gnames_inner_storage: CoreSupportingProjection {
+            value: inner_storage,
+            derived_from: "GNAMES".into(),
+            role: "inner_storage".into(),
+            resume_operation: Some(resume_operation),
+            provenance: core.gnames.provenance.clone(),
+        },
+        gobjects_array_storage: CoreSupportingProjection {
+            value: core.gobjects.value.array_storage_rva,
+            derived_from: "GOBJECTS".into(),
+            role: "array_storage".into(),
+            resume_operation: None,
+            provenance: core.gobjects.provenance.clone(),
+        },
+        gobjects_count_storage: CoreSupportingProjection {
+            value: core.gobjects.value.count_storage_rva,
+            derived_from: "GOBJECTS".into(),
+            role: "count_storage".into(),
+            resume_operation: None,
+            provenance: core.gobjects.provenance.clone(),
+        },
+    };
+    Ok((core, core_supporting))
+}
+
+fn order_selected_items(
+    layout: &SelectedOffsetLayout,
+    planned: &BTreeSet<String>,
+    mut items: BTreeMap<String, SelectedCatalogItem>,
+) -> anyhow::Result<Vec<SelectedCatalogItem>> {
+    layout.validate_plan(planned)?;
+    let mut ordered = Vec::with_capacity(items.len());
+    for name in layout.groups.iter().flat_map(|group| &group.items) {
+        if let Some(item) = items.remove(name) {
+            ordered.push(item);
+        }
+    }
+    if !items.is_empty() {
+        anyhow::bail!(
+            "Selected Offset Layout did not order emitted selected items: {}",
+            items.into_keys().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(ordered)
 }
 
 #[allow(dead_code)]
@@ -674,7 +922,7 @@ fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyho
         .with_context(|| format!("{label} has no numeric schema_version"))?;
     if version != u64::from(expected) {
         anyhow::bail!(
-            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-14 SDK index and reviewed schema-7 manifest"
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-16 SDK index and reviewed schema-9 manifest"
         );
     }
     Ok(())
@@ -690,11 +938,60 @@ fn validate_report(report: &SelectedDiscoveryReport) -> anyhow::Result<()> {
     {
         anyhow::bail!("selected Discovery Report build identity is incomplete");
     }
-    report.request.validate()?;
+    let core_detectors = report
+        .core_detectors
+        .iter()
+        .map(|detector| detector.discovery.as_str())
+        .collect::<BTreeSet<_>>();
+    let expected_core_detectors = [
+        "bootstrap::Decrypt",
+        "bootstrap::GNames",
+        "bootstrap::GObjects",
+        "runtime::GWorld",
+    ]
+    .into_iter()
+    .collect::<BTreeSet<_>>();
+    if report.core_complete {
+        if core_detectors != expected_core_detectors
+            || report.core_detectors.len() != expected_core_detectors.len()
+        {
+            anyhow::bail!("selected Discovery Report does not contain the exact Core detector set");
+        }
+        for detector in &report.core_detectors {
+            detector
+                .accounting
+                .validate(detector.status, &detector.discovery)?;
+            if detector.status != DiscoveryStatus::Unique
+                || detector.accepted_evidence.is_empty()
+                || detector.predicates.is_empty()
+                || detector.rejection_summary.is_some()
+            {
+                anyhow::bail!(
+                    "selected Discovery Report Core detector {} is not uniquely complete",
+                    detector.discovery
+                );
+            }
+        }
+    } else if !report.core_detectors.is_empty() {
+        anyhow::bail!(
+            "selected Discovery Report cannot contain Core detector authority when Core is absent"
+        );
+    }
+    report.capture_request.validate()?;
+    report.publication_selection.validate()?;
+    if !report
+        .publication_selection
+        .selected_targets
+        .is_subset(&report.capture_request.selected_targets)
+    {
+        anyhow::bail!(
+            "selected Discovery Report publication selection was not fully attempted by its capture request"
+        );
+    }
     let mut targets = BTreeSet::new();
     for outcome in &report.target_outcomes {
         if !targets.insert(outcome.target)
-            || !report.request.requests(outcome.target)
+            || !report.capture_request.requests(outcome.target)
             || outcome.dependencies != outcome.target.direct_dependencies()
         {
             anyhow::bail!(
@@ -756,10 +1053,66 @@ fn validate_report(report: &SelectedDiscoveryReport) -> anyhow::Result<()> {
             }
         }
     }
-    if targets != report.request.selected_targets {
+    if targets != report.capture_request.selected_targets {
         anyhow::bail!(
-            "selected Discovery Report outcomes do not exactly match the original request"
+            "selected Discovery Report outcomes do not exactly match the eager capture request"
         );
+    }
+    if let Some(coverage) = &report.external_consumer_coverage {
+        validate_external_consumer_coverage_report(coverage)?;
+    }
+    Ok(())
+}
+
+fn validate_external_consumer_coverage_report(
+    report: &ExternalConsumerCoverageReport,
+) -> anyhow::Result<()> {
+    let contract = ExternalConsumerCoverageContract {
+        version: report.contract_version,
+        entries: report
+            .entries
+            .iter()
+            .map(
+                |entry| crate::offset_generator::ExternalConsumerCoverageEntry {
+                    external_name: entry.external_name.clone(),
+                    mapping: entry.mapping.clone(),
+                },
+            )
+            .collect(),
+    };
+    validate_external_consumer_coverage(&contract)?;
+    for entry in &report.entries {
+        match (&entry.mapping, &entry.outcome) {
+            (
+                ExternalConsumerCoverageMapping::Unresolved {
+                    missing_authority, ..
+                },
+                ExternalConsumerCoverageOutcome::Unresolved {
+                    discovery_status,
+                    missing_authority: outcome_authority,
+                    diagnostic,
+                },
+            ) if discovery_status != &DiscoveryStatus::Unique
+                && missing_authority == outcome_authority
+                && !diagnostic.trim().is_empty() => {}
+            (
+                ExternalConsumerCoverageMapping::Unresolved { .. },
+                ExternalConsumerCoverageOutcome::Unresolved { .. },
+            ) => anyhow::bail!(
+                "External Consumer Coverage unresolved outcome for {} is incomplete",
+                entry.external_name
+            ),
+            (
+                ExternalConsumerCoverageMapping::CanonicalItem { .. }
+                | ExternalConsumerCoverageMapping::Compatibility { .. },
+                ExternalConsumerCoverageOutcome::Accepted { emitted_items },
+            ) if !emitted_items.is_empty()
+                && emitted_items.iter().collect::<BTreeSet<_>>().len() == emitted_items.len() => {}
+            _ => anyhow::bail!(
+                "External Consumer Coverage outcome for {} disagrees with its mapping",
+                entry.external_name
+            ),
+        }
     }
     Ok(())
 }
@@ -1014,16 +1367,97 @@ fn accepted_member_offset(
 fn add_runtime_aliases(
     snapshot: &SdkSnapshot,
     request: &RuntimeDiscoveryRequest,
+    external_coverage: bool,
     items: &mut BTreeMap<String, SelectedCatalogItem>,
 ) -> anyhow::Result<()> {
     if request.includes(RuntimeDiscoveryTargetId::ActorList) {
-        add_actor_list_aliases(snapshot, items)?;
+        add_actor_list_aliases(snapshot, request, items)?;
+    }
+    if external_coverage && request.includes(RuntimeDiscoveryTargetId::PlayerController) {
+        for (name, discovery, source, destination) in [
+            (
+                "GAME_INSTANCE",
+                RuntimeOffsetId::GameInstance,
+                RuntimePathRole::World,
+                RuntimePathRole::GameInstance,
+            ),
+            (
+                "LOCAL_PLAYERS",
+                RuntimeOffsetId::LocalPlayers,
+                RuntimePathRole::GameInstance,
+                RuntimePathRole::LocalPlayers,
+            ),
+            (
+                "PLAYER_CONTROLLER",
+                RuntimeOffsetId::PlayerController,
+                RuntimePathRole::LocalPlayer,
+                RuntimePathRole::PlayerController,
+            ),
+        ] {
+            items.remove(name);
+            add_runtime_edge_alias(
+                snapshot,
+                request,
+                items,
+                name,
+                RuntimeDiscoveryTargetId::PlayerController,
+                discovery,
+                source,
+                destination,
+            )?;
+        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn add_runtime_edge_alias(
+    snapshot: &SdkSnapshot,
+    request: &RuntimeDiscoveryRequest,
+    items: &mut BTreeMap<String, SelectedCatalogItem>,
+    name: &str,
+    target: RuntimeDiscoveryTargetId,
+    discovery: RuntimeOffsetId,
+    source: RuntimePathRole,
+    destination: RuntimePathRole,
+) -> anyhow::Result<()> {
+    let Some(record) = accepted_runtime_record(snapshot, discovery) else {
+        return Ok(());
+    };
+    if runtime_alias_authority(snapshot, request, record, target).is_none() {
+        return Ok(());
+    }
+    let path = record
+        .path
+        .as_ref()
+        .context("accepted Runtime Offset Alias record is missing its path")?;
+    let edge_index = runtime_edge_index(path, source, destination).with_context(|| {
+        format!("accepted {discovery:?} recipe has no {source:?}-to-{destination:?} edge")
+    })?;
+    let edge = path
+        .edges
+        .get(usize::try_from(edge_index).expect("u32 edge index fits usize"))
+        .context("accepted Runtime Offset Alias edge index is invalid")?;
+    let RuntimePathLocation::MemberOffset(value) = edge.location else {
+        anyhow::bail!("accepted Runtime Offset Alias {name} does not cite a member offset");
+    };
+    insert_item(
+        items,
+        SelectedCatalogItem::Alias {
+            name: name.into(),
+            value: HexU64(u64::from(value)),
+            authority: SelectedAliasAuthority::RuntimeOffsetAlias {
+                target,
+                discovery,
+                edge_index,
+            },
+        },
+    )
+}
+
 fn add_actor_list_aliases(
     snapshot: &SdkSnapshot,
+    request: &RuntimeDiscoveryRequest,
     items: &mut BTreeMap<String, SelectedCatalogItem>,
 ) -> anyhow::Result<()> {
     let Some(record) = accepted_runtime_record(snapshot, RuntimeOffsetId::ActorsArray) else {
@@ -1037,7 +1471,12 @@ fn add_actor_list_aliases(
     else {
         return Ok(());
     };
-    let Some(authority_target) = runtime_alias_authority(snapshot, record) else {
+    let Some(authority_target) = runtime_alias_authority(
+        snapshot,
+        request,
+        record,
+        RuntimeDiscoveryTargetId::ActorList,
+    ) else {
         return Ok(());
     };
     let path = record
@@ -1095,17 +1534,26 @@ fn accepted_runtime_record(
 
 fn runtime_alias_authority(
     snapshot: &SdkSnapshot,
+    request: &RuntimeDiscoveryRequest,
     record: &crate::sdk_snapshot::RuntimeDiscoveryRecord,
+    target: RuntimeDiscoveryTargetId,
 ) -> Option<RuntimeDiscoveryTargetId> {
-    snapshot.runtime_target_outcomes.iter().find_map(|outcome| {
-        outcome.outcome.value().and_then(|recipe| {
-            recipe
-                .discovery_paths()
-                .iter()
-                .any(|(id, path)| *id == record.id && record.path.as_ref() == Some(*path))
-                .then_some(outcome.target)
+    if !request.includes(target) {
+        return None;
+    }
+    snapshot
+        .runtime_target_outcomes
+        .iter()
+        .find(|outcome| outcome.target == target)
+        .and_then(|outcome| {
+            outcome.outcome.value().and_then(|recipe| {
+                recipe
+                    .discovery_paths()
+                    .iter()
+                    .any(|(id, path)| *id == record.id && record.path.as_ref() == Some(*path))
+                    .then_some(target)
+            })
         })
-    })
 }
 
 fn runtime_edge_index(
@@ -1144,7 +1592,10 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
         anyhow::bail!("selected catalog schema version is invalid");
     }
     let pinned_binding = match &catalog.authority_model {
-        SdkAuthorityModel::CurrentInvocationSemantic => None,
+        SdkAuthorityModel::CurrentInvocationSemantic => {
+            validate_combined_core(catalog)?;
+            None
+        }
         SdkAuthorityModel::ReviewedBuildPinned { binding } => {
             crate::pinned_sdk::validate_index_authority_binding(
                 binding,
@@ -1161,26 +1612,64 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             )?;
             if catalog.request != RuntimeDiscoveryRequest::empty()
                 || !catalog.availability.is_empty()
+                || catalog.external_consumer_coverage.is_some()
+                || catalog.core.is_some()
+                || catalog.core_supporting.is_some()
             {
                 anyhow::bail!(
-                    "reviewed_build_pinned selected catalog contains a Runtime Discovery Request or target availability"
+                    "reviewed_build_pinned selected catalog crosses into combined current-invocation Core or Runtime Publication authority"
                 );
             }
             Some(binding)
         }
     };
-    let planned = catalog
+    let mut planned = catalog
+        .items
+        .iter()
+        .map(|item| item.name().to_owned())
+        .collect::<BTreeSet<_>>();
+    if pinned_binding.is_none() {
+        planned.extend(CORE_ITEMS.into_iter().map(str::to_owned));
+        for target in &catalog.request.expanded_targets {
+            planned.extend(
+                target
+                    .canonical_aliases()
+                    .iter()
+                    .map(|name| (*name).to_owned()),
+            );
+        }
+        planned.extend(
+            catalog
+                .request
+                .expanded_targets
+                .iter()
+                .map(|target| target.recipe_symbol().to_owned()),
+        );
+        if catalog.request.compatibility.local_player_alias {
+            planned.insert("LOCAL_PLAYER".to_owned());
+        }
+    }
+    catalog.layout.validate_plan(&planned)?;
+    let item_names = catalog
+        .items
+        .iter()
+        .map(|item| item.name())
+        .collect::<BTreeSet<_>>();
+    let ordered_names = catalog
         .layout
         .groups
         .iter()
-        .flat_map(|group| group.items.iter().cloned())
-        .collect::<BTreeSet<_>>();
-    catalog.layout.validate_plan(&planned)?;
-    let ordered =
-        catalog
-            .layout
-            .order_items(&planned, catalog.items.clone(), SelectedCatalogItem::name)?;
-    if ordered != catalog.items {
+        .flat_map(|group| &group.items)
+        .filter(|name| item_names.contains(name.as_str()))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if ordered_names
+        != catalog
+            .items
+            .iter()
+            .map(SelectedCatalogItem::name)
+            .collect::<Vec<_>>()
+    {
         anyhow::bail!("selected catalog items do not follow the persisted layout order");
     }
     catalog.request.validate()?;
@@ -1199,6 +1688,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     let mut names = BTreeSet::new();
     let mut recipes = BTreeMap::<RuntimeDiscoveryTargetId, &PublishedTargetRecipe>::new();
     let mut decoders = BTreeMap::new();
+    let mut projections = Vec::new();
     for item in &catalog.items {
         if !names.insert(item.name()) {
             anyhow::bail!("selected catalog contains duplicate item {}", item.name());
@@ -1207,6 +1697,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             SelectedCatalogItem::Recipe {
                 name,
                 target,
+                dependencies,
                 recipe,
             } => {
                 if pinned_binding.is_some() {
@@ -1217,12 +1708,13 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 let paths = published_discovery_paths(recipe);
                 let discoveries = paths.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
                 if name != recipe_name(*target)
-                    || !catalog.request.requests(*target)
+                    || !catalog.request.includes(*target)
+                    || dependencies.as_slice() != target.direct_dependencies()
                     || !published_recipe_matches_target(recipe, *target)
                     || discoveries.len() != paths.len()
                     || discoveries
                         != target
-                            .required_discoveries()
+                            .own_discoveries()
                             .iter()
                             .copied()
                             .collect::<BTreeSet<_>>()
@@ -1235,6 +1727,18 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 for (id, path) in paths {
                     validate_published_path(id, path, catalog.build.image_size)?;
                 }
+            }
+            SelectedCatalogItem::Projection {
+                name,
+                value,
+                source,
+            } => {
+                if pinned_binding.is_some() {
+                    anyhow::bail!(
+                        "reviewed_build_pinned selected catalog contains a Bootstrap Semantic projection"
+                    );
+                }
+                projections.push((name, value, source));
             }
             SelectedCatalogItem::Alias {
                 name,
@@ -1328,6 +1832,33 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             }
         }
     }
+    for (name, value, source) in projections {
+        match source {
+            SelectedProjectionSource::UObjectNameIndex { decoder, role } => {
+                let function = decoders.get(role).with_context(|| {
+                    format!("selected projection {name} cites a missing FName decoder role")
+                })?;
+                if name != "OBJECT_ID"
+                    || *role != FNameDecoderRole::Index
+                    || decoder != &function.name
+                    || value.0 != function.input_offset
+                {
+                    anyhow::bail!(
+                        "selected OBJECT_ID projection does not match its accepted UObject name-index decoder input"
+                    );
+                }
+            }
+        }
+    }
+    for target in recipes.keys().copied().collect::<Vec<_>>() {
+        for dependency in target.direct_dependencies() {
+            if !recipes.contains_key(dependency) {
+                anyhow::bail!(
+                    "selected target recipe {target:?} is missing published dependency recipe {dependency:?}"
+                );
+            }
+        }
+    }
     for availability in &catalog.availability {
         let has_recipe = recipes.contains_key(&availability.target);
         if has_recipe != (availability.status == DiscoveryStatus::Unique) {
@@ -1380,6 +1911,16 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 RuntimePathRole::NativeActorContainer,
                 RuntimePathRole::ActorArray,
             ),
+            ("GAME_INSTANCE", RuntimeOffsetId::GameInstance) => {
+                (RuntimePathRole::World, RuntimePathRole::GameInstance)
+            }
+            ("LOCAL_PLAYERS", RuntimeOffsetId::LocalPlayers) => {
+                (RuntimePathRole::GameInstance, RuntimePathRole::LocalPlayers)
+            }
+            ("PLAYER_CONTROLLER", RuntimeOffsetId::PlayerController) => (
+                RuntimePathRole::LocalPlayer,
+                RuntimePathRole::PlayerController,
+            ),
             _ => anyhow::bail!("selected catalog contains an unknown Runtime Offset Alias {name}"),
         };
         if (edge.source, edge.destination) != expected_roles || u64::from(offset.0) != value.0 {
@@ -1409,6 +1950,398 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
         if local_player != local_players {
             anyhow::bail!("deprecated LOCAL_PLAYER alias does not equal LOCAL_PLAYERS");
         }
+    }
+    if let Some(coverage) = &catalog.external_consumer_coverage {
+        validate_external_consumer_catalog(catalog, coverage)?;
+    }
+    Ok(())
+}
+
+fn validate_external_consumer_catalog(
+    catalog: &SelectedOffsetCatalog,
+    coverage: &ExternalConsumerCoverageContract,
+) -> anyhow::Result<()> {
+    validate_external_consumer_coverage(coverage)?;
+    let required = external_coverage_required_items(coverage);
+    let mut emitted = catalog
+        .items
+        .iter()
+        .map(SelectedCatalogItem::name)
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    if catalog.core.is_some() {
+        emitted.extend(CORE_ITEMS.into_iter().map(str::to_owned));
+    }
+    let missing = required.difference(&emitted).cloned().collect::<Vec<_>>();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "External Consumer Coverage is missing accepted canonical output: {}",
+            missing.join(", ")
+        );
+    }
+    if catalog.request.compatibility.local_player_alias
+        || catalog
+            .items
+            .iter()
+            .any(|item| item.name() == "LOCAL_PLAYER")
+    {
+        anyhow::bail!(
+            "External Consumer Coverage must map LOCAL_PLAYER to LOCAL_PLAYERS instead of emitting a singular compatibility constant"
+        );
+    }
+
+    for entry in &coverage.entries {
+        match &entry.mapping {
+            ExternalConsumerCoverageMapping::CanonicalItem { item, authority } => {
+                validate_external_canonical_authority(catalog, item, *authority).with_context(
+                    || format!("validate external consumer symbol {}", entry.external_name),
+                )?;
+            }
+            ExternalConsumerCoverageMapping::Compatibility { mapping } => match mapping {
+                ExternalConsumerCompatibility::GNamesRootAndInnerCheckpoint => {
+                    let core = catalog
+                        .core
+                        .as_ref()
+                        .context("coverage has no GNAMES Core recipe")?;
+                    let supporting = catalog
+                        .core_supporting
+                        .as_ref()
+                        .context("coverage has no GNAMES inner checkpoint projection")?;
+                    if core.gnames.value.operations.is_empty()
+                        || core.gnames.value.inner_storage_rva
+                            != Some(supporting.gnames_inner_storage.value)
+                    {
+                        anyhow::bail!(
+                            "GNAMES compatibility mapping does not retain the complete root and inner checkpoint"
+                        );
+                    }
+                }
+                ExternalConsumerCompatibility::GNamesRootOperations => {
+                    if catalog
+                        .core
+                        .as_ref()
+                        .is_none_or(|core| core.gnames.value.operations.is_empty())
+                    {
+                        anyhow::bail!(
+                            "GNAMES_PTR_READ compatibility mapping has no typed GNAMES root operations"
+                        );
+                    }
+                }
+                ExternalConsumerCompatibility::LocalPlayersArray => {
+                    validate_external_canonical_authority(
+                        catalog,
+                        "LOCAL_PLAYERS",
+                        ExternalConsumerAuthorityClass::RuntimeSemanticDiscovery,
+                    )?;
+                    require_recipe(catalog, RuntimeDiscoveryTargetId::PlayerController)?;
+                }
+                ExternalConsumerCompatibility::ActorListSplit => {
+                    require_recipe(catalog, RuntimeDiscoveryTargetId::ActorList)?;
+                    for item in ["ACTOR_CONTAINER", "ACTORS_ARRAY"] {
+                        validate_external_canonical_authority(
+                            catalog,
+                            item,
+                            ExternalConsumerAuthorityClass::RuntimeSemanticDiscovery,
+                        )?;
+                    }
+                }
+                ExternalConsumerCompatibility::CanonicalItem { item } => {
+                    validate_external_canonical_authority(
+                        catalog,
+                        item,
+                        ExternalConsumerAuthorityClass::GObjectsReflection,
+                    )?;
+                }
+            },
+            ExternalConsumerCoverageMapping::Unresolved { .. } => {
+                if catalog.items.iter().any(|item| {
+                    item.name() == entry.external_name
+                        && !matches!(entry.external_name.as_str(), "ACTORS_ARRAY" | "GNAMES")
+                }) {
+                    anyhow::bail!(
+                        "unresolved external consumer symbol {} unexpectedly has an authority-bearing selected item",
+                        entry.external_name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_external_canonical_authority(
+    catalog: &SelectedOffsetCatalog,
+    item: &str,
+    authority: ExternalConsumerAuthorityClass,
+) -> anyhow::Result<()> {
+    match authority {
+        ExternalConsumerAuthorityClass::Core => {
+            if catalog.core.is_none() || !CORE_ITEMS.contains(&item) {
+                anyhow::bail!("{item} is not an emitted Core item");
+            }
+        }
+        ExternalConsumerAuthorityClass::CoreSupporting => match catalog
+            .items
+            .iter()
+            .find(|candidate| candidate.name() == item)
+        {
+            Some(SelectedCatalogItem::Projection { .. }) => {}
+            _ => anyhow::bail!("{item} is not an emitted typed Core Supporting projection"),
+        },
+        ExternalConsumerAuthorityClass::GObjectsReflection
+        | ExternalConsumerAuthorityClass::DeterministicComposition => {
+            let Some(SelectedCatalogItem::Alias {
+                authority: SelectedAliasAuthority::PropertyOffsetAlias { path, .. },
+                ..
+            }) = catalog
+                .items
+                .iter()
+                .find(|candidate| candidate.name() == item)
+            else {
+                anyhow::bail!("{item} is not an emitted GObjects Reflection alias");
+            };
+            if authority == ExternalConsumerAuthorityClass::DeterministicComposition
+                && path.len() < 2
+            {
+                anyhow::bail!("{item} does not retain its exact deterministic composition path");
+            }
+        }
+        ExternalConsumerAuthorityClass::RuntimeSemanticDiscovery => {
+            if !matches!(
+                catalog
+                    .items
+                    .iter()
+                    .find(|candidate| candidate.name() == item),
+                Some(SelectedCatalogItem::Alias {
+                    authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
+                    ..
+                })
+            ) {
+                anyhow::bail!("{item} is not an emitted Runtime Semantic Discovery alias");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_recipe(
+    catalog: &SelectedOffsetCatalog,
+    target: RuntimeDiscoveryTargetId,
+) -> anyhow::Result<()> {
+    if catalog.items.iter().any(|item| {
+        matches!(
+            item,
+            SelectedCatalogItem::Recipe {
+                target: recipe_target,
+                ..
+            } if *recipe_target == target
+        )
+    }) {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "missing dependency-closed recipe {}",
+            target.recipe_symbol()
+        )
+    }
+}
+
+fn external_mapping_items(mapping: &ExternalConsumerCoverageMapping) -> Vec<String> {
+    match mapping {
+        ExternalConsumerCoverageMapping::CanonicalItem { item, .. } => vec![item.clone()],
+        ExternalConsumerCoverageMapping::Compatibility { mapping } => match mapping {
+            ExternalConsumerCompatibility::GNamesRootAndInnerCheckpoint => {
+                vec!["GNAMES".into(), "GNAMES_INNER_STORAGE".into()]
+            }
+            ExternalConsumerCompatibility::GNamesRootOperations => vec!["GNAMES".into()],
+            ExternalConsumerCompatibility::LocalPlayersArray => {
+                vec!["LOCAL_PLAYERS".into(), "PLAYER_CONTROLLER_RECIPE".into()]
+            }
+            ExternalConsumerCompatibility::ActorListSplit => vec![
+                "ACTOR_LIST_RECIPE".into(),
+                "ACTOR_CONTAINER".into(),
+                "ACTORS_ARRAY".into(),
+            ],
+            ExternalConsumerCompatibility::CanonicalItem { item } => vec![item.clone()],
+        },
+        ExternalConsumerCoverageMapping::Unresolved { .. } => Vec::new(),
+    }
+}
+
+fn resolve_external_consumer_coverage(
+    snapshot: &SdkSnapshot,
+    catalog: &SelectedOffsetCatalog,
+    coverage: &ExternalConsumerCoverageContract,
+) -> anyhow::Result<ExternalConsumerCoverageReport> {
+    validate_external_consumer_catalog(catalog, coverage)?;
+    let entries = coverage
+        .entries
+        .iter()
+        .map(|entry| {
+            let outcome = match &entry.mapping {
+                ExternalConsumerCoverageMapping::Unresolved {
+                    discovery,
+                    missing_authority,
+                } => {
+                    let record = snapshot
+                        .runtime_discoveries
+                        .iter()
+                        .find(|record| record.id == *discovery);
+                    let (discovery_status, diagnostic) = match record {
+                        Some(record) if record.outcome.status() == DiscoveryStatus::Unique => {
+                            anyhow::bail!(
+                                "External Consumer Coverage still marks {} unresolved even though {discovery:?} is uniquely accepted",
+                                entry.external_name
+                            );
+                        }
+                        Some(record) => (
+                            record.outcome.status(),
+                            discovery_diagnostic(&record.outcome)
+                                .unwrap_or_else(|| missing_authority_diagnostic(*discovery)),
+                        ),
+                        None => (
+                            DiscoveryStatus::Unsupported,
+                            missing_authority_diagnostic(*discovery),
+                        ),
+                    };
+                    ExternalConsumerCoverageOutcome::Unresolved {
+                        discovery_status,
+                        missing_authority: *missing_authority,
+                        diagnostic: crate::runtime_publication::redact_hex_values(&diagnostic),
+                    }
+                }
+                _ => ExternalConsumerCoverageOutcome::Accepted {
+                    emitted_items: external_mapping_items(&entry.mapping),
+                },
+            };
+            Ok(ExternalConsumerCoverageResult {
+                external_name: entry.external_name.clone(),
+                mapping: entry.mapping.clone(),
+                outcome,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let report = ExternalConsumerCoverageReport {
+        contract_version: coverage.version,
+        entries,
+    };
+    validate_external_consumer_coverage_report(&report)?;
+    Ok(report)
+}
+
+fn discovery_diagnostic(outcome: &crate::sdk_snapshot::RuntimeDiscoveryOutcome) -> Option<String> {
+    match outcome {
+        crate::sdk_snapshot::DiscoveryOutcome::Unique { .. } => None,
+        crate::sdk_snapshot::DiscoveryOutcome::Missing { diagnostic }
+        | crate::sdk_snapshot::DiscoveryOutcome::Ambiguous { diagnostic }
+        | crate::sdk_snapshot::DiscoveryOutcome::Unsupported { diagnostic }
+        | crate::sdk_snapshot::DiscoveryOutcome::ReadFailed { diagnostic } => {
+            Some(diagnostic.clone())
+        }
+    }
+}
+
+fn missing_authority_diagnostic(discovery: RuntimeOffsetId) -> String {
+    match discovery {
+        RuntimeOffsetId::BoneArray => {
+            "Bone Array has no accepted current-invocation Runtime Semantic Discovery record"
+        }
+        RuntimeOffsetId::ComponentToWorld => {
+            "Component To World has no accepted current-invocation Runtime Semantic Discovery record"
+        }
+        RuntimeOffsetId::RootComponentTranslation => {
+            "Actor Root Component Position requires an accepted Component To World base before exact FTransform translation composition"
+        }
+        RuntimeOffsetId::ComponentVelocity => {
+            "Component Velocity has no accepted temporal Runtime Semantic Discovery record"
+        }
+        RuntimeOffsetId::TrajectoryGravityZ => {
+            "Trajectory Gravity has no accepted current-invocation Runtime Semantic Discovery record"
+        }
+        _ => "the requested item has no accepted current-invocation authority",
+    }
+    .into()
+}
+
+fn validate_combined_core(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
+    let core = catalog
+        .core
+        .as_ref()
+        .context("current-invocation combined catalog is missing its Core section")?;
+    let supporting = catalog.core_supporting.as_ref().context(
+        "current-invocation combined catalog is missing its mandatory Core supporting section",
+    )?;
+    crate::runtime_publication::validate_provenance(&OffsetsProvenance {
+        schema_version: OFFSETS_PROVENANCE_SCHEMA_VERSION,
+        build: catalog.build.clone(),
+        capture_id: catalog.capture_id.as_str().to_owned(),
+        xenuine_decrypt: core.xenuine_decrypt.clone(),
+        uworld: core.uworld.clone(),
+        gnames: core.gnames.clone(),
+        chunk_size: core.chunk_size.clone(),
+        gobjects: core.gobjects.clone(),
+        runtime_enrichment: None,
+    })
+    .context("validate combined Core provenance")?;
+
+    let expected_inner = core
+        .gnames
+        .value
+        .inner_storage_rva
+        .context("combined GNAMES recipe has no module-resident inner storage checkpoint")?;
+    let expected_resume = core
+        .gnames
+        .value
+        .inner_resume_operation
+        .context("combined GNAMES recipe has no inner checkpoint resume operation")?;
+    validate_supporting_projection(
+        "GNAMES_INNER_STORAGE",
+        &supporting.gnames_inner_storage,
+        expected_inner,
+        "GNAMES",
+        "inner_storage",
+        Some(expected_resume),
+        &core.gnames.provenance,
+    )?;
+    validate_supporting_projection(
+        "GOBJECTS_ARRAY_STORAGE",
+        &supporting.gobjects_array_storage,
+        core.gobjects.value.array_storage_rva,
+        "GOBJECTS",
+        "array_storage",
+        None,
+        &core.gobjects.provenance,
+    )?;
+    validate_supporting_projection(
+        "GOBJECTS_COUNT_STORAGE",
+        &supporting.gobjects_count_storage,
+        core.gobjects.value.count_storage_rva,
+        "GOBJECTS",
+        "count_storage",
+        None,
+        &core.gobjects.provenance,
+    )?;
+    Ok(())
+}
+
+fn validate_supporting_projection(
+    name: &str,
+    projection: &CoreSupportingProjection,
+    value: HexU32,
+    derived_from: &str,
+    role: &str,
+    resume_operation: Option<u32>,
+    provenance: &AuthorityEvidence,
+) -> anyhow::Result<()> {
+    if projection.value != value
+        || projection.derived_from != derived_from
+        || projection.role != role
+        || projection.resume_operation != resume_operation
+        || &projection.provenance != provenance
+    {
+        anyhow::bail!(
+            "{name} is not the exact provenance-preserving projection of {derived_from}.{role}"
+        );
     }
     Ok(())
 }
@@ -1482,6 +2415,39 @@ fn validate_published_path(
     {
         anyhow::bail!("selected recipe path {id:?} lacks its semantic terminal edge");
     }
+    if id == RuntimeOffsetId::ActorsArray
+        && !matches!(
+            path.edges.as_slice(),
+            [
+                PublishedPathEdge {
+                    source: RuntimePathRole::World,
+                    destination: RuntimePathRole::Level,
+                    location: PublishedPathLocation::MemberOffset(_),
+                    transition: RuntimeTransitionKind::UObject,
+                    ..
+                },
+                PublishedPathEdge {
+                    source: RuntimePathRole::Level,
+                    destination: RuntimePathRole::NativeActorContainer,
+                    location: PublishedPathLocation::MemberOffset(_),
+                    transition: RuntimeTransitionKind::UObject
+                        | RuntimeTransitionKind::NativeContainer,
+                    ..
+                },
+                PublishedPathEdge {
+                    source: RuntimePathRole::NativeActorContainer,
+                    destination: RuntimePathRole::ActorArray,
+                    location: PublishedPathLocation::MemberOffset(_),
+                    transition: RuntimeTransitionKind::Array,
+                    ..
+                }
+            ]
+        )
+    {
+        anyhow::bail!(
+            "selected Actor List recipe lacks the complete ordered World-to-Level-to-container-to-array path"
+        );
+    }
     let array_edge = path
         .edges
         .iter()
@@ -1540,6 +2506,25 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
     validate_catalog(catalog)?;
     let mut output = String::from(
         "// Generated selected offsets. Do not edit.\n\
+         #![allow(dead_code)]\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum PointerDecoding { Raw, Xe { key: Option<u32>, secondary: bool } }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum RootOperation { Decode(PointerDecoding), Dereference }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct GNamesRootRecipe { pub storage_rva: u32, pub operations: &'static [RootOperation], pub inner_storage_rva: Option<u32>, pub inner_resume_operation: usize, pub chunks_member_offset: u32, pub element_count_member_offset: u32, pub chunk_count_member_offset: u32, pub count_width: u32, pub chunks_pointer: PointerDecoding, pub element_count: PointerDecoding, pub chunk_count: PointerDecoding, pub entry_pointer_decodings: &'static [PointerDecoding], pub entry_header: PointerDecoding }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum RelativeDirection { Before, Same, After }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct StorageRelation { pub direction: RelativeDirection, pub distance: u32 }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum SlotIdentityWidth { U32, U64 }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct GObjectsSlotIdentity { pub member_offset: u32, pub width: SlotIdentityWidth }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct GObjectsItemLayout { pub stride: u32, pub object_pointer_offset: u32, pub object_pointer: PointerDecoding, pub slot_identity: Option<GObjectsSlotIdentity> }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct GObjectsRegistryRecipe { pub array_storage_rva: u32, pub count_storage_rva: u32, pub count_relation: StorageRelation, pub array_pointer: PointerDecoding, pub item_layout: GObjectsItemLayout }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PointerRecipe { Raw, Xe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -1563,17 +2548,61 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct DiscoveryPath { pub discovery: RuntimeDiscovery, pub path: PathRecipe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub struct TargetRecipe { pub target: RuntimeTarget, pub paths: &'static [DiscoveryPath], pub alternative_order: &'static [RuntimeDiscovery] }\n\n",
+         pub struct TargetRecipe { pub target: RuntimeTarget, pub dependencies: &'static [RuntimeTarget], pub paths: &'static [DiscoveryPath], pub alternative_order: &'static [RuntimeDiscovery] }\n\n",
     );
-    let groups = catalog
-        .layout
-        .group_available_items(catalog.items.iter().collect(), |item| item.name())?;
-    for group in groups {
-        if group.items.is_empty() {
+    if let Some(core) = &catalog.core {
+        write!(
+            output,
+            "const GNAMES_ROOT_OPERATIONS: &[RootOperation] = &["
+        )?;
+        for operation in &core.gnames.value.operations {
+            match operation {
+                RootOperation::Decode { pointer } => {
+                    write!(
+                        output,
+                        "RootOperation::Decode({}),",
+                        render_core_pointer(*pointer)
+                    )?;
+                }
+                RootOperation::Dereference => write!(output, "RootOperation::Dereference,")?,
+            }
+        }
+        writeln!(output, "];")?;
+        write!(
+            output,
+            "const GNAMES_ENTRY_POINTER_DECODINGS: &[PointerDecoding] = &["
+        )?;
+        for decoding in &core.gnames.value.entry_pointer_decodings {
+            write!(output, "{},", render_core_pointer(*decoding))?;
+        }
+        writeln!(output, "];\n")?;
+    }
+    let selected = catalog
+        .items
+        .iter()
+        .map(|item| (item.name(), item))
+        .collect::<BTreeMap<_, _>>();
+    for group in &catalog.layout.groups {
+        let group_has_output = group.items.iter().any(|name| {
+            selected.contains_key(name.as_str())
+                || catalog.core.is_some() && CORE_ITEMS.contains(&name.as_str())
+        });
+        if !group_has_output {
             continue;
         }
         writeln!(output, "// [{}]", group.name)?;
-        for item in group.items {
+        for name in &group.items {
+            if let (Some(core), Some(supporting)) = (&catalog.core, &catalog.core_supporting)
+                && CORE_ITEMS.contains(&name.as_str())
+            {
+                render_combined_core_item(&mut output, name, core, supporting)?;
+                continue;
+            }
+            let Some(item) = selected.get(name.as_str()).copied() else {
+                // Requested but unavailable optional targets retain layout and
+                // report entries without receiving an authority-bearing symbol.
+                continue;
+            };
             match item {
                 SelectedCatalogItem::Alias {
                     name,
@@ -1590,6 +2619,7 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                 SelectedCatalogItem::Recipe {
                     name,
                     target,
+                    dependencies,
                     recipe,
                 } => {
                     let paths = published_discovery_paths(recipe);
@@ -1613,13 +2643,29 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                             .join(", "),
                         _ => String::new(),
                     };
+                    let dependencies = dependencies
+                        .iter()
+                        .map(|dependency| format!("RuntimeTarget::{dependency:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     writeln!(
                         output,
                         "// Runtime semantic discovery: {target:?} target recipe"
                     )?;
                     writeln!(
                         output,
-                        "pub const {name}: TargetRecipe = TargetRecipe {{ target: RuntimeTarget::{target:?}, paths: &[{rendered}], alternative_order: &[{order}] }};"
+                        "pub const {name}: TargetRecipe = TargetRecipe {{ target: RuntimeTarget::{target:?}, dependencies: &[{dependencies}], paths: &[{rendered}], alternative_order: &[{order}] }};"
+                    )?;
+                }
+                SelectedCatalogItem::Projection {
+                    name,
+                    value,
+                    source: SelectedProjectionSource::UObjectNameIndex { decoder, role: _ },
+                } => {
+                    writeln!(
+                        output,
+                        "pub const {name}: u32 = 0x{:X}; // Bootstrap semantic discovery: UObjectLayout name-index input for {decoder}",
+                        value.0
                     )?;
                 }
                 SelectedCatalogItem::Decoder { function } => {
@@ -1651,7 +2697,147 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
         }
         writeln!(output)?;
     }
+    validate_rust_provenance_bijection(&output, catalog)?;
     Ok(output.into_bytes())
+}
+
+fn validate_rust_provenance_bijection(
+    rust: &str,
+    catalog: &SelectedOffsetCatalog,
+) -> anyhow::Result<()> {
+    let emitted = rust
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("pub const ")
+                .and_then(|rest| rest.split_once(':').map(|(name, _)| name))
+                .or_else(|| {
+                    line.strip_prefix("pub fn ")
+                        .and_then(|rest| rest.split_once('(').map(|(name, _)| name))
+                })
+        })
+        .collect::<Vec<_>>();
+    let actual = emitted.iter().copied().collect::<BTreeSet<_>>();
+    if actual.len() != emitted.len() {
+        anyhow::bail!("generated Rust contains duplicate public symbol identities");
+    }
+    let mut expected = catalog
+        .items
+        .iter()
+        .map(SelectedCatalogItem::name)
+        .collect::<BTreeSet<_>>();
+    if catalog.core.is_some() {
+        expected.extend(CORE_ITEMS);
+    }
+    if actual != expected {
+        anyhow::bail!(
+            "generated Rust/provenance symbol bijection differs (Rust: {}; provenance: {})",
+            actual.into_iter().collect::<Vec<_>>().join(", "),
+            expected.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn render_combined_core_item(
+    output: &mut String,
+    name: &str,
+    core: &CombinedCoreSection,
+    supporting: &CombinedCoreSupportingSection,
+) -> anyhow::Result<()> {
+    match name {
+        "XENUINE_DECRYPT" => writeln!(
+            output,
+            "pub const XENUINE_DECRYPT: u32 = 0x{:X};",
+            core.xenuine_decrypt.value.0
+        )?,
+        "UWORLD" => writeln!(
+            output,
+            "pub const UWORLD: u32 = 0x{:X};",
+            core.uworld.value.0
+        )?,
+        "GNAMES" => {
+            let recipe = &core.gnames.value;
+            let inner = recipe
+                .inner_storage_rva
+                .context("validated GNAMES recipe lost its inner checkpoint")?;
+            let resume = recipe
+                .inner_resume_operation
+                .context("validated GNAMES recipe lost its resume operation")?;
+            writeln!(
+                output,
+                "pub const GNAMES: GNamesRootRecipe = GNamesRootRecipe {{ storage_rva: 0x{:X}, operations: GNAMES_ROOT_OPERATIONS, inner_storage_rva: Some(0x{:X}), inner_resume_operation: {}, chunks_member_offset: 0x{:X}, element_count_member_offset: 0x{:X}, chunk_count_member_offset: 0x{:X}, count_width: 0x{:X}, chunks_pointer: {}, element_count: {}, chunk_count: {}, entry_pointer_decodings: GNAMES_ENTRY_POINTER_DECODINGS, entry_header: {} }};",
+                recipe.storage_rva.0,
+                inner.0,
+                resume,
+                recipe.chunks_member_offset.0,
+                recipe.element_count_member_offset.0,
+                recipe.chunk_count_member_offset.0,
+                recipe.count_width.0,
+                render_core_pointer(recipe.chunks_pointer),
+                render_core_pointer(recipe.element_count),
+                render_core_pointer(recipe.chunk_count),
+                render_core_pointer(recipe.entry_header),
+            )?;
+        }
+        "GNAMES_INNER_STORAGE" => writeln!(
+            output,
+            "pub const GNAMES_INNER_STORAGE: u32 = 0x{:X};",
+            supporting.gnames_inner_storage.value.0
+        )?,
+        "CHUNK_SIZE" => writeln!(
+            output,
+            "pub const CHUNK_SIZE: u32 = 0x{:X};",
+            core.chunk_size.value.0
+        )?,
+        "GOBJECTS" => {
+            let recipe = &core.gobjects.value;
+            let slot_identity = recipe.item_layout.slot_identity.map_or_else(
+                || "None".to_owned(),
+                |identity| {
+                    format!(
+                        "Some(GObjectsSlotIdentity {{ member_offset: 0x{:X}, width: SlotIdentityWidth::{:?} }})",
+                        identity.member_offset.0, identity.width
+                    )
+                },
+            );
+            writeln!(
+                output,
+                "pub const GOBJECTS: GObjectsRegistryRecipe = GObjectsRegistryRecipe {{ array_storage_rva: 0x{:X}, count_storage_rva: 0x{:X}, count_relation: StorageRelation {{ direction: RelativeDirection::{:?}, distance: 0x{:X} }}, array_pointer: {}, item_layout: GObjectsItemLayout {{ stride: 0x{:X}, object_pointer_offset: 0x{:X}, object_pointer: {}, slot_identity: {} }} }};",
+                recipe.array_storage_rva.0,
+                recipe.count_storage_rva.0,
+                recipe.count_relation.direction,
+                recipe.count_relation.distance.0,
+                render_core_pointer(recipe.array_pointer),
+                recipe.item_layout.stride.0,
+                recipe.item_layout.object_pointer_offset.0,
+                render_core_pointer(recipe.item_layout.object_pointer),
+                slot_identity,
+            )?;
+        }
+        "GOBJECTS_ARRAY_STORAGE" => writeln!(
+            output,
+            "pub const GOBJECTS_ARRAY_STORAGE: u32 = 0x{:X};",
+            supporting.gobjects_array_storage.value.0
+        )?,
+        "GOBJECTS_COUNT_STORAGE" => writeln!(
+            output,
+            "pub const GOBJECTS_COUNT_STORAGE: u32 = 0x{:X};",
+            supporting.gobjects_count_storage.value.0
+        )?,
+        _ => anyhow::bail!("unknown locked combined Core item {name}"),
+    }
+    Ok(())
+}
+
+fn render_core_pointer(pointer: PointerDecoding) -> String {
+    match pointer {
+        PointerDecoding::Raw => "PointerDecoding::Raw".to_owned(),
+        PointerDecoding::Xe { key, secondary } => format!(
+            "PointerDecoding::Xe {{ key: {}, secondary: {secondary} }}",
+            key.map_or_else(|| "None".to_owned(), |key| format!("Some(0x{:X})", key.0))
+        ),
+    }
 }
 
 /// Render a provenance-bound C++ view of accepted native runtime layout.
@@ -1662,16 +2848,17 @@ pub fn render_runtime_sdk(
     snapshot: &SdkSnapshot,
     catalog: &SelectedOffsetCatalog,
 ) -> anyhow::Result<Vec<u8>> {
-    snapshot.verify()?;
     validate_catalog(catalog)?;
     if selected_build(snapshot) != catalog.build
         || snapshot.provenance.capture_id != catalog.capture_id
     {
         anyhow::bail!("runtime SDK companion snapshot does not match selected catalog provenance");
     }
+    snapshot.verify()?;
 
     let mut output = String::from(
         "#pragma once\n\
+         #include <cstddef>\n\
          #include <cstdint>\n\n\
          // Generated selected runtime SDK companion. Do not edit.\n\
          // Runtime recipes appear only when current-invocation semantic discovery accepted them.\n\
@@ -1690,6 +2877,7 @@ pub fn render_runtime_sdk(
             name,
             target: RuntimeDiscoveryTargetId::ActorList | RuntimeDiscoveryTargetId::ActorGcList,
             recipe,
+            ..
         } = item
         else {
             continue;
@@ -1713,27 +2901,169 @@ pub fn render_runtime_sdk(
         )?;
         output.push_str("};\n\n");
     }
-    if let Some(path) = selected_discovery_path(catalog, RuntimeOffsetId::ActorsArray)
-        && let Some(offset) = path.edges.iter().find_map(|edge| {
-            (edge.source == RuntimePathRole::Level
-                && edge.destination == RuntimePathRole::NativeActorContainer)
-                .then_some(&edge.location)
-                .and_then(|location| match location {
-                    PublishedPathLocation::MemberOffset(offset) => Some(*offset),
-                    PublishedPathLocation::ModuleRva(_) => None,
-                })
-        })
-    {
-        output.push_str("struct ULevelPrimaryActorRuntimeLayout final {\n");
-        writeln!(
-            output,
-            "    static constexpr std::uint32_t NativeActorContainer = 0x{:X};",
-            offset.0
-        )?;
-        output.push_str("};\n\n");
+    if let Some(path) = selected_discovery_path(catalog, RuntimeOffsetId::ActorsArray) {
+        render_primary_actor_cpp_views(&mut output, path)?;
     }
     output.push_str("} // namespace dumper::runtime_sdk\n");
     Ok(output.into_bytes())
+}
+
+fn render_primary_actor_cpp_views(
+    output: &mut String,
+    path: &PublishedPathRecipe,
+) -> anyhow::Result<()> {
+    let array = path
+        .array
+        .as_ref()
+        .context("accepted primary Actor List path lacks Actor Array geometry")?;
+    if array.owner != RuntimeArrayOwner::NativeContainer
+        || array.element_destination != RuntimePathRole::Actor
+    {
+        anyhow::bail!("accepted primary Actor List has an invalid array owner or destination");
+    }
+    let container_edge = path
+        .edges
+        .iter()
+        .find(|edge| {
+            edge.source == RuntimePathRole::Level
+                && edge.destination == RuntimePathRole::NativeActorContainer
+        })
+        .context("accepted primary Actor List has no Level-to-container edge")?;
+    let array_edge = path
+        .edges
+        .iter()
+        .find(|edge| {
+            edge.source == RuntimePathRole::NativeActorContainer
+                && edge.destination == RuntimePathRole::ActorArray
+        })
+        .context("accepted primary Actor List has no container-to-array edge")?;
+    let PublishedPathLocation::MemberOffset(container_offset) = container_edge.location else {
+        anyhow::bail!("primary Actor Container location is not Level-relative");
+    };
+    let PublishedPathLocation::MemberOffset(array_offset) = array_edge.location else {
+        anyhow::bail!("primary Actor Array location is not container-relative");
+    };
+    if array_offset != array.field_offset
+        || !matches!(
+            container_edge.transition,
+            RuntimeTransitionKind::UObject | RuntimeTransitionKind::NativeContainer
+        )
+        || array_edge.transition != RuntimeTransitionKind::Array
+        || array_edge.pointer_recipe != array.data_recipe
+    {
+        anyhow::bail!("primary Actor List edges and nested Actor Array geometry disagree");
+    }
+
+    let mut fields = vec![
+        (
+            array.data_member_offset.0,
+            8u32,
+            "std::uint64_t",
+            "DataStorage",
+        ),
+        (array.count_member_offset.0, 4u32, "std::int32_t", "Count"),
+        (
+            array.capacity_member_offset.0,
+            4u32,
+            "std::int32_t",
+            "Capacity",
+        ),
+    ];
+    fields.sort_by_key(|field| field.0);
+    let mut cursor = 0u32;
+    output.push_str(
+        "// Primary Actor List native views. The Level member stores a target address;\n\
+         // the Actor Array header is in the separately allocated native container.\n\
+         #pragma pack(push, 1)\n\
+         struct ActorArrayHeader final {\n",
+    );
+    for (offset, size, ty, name) in fields {
+        if offset < cursor {
+            anyhow::bail!("primary Actor Array geometry contains overlapping members");
+        }
+        if offset > cursor {
+            writeln!(
+                output,
+                "    std::byte _pad_{cursor:X}[0x{:X}];",
+                offset - cursor
+            )?;
+        }
+        writeln!(output, "    {ty} {name};")?;
+        cursor = offset
+            .checked_add(size)
+            .context("primary Actor Array member end overflow")?;
+    }
+    let header_size = cursor
+        .checked_add(7)
+        .context("primary Actor Array header size overflow")?
+        & !7;
+    if header_size > cursor {
+        writeln!(
+            output,
+            "    std::byte _pad_{cursor:X}[0x{:X}];",
+            header_size - cursor
+        )?;
+    }
+    output.push_str("};\n");
+    writeln!(
+        output,
+        "static_assert(sizeof(ActorArrayHeader) == 0x{header_size:X});"
+    )?;
+    for (name, offset) in [
+        ("DataStorage", array.data_member_offset.0),
+        ("Count", array.count_member_offset.0),
+        ("Capacity", array.capacity_member_offset.0),
+    ] {
+        writeln!(
+            output,
+            "static_assert(offsetof(ActorArrayHeader, {name}) == 0x{offset:X});"
+        )?;
+    }
+    output.push_str("\nstruct NativeActorContainerPrefix final {\n");
+    if array.field_offset.0 > 0 {
+        writeln!(
+            output,
+            "    std::byte _pad_0[0x{:X}];",
+            array.field_offset.0
+        )?;
+    }
+    output.push_str("    ActorArrayHeader Actors;\n};\n");
+    writeln!(
+        output,
+        "static_assert(offsetof(NativeActorContainerPrefix, Actors) == 0x{:X});",
+        array.field_offset.0
+    )?;
+    output.push_str("#pragma pack(pop)\n\n");
+    output.push_str("struct ActorArrayHeaderLayout final {\n");
+    writeln!(
+        output,
+        "    static constexpr PointerRecipe DataPointer = PointerRecipe::{};",
+        cpp_pointer_name(array.data_recipe)
+    )?;
+    writeln!(
+        output,
+        "    static constexpr PointerRecipe ElementPointer = PointerRecipe::{};",
+        cpp_pointer_name(array.element_recipe)
+    )?;
+    output.push_str("};\n\nstruct ULevelPrimaryActorRuntimeLayout final {\n");
+    output.push_str("    using NativeActorContainerStorage = std::uint64_t;\n");
+    writeln!(
+        output,
+        "    static constexpr std::uint32_t NativeActorContainerStorageOffset = 0x{:X};",
+        container_offset.0
+    )?;
+    writeln!(
+        output,
+        "    static constexpr PointerRecipe NativeActorContainerPointer = PointerRecipe::{};",
+        cpp_pointer_name(container_edge.pointer_recipe)
+    )?;
+    writeln!(
+        output,
+        "    static constexpr std::uint32_t ActorArrayFieldOffset = 0x{:X};",
+        array_offset.0
+    )?;
+    output.push_str("};\n\n");
+    Ok(())
 }
 
 fn selected_discovery_path(
@@ -1906,10 +3236,9 @@ fn published_discovery_paths(
         PublishedTargetRecipe::ActorList { path } => {
             vec![(RuntimeOffsetId::ActorsArray, path)]
         }
-        PublishedTargetRecipe::ActorGcList { actor_list, path } => vec![
-            (RuntimeOffsetId::ActorsArray, actor_list),
-            (RuntimeOffsetId::ActorsForGc, path),
-        ],
+        PublishedTargetRecipe::ActorGcList { path } => {
+            vec![(RuntimeOffsetId::ActorsForGc, path)]
+        }
         PublishedTargetRecipe::PlayerController {
             game_instance,
             local_players,
@@ -1919,39 +3248,15 @@ fn published_discovery_paths(
             (RuntimeOffsetId::LocalPlayers, local_players),
             (RuntimeOffsetId::PlayerController, player_controller),
         ],
-        PublishedTargetRecipe::LocalPawn {
-            game_instance,
-            local_players,
-            player_controller,
-            alternatives,
-        } => [
-            (RuntimeOffsetId::GameInstance, game_instance),
-            (RuntimeOffsetId::LocalPlayers, local_players),
-            (RuntimeOffsetId::PlayerController, player_controller),
-        ]
-        .into_iter()
-        .chain(
-            alternatives
-                .iter()
-                .map(|alternative| (alternative.discovery, &alternative.path)),
-        )
-        .collect(),
-        PublishedTargetRecipe::CameraManager {
-            game_instance,
-            local_players,
-            player_controller,
-            path,
-        } => vec![
-            (RuntimeOffsetId::GameInstance, game_instance),
-            (RuntimeOffsetId::LocalPlayers, local_players),
-            (RuntimeOffsetId::PlayerController, player_controller),
-            (RuntimeOffsetId::PlayerCameraManager, path),
-        ],
-        PublishedTargetRecipe::RootComponent { actor_list, path } => {
-            vec![
-                (RuntimeOffsetId::ActorsArray, actor_list),
-                (RuntimeOffsetId::RootComponent, path),
-            ]
+        PublishedTargetRecipe::LocalPawn { alternatives } => alternatives
+            .iter()
+            .map(|alternative| (alternative.discovery, &alternative.path))
+            .collect(),
+        PublishedTargetRecipe::CameraManager { path } => {
+            vec![(RuntimeOffsetId::PlayerCameraManager, path)]
+        }
+        PublishedTargetRecipe::RootComponent { path } => {
+            vec![(RuntimeOffsetId::RootComponent, path)]
         }
     }
 }
@@ -2101,7 +3406,7 @@ mod tests {
 
     fn fixture() -> (SdkSnapshot, SelectionManifest) {
         let provenance = crate::sdk_snapshot::test_provenance("selected-v1", 7, 0x2000_0000);
-        let (bootstrap_discoveries, runtime_discoveries) =
+        let (mut bootstrap_discoveries, runtime_discoveries) =
             crate::sdk_snapshot::test_required_discoveries(
                 &provenance,
                 0x1000,
@@ -2109,6 +3414,21 @@ mod tests {
                 0x3000,
                 0x4000,
             );
+        let gnames = bootstrap_discoveries
+            .iter_mut()
+            .find_map(|record| match record {
+                crate::sdk_snapshot::BootstrapDiscoveryRecord::GNames(evidence) => {
+                    match &mut evidence.outcome {
+                        DiscoveryOutcome::Unique { value } => Some(value),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("test fixture has a unique GNAMES discovery");
+        gnames.root_pointer_dereferences = 1;
+        gnames.inner_storage_rva = Some(0x1FE0);
+        gnames.inner_resume_operation = Some(2);
         let actor = runtime_discoveries
             .iter()
             .find(|record| record.id == RuntimeOffsetId::ActorsArray)
@@ -2174,6 +3494,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -2190,12 +3511,273 @@ mod tests {
             runtime_target_outcomes: vec![target_outcome],
         };
         snapshot.populate_test_declaration_relationships();
+        eagerize_capture(&mut snapshot);
         let mut manifest = SelectionManifest {
             runtime_targets: request.selected_targets.clone(),
             compatibility: request.compatibility,
             ..SelectionManifest::default()
         };
         complete_layout(&mut manifest);
+        (snapshot, manifest)
+    }
+
+    fn eagerize_capture(snapshot: &mut SdkSnapshot) {
+        snapshot.runtime_request = RuntimeDiscoveryRequest::all_supported();
+        snapshot.runtime_target_outcomes = crate::live_capture::build_target_outcomes(snapshot);
+        snapshot.verify_eager_runtime_accounting().unwrap();
+    }
+
+    fn external_coverage_fixture() -> (SdkSnapshot, SelectionManifest) {
+        let (mut snapshot, mut manifest) = fixture();
+        let reference_property = |name: &str, target: &str, offset: u32| SdkProperty {
+            name: name.into(),
+            property_class: "ObjectProperty".into(),
+            cpp_type: format!("U{target}*"),
+            offset,
+            element_size: 8,
+            array_dim: 1,
+            size: 8,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType {
+                boundary: BoundaryKind::UObjectReference,
+                target: Some(AggregateIdentity {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: target.into(),
+                }),
+            },
+        };
+        let aggregate = |name: &str, properties| SdkAggregate {
+            kind: AggregateKind::Class,
+            metaclass: "Class".into(),
+            package: "Engine".into(),
+            name: name.into(),
+            cpp_name: format!("U{name}"),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0x200,
+            alignment: 8,
+            properties,
+            functions: vec![],
+        };
+        let inline_property = SdkProperty {
+            name: "CoverageInline".into(),
+            property_class: "StructProperty".into(),
+            cpp_type: "FCoverageInline".into(),
+            offset: 0x40,
+            element_size: 8,
+            array_dim: 1,
+            size: 8,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType {
+                boundary: BoundaryKind::InlineStruct,
+                target: Some(AggregateIdentity {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Struct,
+                    owner: "CoverageInline".into(),
+                }),
+            },
+        };
+        let inline_value = SdkProperty {
+            name: "Value".into(),
+            property_class: "UInt32Property".into(),
+            cpp_type: "std::uint32_t".into(),
+            offset: 4,
+            element_size: 4,
+            array_dim: 1,
+            size: 4,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType::default(),
+        };
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        engine
+            .classes
+            .iter_mut()
+            .find(|aggregate| aggregate.name == "World")
+            .unwrap()
+            .properties
+            .push(inline_property);
+        engine.classes.extend([
+            aggregate(
+                "PlayerController",
+                vec![
+                    reference_property("AcknowledgedPawn", "Pawn", 0x120),
+                    reference_property("PlayerCameraManager", "PlayerCameraManager", 0x130),
+                ],
+            ),
+            aggregate(
+                "Controller",
+                vec![reference_property("Pawn", "Pawn", 0x128)],
+            ),
+            aggregate(
+                "Actor",
+                vec![reference_property("RootComponent", "SceneComponent", 0x138)],
+            ),
+            aggregate("Pawn", vec![]),
+            aggregate("PlayerCameraManager", vec![]),
+            aggregate("SceneComponent", vec![]),
+        ]);
+        engine.structs.push(SdkAggregate {
+            kind: AggregateKind::Struct,
+            metaclass: "ScriptStruct".into(),
+            package: "Engine".into(),
+            name: "CoverageInline".into(),
+            cpp_name: "FCoverageInline".into(),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 8,
+            alignment: 4,
+            properties: vec![inline_value],
+            functions: vec![],
+        });
+
+        let template = snapshot
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == RuntimeOffsetId::GWorld)
+            .unwrap()
+            .clone();
+        for (id, offset) in [
+            (RuntimeOffsetId::AcknowledgedPawn, 0x120),
+            (RuntimeOffsetId::ControllerPawn, 0x128),
+            (RuntimeOffsetId::PlayerCameraManager, 0x130),
+            (RuntimeOffsetId::RootComponent, 0x138),
+        ] {
+            let value = RuntimeDiscoveryValue::MemberOffset { offset };
+            let (source, destination) = match id {
+                RuntimeOffsetId::AcknowledgedPawn => (
+                    RuntimePathRole::PlayerController,
+                    RuntimePathRole::AcknowledgedPawn,
+                ),
+                RuntimeOffsetId::ControllerPawn => (
+                    RuntimePathRole::PlayerController,
+                    RuntimePathRole::ControllerPawn,
+                ),
+                RuntimeOffsetId::PlayerCameraManager => (
+                    RuntimePathRole::PlayerController,
+                    RuntimePathRole::PlayerCameraManager,
+                ),
+                RuntimeOffsetId::RootComponent => {
+                    (RuntimePathRole::Actor, RuntimePathRole::RootComponent)
+                }
+                _ => unreachable!(),
+            };
+            snapshot.runtime_discoveries.push(RuntimeDiscoveryRecord {
+                id,
+                outcome: DiscoveryOutcome::Unique {
+                    value: value.clone(),
+                },
+                build: snapshot.provenance.build.clone(),
+                capture_id: snapshot.provenance.capture_id.clone(),
+                accounting: template.accounting,
+                anchors: template.anchors.clone(),
+                validations: template.validations.clone(),
+                dependencies: vec![],
+                path: Some(RuntimePathRecipe {
+                    edges: vec![RuntimePathEdge {
+                        source,
+                        destination,
+                        location: RuntimePathLocation::MemberOffset(offset),
+                        pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
+                        transition: RuntimeTransitionKind::UObject,
+                    }],
+                    array: None,
+                }),
+            });
+        }
+        for id in [
+            RuntimeOffsetId::BoneArray,
+            RuntimeOffsetId::ComponentToWorld,
+            RuntimeOffsetId::RootComponentTranslation,
+            RuntimeOffsetId::ComponentVelocity,
+            RuntimeOffsetId::TrajectoryGravityZ,
+        ] {
+            let record = snapshot
+                .runtime_discoveries
+                .iter_mut()
+                .find(|record| record.id == id)
+                .unwrap();
+            record.outcome = DiscoveryOutcome::Unsupported {
+                diagnostic: format!("{id:?} has no accepted fixture authority"),
+            };
+            record.accounting = CandidateAccounting {
+                examined: 0,
+                viable: 0,
+                accepted: 0,
+            };
+            record.anchors.clear();
+            record.validations.clear();
+            record.path = None;
+        }
+        snapshot.populate_test_declaration_relationships();
+        eagerize_capture(&mut snapshot);
+
+        manifest.runtime_targets = [
+            RuntimeDiscoveryTargetId::LocalPawn,
+            RuntimeDiscoveryTargetId::CameraManager,
+            RuntimeDiscoveryTargetId::RootComponent,
+        ]
+        .into_iter()
+        .collect();
+        let reflected = [
+            "SPECTATED_COUNT",
+            "TEAM_ID",
+            "GENDER",
+            "MESH",
+            "WEAPON_PROCESSOR",
+            "EQUIPPED_WEAPONS",
+            "WEAPON_TRAJECTORY_DATA",
+            "TRAJECTORY_CONFIG",
+            "MESH_3P_WEAPON",
+            "FIRING_ATTACH_POINT",
+            "SCOPING_ATTACH_POINT",
+            "BALLISTIC_CURVE",
+            "FLOAT_CURVES",
+            "KEYS",
+            "ANIM_SCRIPT_INSTANCE",
+            "VEHICLE_RIDER_COMPONENT",
+            "LAST_VEHICLE_PAWN",
+            "SEAT_INDEX",
+        ];
+        let composed = [
+            "CAMERA_CACHE_FOV",
+            "CAMERA_CACHE_LOCATION",
+            "CAMERA_CACHE_ROTATION",
+            "CURRENT_WEAPON_INDEX",
+            "WEAPON_CONFIG_WEAPON_CLASS",
+            "REPLICATED_MOVEMENT",
+        ];
+        manifest.reflection = reflected
+            .into_iter()
+            .map(|name| ReflectionSelection {
+                name: name.into(),
+                selector: ReflectionSelector::ExactPath {
+                    path: vec![selector("World", "CurrentLevel")],
+                },
+            })
+            .chain(composed.into_iter().map(|name| ReflectionSelection {
+                name: name.into(),
+                selector: ReflectionSelector::ExactPath {
+                    path: vec![
+                        selector("World", "CoverageInline"),
+                        SdkSelector {
+                            package: "Engine".into(),
+                            owner_kind: AggregateKind::Struct,
+                            owner: "CoverageInline".into(),
+                            property: "Value".into(),
+                        },
+                    ],
+                },
+            }))
+            .collect();
+        manifest.external_consumer_coverage =
+            Some(ExternalConsumerCoverageContract::external_address_table_v1());
+        complete_layout(&mut manifest);
+        validate_manifest_for_generation(&manifest).unwrap();
+        snapshot.verify().unwrap();
         (snapshot, manifest)
     }
 
@@ -2310,7 +3892,7 @@ mod tests {
         }];
         manifest.runtime_targets = request.selected_targets;
         complete_layout(&mut manifest);
-        snapshot.verify().unwrap();
+        eagerize_capture(&mut snapshot);
         (snapshot, manifest)
     }
 
@@ -2341,6 +3923,85 @@ mod tests {
                 .assign_to_group(&item, "Selected Offsets")
                 .unwrap();
         }
+    }
+
+    fn compile_cpp_header(header: &str) {
+        let root = std::env::temp_dir().join(format!(
+            "selected-runtime-sdk-compile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("runtime-sdk.cpp");
+        std::fs::write(&source, header).unwrap();
+        let candidates = std::env::var("CXX").ok().into_iter().chain([
+            "clang++".into(),
+            "g++".into(),
+            "c++".into(),
+        ]);
+        let mut diagnostics = Vec::new();
+        let mut compiled = false;
+        for compiler in candidates {
+            let Ok(output) = std::process::Command::new(&compiler)
+                .arg("-std=c++20")
+                .arg("-x")
+                .arg("c++")
+                .arg("-c")
+                .arg(&source)
+                .arg("-o")
+                .arg(root.join("runtime-sdk.o"))
+                .output()
+            else {
+                continue;
+            };
+            if output.status.success() {
+                compiled = true;
+                break;
+            }
+            diagnostics.push(format!(
+                "{compiler}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        assert!(
+            compiled,
+            "no available C++ compiler accepted the generated runtime SDK:\n{}",
+            diagnostics.join("\n")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn compile_rust_catalog(source_text: &str) {
+        let root = std::env::temp_dir().join(format!(
+            "selected-rust-compile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("selected.rs");
+        std::fs::write(&source, source_text).unwrap();
+        let output = std::process::Command::new("rustc")
+            .arg("--crate-type")
+            .arg("lib")
+            .arg("--edition")
+            .arg("2024")
+            .arg(&source)
+            .arg("-o")
+            .arg(root.join("selected.rlib"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "rustc rejected the generated selected catalog:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn pinned_fixture() -> (SdkSnapshot, SelectionManifest) {
@@ -2389,6 +4050,23 @@ mod tests {
         assert!(names.contains("ACTOR_LIST_RECIPE"));
         assert!(names.contains("DecryptNameIndex"));
         assert!(names.contains("DecryptNameNumber"));
+        let core = catalog.core.as_ref().expect("semantic catalog has Core");
+        let supporting = catalog
+            .core_supporting
+            .as_ref()
+            .expect("semantic catalog has Core supporting projections");
+        assert_eq!(
+            supporting.gnames_inner_storage.value,
+            core.gnames.value.inner_storage_rva.unwrap()
+        );
+        assert_eq!(
+            supporting.gobjects_array_storage.value,
+            core.gobjects.value.array_storage_rva
+        );
+        assert_eq!(
+            supporting.gobjects_count_storage.value,
+            core.gobjects.value.count_storage_rva
+        );
         let json = serde_json::to_vec_pretty(&catalog).unwrap();
         let json_text = String::from_utf8(json.clone()).unwrap();
         assert!(json_text.contains("\"0x30\""));
@@ -2396,6 +4074,8 @@ mod tests {
         assert!(json_text.contains("\"0x20000000\""));
         assert!(json_text.contains("\"source\": \"gobjects_reflection\""));
         assert!(json_text.contains("\"kind\": \"current_invocation_semantic\""));
+        assert!(json_text.contains("\"artifact_kind\": \"combined_selected_offset_catalog\""));
+        assert!(json_text.contains("\"core_supporting\""));
         assert!(!json_text.contains("reviewed_build_pinned"));
         assert!(!json_text.contains("\"component_offsets\": [\n          48"));
         assert!(
@@ -2413,6 +4093,14 @@ mod tests {
         let decoded: SelectedOffsetCatalog = serde_json::from_slice(&json).unwrap();
         assert_eq!(decoded, catalog);
         let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
+        for symbol in CORE_ITEMS {
+            assert!(
+                rust.contains(&format!("pub const {symbol}:")),
+                "missing {symbol} from combined Rust"
+            );
+        }
+        assert!(rust.contains("inner_resume_operation: 2"));
+        assert!(rust.contains("slot_identity: None"));
         assert!(rust.contains("pub const ACTOR_CONTAINER: u64"));
         assert!(rust.contains("pub const ACTOR_LIST_RECIPE: TargetRecipe"));
         assert!(rust.contains("pub fn DecryptNameIndex(raw: u32) -> u32"));
@@ -2420,8 +4108,169 @@ mod tests {
         assert!(rust.contains("// [Name Decoders]"));
         assert!(rust.contains("// Bootstrap semantic discovery: UObjectLayout Index decoder"));
         assert!(rust.contains("// GObjects reflection: Engine::World::CurrentLevel"));
+        let runtime_sdk =
+            String::from_utf8(render_runtime_sdk(&snapshot, &catalog).unwrap()).unwrap();
+        assert!(runtime_sdk.contains("struct ActorArrayHeader final"));
+        assert!(runtime_sdk.contains("struct NativeActorContainerPrefix final"));
+        assert!(runtime_sdk.contains("NativeActorContainerStorageOffset = 0x80"));
+        assert!(runtime_sdk.contains("ActorArrayFieldOffset = 0x20"));
+        assert!(runtime_sdk.contains("PointerRecipe DataPointer = PointerRecipe::Raw"));
+        assert!(runtime_sdk.contains("PointerRecipe ElementPointer = PointerRecipe::Raw"));
+        assert!(runtime_sdk.contains("offsetof(ActorArrayHeader, DataStorage) == 0x0"));
+        assert!(runtime_sdk.contains("offsetof(ActorArrayHeader, Count) == 0x8"));
+        assert!(runtime_sdk.contains("offsetof(ActorArrayHeader, Capacity) == 0xC"));
+        compile_cpp_header(&runtime_sdk);
+        compile_rust_catalog(&rust);
+    }
+
+    #[test]
+    fn actor_list_publication_preserves_each_pointer_recipe_independently() {
+        let (mut snapshot, manifest) = fixture();
+        let actor_record = snapshot
+            .runtime_discoveries
+            .iter_mut()
+            .find(|record| record.id == RuntimeOffsetId::ActorsArray)
+            .unwrap();
+        let path = actor_record.path.as_mut().unwrap();
+        assert_eq!(path.edges.len(), 3);
+        path.edges[0].pointer_recipe = RuntimePointerRecipe::Raw;
+        path.edges[1].pointer_recipe = RuntimePointerRecipe::CurrentInvocationXe;
+        path.edges[2].pointer_recipe = RuntimePointerRecipe::CurrentInvocationXe;
+        let array = path.array.as_mut().unwrap();
+        array.data_recipe = RuntimePointerRecipe::CurrentInvocationXe;
+        array.element_recipe = RuntimePointerRecipe::Raw;
+        eagerize_capture(&mut snapshot);
+        snapshot.verify().unwrap();
+
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let actor_path = catalog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SelectedCatalogItem::Recipe {
+                    target: RuntimeDiscoveryTargetId::ActorList,
+                    recipe: PublishedTargetRecipe::ActorList { path },
+                    ..
+                } => Some(path),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            actor_path
+                .edges
+                .iter()
+                .map(|edge| edge.pointer_recipe)
+                .collect::<Vec<_>>(),
+            [
+                RuntimePointerRecipe::Raw,
+                RuntimePointerRecipe::CurrentInvocationXe,
+                RuntimePointerRecipe::CurrentInvocationXe,
+            ]
+        );
+        assert_eq!(
+            actor_path.array.as_ref().unwrap().data_recipe,
+            RuntimePointerRecipe::CurrentInvocationXe
+        );
+        assert_eq!(
+            actor_path.array.as_ref().unwrap().element_recipe,
+            RuntimePointerRecipe::Raw
+        );
+
+        let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
+        assert!(rust.contains(
+            "PathRole::World, destination: PathRole::Level, location: PathLocation::MemberOffset(0x30), pointer: PointerRecipe::Raw"
+        ));
+        assert!(rust.contains(
+            "PathRole::Level, destination: PathRole::NativeActorContainer, location: PathLocation::MemberOffset(0x80), pointer: PointerRecipe::Xe"
+        ));
+        assert!(rust.contains("data_pointer: PointerRecipe::Xe"));
+        assert!(rust.contains("element_pointer: PointerRecipe::Raw"));
+
+        let header = String::from_utf8(render_runtime_sdk(&snapshot, &catalog).unwrap()).unwrap();
+        assert!(header.contains(
+            "PathRole::World, PathRole::Level, LocationKind::MemberOffset, 0x30, PointerRecipe::Raw, Transition::UObject"
+        ));
+        assert!(header.contains("NativeActorContainerPointer = PointerRecipe::Xe"));
+        assert!(header.contains("DataPointer = PointerRecipe::Xe"));
+        assert!(header.contains("ElementPointer = PointerRecipe::Raw"));
+    }
+
+    #[test]
+    fn complete_external_consumer_coverage_publishes_accepted_items_and_typed_omissions() {
+        let (snapshot, manifest) = external_coverage_fixture();
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        let coverage = catalog
+            .external_consumer_coverage
+            .as_ref()
+            .expect("coverage intent is retained in provenance");
+        assert_eq!(coverage.entries.len(), 44);
+        assert_eq!(
+            catalog
+                .items
+                .iter()
+                .filter(|item| matches!(
+                    item,
+                    SelectedCatalogItem::Recipe {
+                        target: RuntimeDiscoveryTargetId::ActorList,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        let root_dependencies = catalog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SelectedCatalogItem::Recipe {
+                    target: RuntimeDiscoveryTargetId::RootComponent,
+                    dependencies,
+                    ..
+                } => Some(dependencies.as_slice()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(root_dependencies, [RuntimeDiscoveryTargetId::ActorList]);
+        assert_eq!(
+            catalog
+                .items
+                .iter()
+                .filter(|item| matches!(
+                    item,
+                    SelectedCatalogItem::Recipe {
+                        target: RuntimeDiscoveryTargetId::PlayerController,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            catalog.items.iter().find(|item| item.name() == "OBJECT_ID"),
+            Some(SelectedCatalogItem::Projection {
+                value: HexU32(0x10),
+                source: SelectedProjectionSource::UObjectNameIndex { .. },
+                ..
+            })
+        ));
+        assert!(
+            !catalog
+                .items
+                .iter()
+                .any(|item| item.name() == "LOCAL_PLAYER")
+        );
+        for name in ["GAME_INSTANCE", "LOCAL_PLAYERS", "PLAYER_CONTROLLER"] {
+            assert!(matches!(
+                catalog.items.iter().find(|item| item.name() == name),
+                Some(SelectedCatalogItem::Alias {
+                    authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
+                    ..
+                })
+            ));
+        }
+
         let root = std::env::temp_dir().join(format!(
-            "selected_catalog_compile_{}_{}",
+            "external-consumer-coverage-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2429,20 +4278,101 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let source = root.join("selected.rs");
-        std::fs::write(&source, rust).unwrap();
-        let status = std::process::Command::new("rustc")
-            .arg("--crate-type")
-            .arg("lib")
-            .arg("--edition")
-            .arg("2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(root.join("selected.rlib"))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let rust_path = root.join("selected-offsets.rs");
+        let (provenance_path, report_path) =
+            generate_artifacts(&snapshot, &manifest, &rust_path).unwrap();
+        assert_eq!(load_provenance(&provenance_path).unwrap(), catalog);
+        let report = load_discovery_report(&report_path).unwrap();
+        let coverage_report = report
+            .external_consumer_coverage
+            .expect("Discovery Report contains External Consumer Coverage");
+        assert_eq!(coverage_report.entries.len(), 44);
+        assert_eq!(
+            coverage_report
+                .entries
+                .iter()
+                .map(|entry| entry.external_name.as_str())
+                .collect::<Vec<_>>(),
+            coverage
+                .entries
+                .iter()
+                .map(|entry| entry.external_name.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            coverage_report
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry.outcome,
+                    ExternalConsumerCoverageOutcome::Unresolved { .. }
+                ))
+                .count(),
+            5
+        );
+        assert!(
+            coverage_report
+                .entries
+                .iter()
+                .all(|entry| match &entry.outcome {
+                    ExternalConsumerCoverageOutcome::Accepted { emitted_items } => {
+                        !emitted_items.is_empty()
+                    }
+                    ExternalConsumerCoverageOutcome::Unresolved {
+                        discovery_status,
+                        diagnostic,
+                        ..
+                    } => *discovery_status != DiscoveryStatus::Unique && !diagnostic.is_empty(),
+                })
+        );
+        let header = std::fs::read_to_string(runtime_sdk_path_for(&rust_path)).unwrap();
+        compile_cpp_header(&header);
+        assert!(header.contains("static_assert(sizeof(ActorArrayHeader) == 0x10)"));
+        assert!(header.contains("offsetof(ActorArrayHeader, DataStorage) == 0x0"));
+        assert!(header.contains("offsetof(ActorArrayHeader, Count) == 0x8"));
+        assert!(header.contains("offsetof(ActorArrayHeader, Capacity) == 0xC"));
+        let rust = std::fs::read_to_string(&rust_path).unwrap();
+        compile_rust_catalog(&rust);
+        assert!(rust.contains("pub const OBJECT_ID: u32 = 0x10"));
+        assert_eq!(rust.matches("pub const ACTOR_LIST_RECIPE:").count(), 1);
+        assert_eq!(rust.matches("RuntimeDiscovery::ActorsArray").count(), 1);
+        for unresolved in [
+            "BONE_ARRAY",
+            "COMPONENT_TO_WORLD",
+            "ACTOR_ROOT_COMPONENT_POSITION",
+            "COMPONENT_VELOCITY",
+            "TRAJECTORY_GRAVITY_Z",
+        ] {
+            assert!(
+                !rust.contains(&format!("pub const {unresolved}:")),
+                "unresolved coverage entry {unresolved} must not receive a Rust placeholder"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn runtime_sdk_rejects_build_or_capture_mismatches() {
+        let (snapshot, manifest) = fixture();
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+
+        let mut wrong_capture = snapshot.clone();
+        wrong_capture.provenance.capture_id = CaptureId::new("other-capture").unwrap();
+        assert!(
+            render_runtime_sdk(&wrong_capture, &catalog)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match selected catalog provenance")
+        );
+
+        let mut wrong_build = snapshot;
+        wrong_build.provenance.build.module.timestamp ^= 1;
+        assert!(
+            render_runtime_sdk(&wrong_build, &catalog)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match selected catalog provenance")
+        );
     }
 
     #[test]
@@ -2461,6 +4391,7 @@ mod tests {
                 name,
                 target: RuntimeDiscoveryTargetId::ActorGcList,
                 recipe: PublishedTargetRecipe::ActorGcList { .. },
+                ..
             } if name == "ACTOR_GC_LIST_RECIPE"
         )));
 
@@ -2512,6 +4443,21 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let rust_path = root.join("selected.rs");
         generate_artifacts(&snapshot, &manifest, &rust_path).unwrap();
+        let report = load_discovery_report(&report_path_for(&rust_path)).unwrap();
+        assert!(report.core_complete);
+        assert_eq!(report.core_detectors.len(), 4);
+        assert_eq!(
+            report.capture_request,
+            RuntimeDiscoveryRequest::all_supported()
+        );
+        assert_eq!(
+            report.publication_selection,
+            manifest.runtime_request().unwrap()
+        );
+        assert_eq!(
+            report.target_outcomes.len(),
+            RuntimeDiscoveryTargetId::ALL.len()
+        );
         assert_eq!(
             std::fs::read(runtime_sdk_path_for(&rust_path)).unwrap(),
             header.as_bytes()
@@ -2596,7 +4542,10 @@ mod tests {
             assert!(!provenance_json.contains(forbidden), "{provenance_json}");
         }
         let report = load_discovery_report(&report_path).unwrap();
-        assert!(report.request.is_empty());
+        assert!(!report.core_complete);
+        assert!(report.core_detectors.is_empty());
+        assert!(report.capture_request.is_empty());
+        assert!(report.publication_selection.is_empty());
         assert!(report.target_outcomes.is_empty());
         let rust = std::fs::read_to_string(&rust_path).unwrap();
         assert!(rust.contains("pub const WORLD_LEVEL: u64 = 0x30;"));
@@ -2782,23 +4731,7 @@ mod tests {
             accepted: 0,
         };
         actor.path = None;
-        snapshot.runtime_target_outcomes[0] = RuntimeTargetOutcomeRecord {
-            target: RuntimeDiscoveryTargetId::ActorList,
-            outcome: DiscoveryOutcome::Missing {
-                diagnostic: "no actor population".into(),
-            },
-            build: snapshot.provenance.build.clone(),
-            capture_id: snapshot.provenance.capture_id.clone(),
-            accounting: CandidateAccounting {
-                examined: 1,
-                viable: 0,
-                accepted: 0,
-            },
-            anchors: vec![],
-            validations: vec![],
-            dependencies: vec![],
-            blocked_by: vec![],
-        };
+        eagerize_capture(&mut snapshot);
         let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
         let names = catalog
             .items
@@ -2977,6 +4910,7 @@ mod tests {
         manifest.runtime_targets = request.selected_targets.clone();
         complete_layout(&mut manifest);
         snapshot.populate_test_declaration_relationships();
+        eagerize_capture(&mut snapshot);
         let without_compat = resolve_catalog(&snapshot, &manifest).unwrap();
         assert!(
             without_compat
@@ -2992,7 +4926,6 @@ mod tests {
         );
 
         manifest.compatibility.local_player_alias = true;
-        snapshot.runtime_request = manifest.runtime_request().unwrap();
         complete_layout(&mut manifest);
         let with_compat = resolve_catalog(&snapshot, &manifest).unwrap();
         let aliases = with_compat
@@ -3110,6 +5043,7 @@ mod tests {
         complete_layout(&mut manifest);
 
         snapshot.populate_test_declaration_relationships();
+        eagerize_capture(&mut snapshot);
         let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
         let aliases = catalog
             .items
@@ -3266,6 +5200,7 @@ mod tests {
         complete_layout(&mut manifest);
 
         snapshot.populate_test_declaration_relationships();
+        eagerize_capture(&mut snapshot);
         let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
         let actor_alias = catalog
             .items
@@ -3276,7 +5211,7 @@ mod tests {
             actor_alias,
             SelectedCatalogItem::Alias {
                 authority: SelectedAliasAuthority::RuntimeOffsetAlias {
-                    target: RuntimeDiscoveryTargetId::RootComponent,
+                    target: RuntimeDiscoveryTargetId::ActorList,
                     ..
                 },
                 ..
@@ -3294,7 +5229,26 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(recipe_paths(root_recipe).len(), 2);
+        assert_eq!(recipe_paths(root_recipe).len(), 1);
+        assert!(matches!(
+            root_recipe,
+            PublishedTargetRecipe::RootComponent { .. }
+        ));
+        let actor_recipes = catalog
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    SelectedCatalogItem::Recipe {
+                        target: RuntimeDiscoveryTargetId::ActorList,
+                        recipe: PublishedTargetRecipe::ActorList { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(actor_recipes, 1);
         assert!(
             catalog
                 .items
@@ -3347,6 +5301,44 @@ mod tests {
         assert!(generate_artifacts(&snapshot, &manifest, &rust_path).is_err());
         assert_eq!(std::fs::read(&rust_path).unwrap(), b"old selected rust\n");
         assert!(provenance_path.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selected_bundle_preserves_every_prior_artifact_when_rust_promotion_fails() {
+        let (snapshot, manifest) = fixture();
+        let root = std::env::temp_dir().join(format!(
+            "selected_rust_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rust_path = root.join("selected.rs");
+        let provenance_path = provenance_path_for(&rust_path);
+        let report_path = report_path_for(&rust_path);
+        let runtime_sdk_path = runtime_sdk_path_for(&rust_path);
+        std::fs::create_dir_all(&rust_path).unwrap();
+        std::fs::write(&provenance_path, b"old selected provenance\n").unwrap();
+        std::fs::write(&report_path, b"old selected report\n").unwrap();
+        std::fs::write(&runtime_sdk_path, b"old runtime SDK\n").unwrap();
+
+        assert!(generate_artifacts(&snapshot, &manifest, &rust_path).is_err());
+        assert!(rust_path.is_dir());
+        assert_eq!(
+            std::fs::read(&provenance_path).unwrap(),
+            b"old selected provenance\n"
+        );
+        assert_eq!(
+            std::fs::read(&report_path).unwrap(),
+            b"old selected report\n"
+        );
+        assert_eq!(
+            std::fs::read(&runtime_sdk_path).unwrap(),
+            b"old runtime SDK\n"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

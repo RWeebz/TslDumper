@@ -1,0 +1,78 @@
+# TslGame version-sensitive surfaces
+
+Use this map to inventory a whole-build refresh. Treat `docs/CONTEXT.md` and its
+ADRs as normative when a path or category changes.
+
+## Authority routing
+
+| Surface | Primary files | Refresh concern |
+| --- | --- | --- |
+| CLI route separation | `src/main.rs` | Default pinned route and explicit semantic route must not rescue one another. |
+| Build-pinned definition | `src/pinned_sdk.rs` | Complete PE/code identity, three locators, extraction programs, layouts, transforms, flags, and sanity checks. |
+| Semantic Pattern Catalog | `pattern-catalog.yaml`, `src/pattern_catalog.rs` | AOBs enumerate typed candidates; closed decoders and live semantics establish authority. |
+| Live capture orchestration | `src/live_capture.rs` | Catalog-only bootstrap entry points, retained walks, transactional publication. |
+| Runtime publication | `src/runtime_publication.rs` | Evidence completeness, provenance, and no partial publication. |
+
+## Pattern families
+
+| Family | Catalog target | Owning validation surfaces |
+| --- | --- | --- |
+| XeDecrypt | `xe_decrypt` | `src/pattern_catalog.rs`, `src/bootstrap_discovery.rs`, decrypt routine handling |
+| GNames | `g_names` | `src/bootstrap_discovery.rs`, `src/names.rs` |
+| GObjects | `g_objects` | `src/bootstrap_discovery.rs`, object walk/snapshot code |
+| UObjectLayout | `u_object_layout` | `src/bootstrap_discovery.rs`, `src/engine.rs` historical oracles |
+| ReflectionLayout | `reflection_layout` | `src/reflection_layout.rs`, reflection replay fixtures |
+| GWorld | `g_world` | `src/gworld.rs`, ownership/runtime traversal |
+
+Read and follow `.agents/skills/refresh-pattern-catalog/SKILL.md` plus its family
+checklist for each family. The root catalog currently has multiple entries for
+some families; inventory entries rather than assuming the old count remains
+correct.
+
+## Non-AOB discovery envelopes
+
+Audit these as admissibility rules, not as accepted numeric results:
+
+- `src/bootstrap_discovery.rs`: Xe routine bounds, GNames root/count/chunk
+  geometry, GObjects count proximity, FUObjectItem stride, early UObject window,
+  and catalog instruction windows.
+- `src/reflection_layout.rs`: member/search windows, SetupOffset grammar,
+  property/function flags, and program-step limits.
+- `src/names.rs`: name-entry header/payload geometry and chunk pointer slots.
+- `src/runtime_offsets.rs`: aggregate sizes, SDK-gap/tail windows, pointer recipe
+  families, TArray geometry, sample limits, and ownership/member role specs.
+- `src/live_capture.rs`: exact semantic member roles and capture-stage closure.
+- `src/capture_profile.rs`: registry counts, payload/read bounds, link depth,
+  batching, and sampling policy.
+
+When a new build falls outside one envelope, require evidence for the new ABI
+shape and tests that reject neighboring false shapes.
+
+## Presentation and consumer intent
+
+- `canonical-name-catalog.toml` and `src/canonical_names.rs`: exact build scopes
+  and structural fingerprints. These may contain numeric predicates but cannot
+  influence discovery.
+- `offset-selections.toml`: exact/hashed declaration selectors, runtime targets,
+  compatibility, aliases, and selected layout. It must not store resolved
+  numeric offsets.
+- `src/sdk_dump.rs`: Unreal property-class to emitted C++ vocabulary. Revalidate
+  when the reflection ABI or property classes change.
+
+## Duplicates, fixtures, and historical oracles
+
+Compare rather than blindly synchronize:
+
+- Root `pattern-catalog.yaml` versus research-init seeds and catalog test
+  constants in `src/pattern_catalog.rs`.
+- Pinned AOB constants in `src/pinned_sdk.rs` versus semantically related catalog
+  entries. Differences may be intentional because their authority contracts
+  differ; document them.
+- Legacy constants in `src/bootstrap.rs`, `src/bootstrap_discovery.rs`, and
+  `src/engine.rs`. Confirm production does not begin consuming them.
+- `tests/fixtures/pinned_sdk/` and `tests/fixtures/reflection_layout/`.
+- Build-scoped notes under `docs/research/` and external reference artifacts.
+
+Known RVAs, old offsets, generated dumps, and historical fixtures may validate a
+new result after independent discovery. They must never generate, rank, or break
+a tie between production candidates.

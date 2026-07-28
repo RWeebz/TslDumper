@@ -99,6 +99,27 @@ impl RuntimeDiscoveryTargetId {
             Self::RootComponent => &[RuntimeOffsetId::ActorsArray, RuntimeOffsetId::RootComponent],
         }
     }
+
+    /// Discoveries owned by this target after its target-level prerequisites
+    /// have been published separately. This keeps dependency closure from
+    /// duplicating complete prerequisite recipes inside every consumer target.
+    pub fn own_discoveries(self) -> &'static [RuntimeOffsetId] {
+        match self {
+            Self::ActorList => &[RuntimeOffsetId::ActorsArray],
+            Self::ActorGcList => &[RuntimeOffsetId::ActorsForGc],
+            Self::PlayerController => &[
+                RuntimeOffsetId::GameInstance,
+                RuntimeOffsetId::LocalPlayers,
+                RuntimeOffsetId::PlayerController,
+            ],
+            Self::LocalPawn => &[
+                RuntimeOffsetId::AcknowledgedPawn,
+                RuntimeOffsetId::ControllerPawn,
+            ],
+            Self::CameraManager => &[RuntimeOffsetId::PlayerCameraManager],
+            Self::RootComponent => &[RuntimeOffsetId::RootComponent],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,12 +167,20 @@ impl RuntimeDiscoveryRequest {
         .expect("the closed target graph is acyclic")
     }
 
+    /// The eager semantic-capture plan. Publication selection is detached and
+    /// may choose any subset of these already-attempted target outcomes.
+    pub fn all_supported() -> Self {
+        Self::compile(
+            RuntimeDiscoveryTargetId::ALL.into_iter().collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .expect("the closed target graph is acyclic")
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         let normalized = Self::compile(self.selected_targets.clone(), self.compatibility)?;
         if &normalized != self {
-            anyhow::bail!(
-                "Runtime Discovery Request is not dependency-closed or canonically ordered"
-            );
+            anyhow::bail!("runtime target request is not dependency-closed or canonically ordered");
         }
         Ok(())
     }

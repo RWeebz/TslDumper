@@ -280,8 +280,8 @@ mod tests {
         );
         assert!(!destination.join("offsets.rs").exists());
 
-        // Runtime reattachment writes the enriched index back into staging
-        // after the base SDK index has been promoted.
+        // Same-attachment eager runtime capture writes the enriched index back
+        // into staging after the durable base SDK index has been promoted.
         std::fs::write(stage.join("sdk-index.json"), "new").unwrap();
         promote_runtime_complete(&stage, &destination).unwrap();
         for relative in [

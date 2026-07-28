@@ -1,19 +1,29 @@
-use crate::canonical_names::{CanonicalDisplayProjection, CanonicalIdentity};
+use crate::canonical_names::CanonicalDisplayProjection;
+#[cfg(test)]
+use crate::canonical_names::CanonicalIdentity;
 use crate::offset_generator::{
     ReflectionSelection, ReflectionSelector, SelectionManifest, SelectionResolution,
     classify_manifest, save_manifest, suggested_alias, validate_alias,
 };
 use crate::runtime_selection::{RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId};
+use crate::sdk_browser::{
+    BrowserActivation, BrowserIdentity, BrowserRow as ProjectedBrowserRow,
+    BrowserRowKind as ProjectedBrowserRowKind, BrowserSort, DeclarationKind, KindScope,
+    SdkDeclarationBrowser,
+};
 use crate::sdk_snapshot::{
-    AggregateIdentity, BoundaryKind, SdkCapabilities, SdkDeclarationIdentity,
-    SdkDeclarationRelationship, SdkDeclarationRelationshipKind, SdkDeclarationRelationshipOutcome,
-    SdkFunction, SdkFunctionIdentity, SdkSelector, SdkSnapshot,
+    AggregateIdentity, BoundaryKind, SdkCapabilities, SdkDeclarationRelationship,
+    SdkDeclarationRelationshipOutcome, SdkFunction, SdkSelector, SdkSnapshot,
+};
+#[cfg(test)]
+use crate::sdk_snapshot::{
+    SdkDeclarationIdentity, SdkDeclarationRelationshipKind, SdkFunctionIdentity,
 };
 use crate::selected_layout::{SelectedOffsetLayout, UNASSIGNED_GROUP};
 use anyhow::Context;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseEvent,
-    MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -24,24 +34,20 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use std::collections::BTreeSet;
 use std::io::Stdout;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Browser,
     Saved,
     Details,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BrowserSort {
-    Declaration,
-    Name,
-    Offset,
-    Type,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +64,52 @@ enum LayoutSort {
     Value,
     Source,
     Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveAction {
+    Only,
+    Generate,
+    Stop,
+    Publish,
+}
+
+impl SaveAction {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Only | Self::Stop => "Save",
+            Self::Generate => "Save and generate",
+            Self::Publish => "Save and publish",
+        }
+    }
+
+    fn total_steps(self) -> usize {
+        match self {
+            Self::Generate => 2,
+            Self::Only | Self::Stop | Self::Publish => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SaveProgress {
+    action: SaveAction,
+    completed_steps: usize,
+}
+
+impl SaveProgress {
+    fn stage(self) -> &'static str {
+        match (self.action, self.completed_steps) {
+            (action, completed) if completed == action.total_steps() => "Complete",
+            (_, 0) => "Saving manifest",
+            (SaveAction::Generate, 1) => "Generating artifacts",
+            _ => "Finalizing",
+        }
+    }
+
+    fn ratio(self) -> f64 {
+        self.completed_steps as f64 / self.action.total_steps() as f64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +131,7 @@ enum InputMode {
         rename: Option<usize>,
     },
     GroupPicker(GroupPickerState),
+    KindFilter(KindFilterState),
     LayoutGrab(LayoutGrabState),
 }
 
@@ -87,6 +140,12 @@ struct GroupPickerState {
     item: String,
     current_group: String,
     filter: String,
+    highlighted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KindFilterState {
+    draft: KindScope,
     highlighted: usize,
 }
 
@@ -120,6 +179,11 @@ pub struct BrowserRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserNode {
     Package(String),
+    PackagePath {
+        identity: BrowserIdentity,
+        label: String,
+        raw_packages: Vec<String>,
+    },
     Aggregate {
         identity: AggregateIdentity,
         cpp_name: String,
@@ -144,12 +208,118 @@ pub enum BrowserNode {
         ancestor_chain: Vec<AggregateIdentity>,
         override_relationship: SdkDeclarationRelationship,
     },
+    Enum {
+        identity: crate::sdk_snapshot::SdkEnumIdentity,
+        display_name: String,
+    },
+    EnumVariant {
+        enumeration: crate::sdk_snapshot::SdkEnumIdentity,
+        raw_name: String,
+        display_name: String,
+        value: i64,
+    },
+    SearchResult {
+        target: BrowserIdentity,
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserTreeRow {
     pub depth: u16,
     pub node: BrowserNode,
+}
+
+fn projected_browser_tree_row(row: ProjectedBrowserRow) -> BrowserTreeRow {
+    let node = match row.kind {
+        ProjectedBrowserRowKind::PackagePath { raw_packages } => BrowserNode::PackagePath {
+            identity: row.identity,
+            label: row.label,
+            raw_packages,
+        },
+        ProjectedBrowserRowKind::ExactPackage { raw_package } => BrowserNode::Package(raw_package),
+        ProjectedBrowserRowKind::Aggregate { identity } => BrowserNode::Aggregate {
+            identity,
+            cpp_name: row.label,
+        },
+        ProjectedBrowserRowKind::Enum { identity } => BrowserNode::Enum {
+            identity,
+            display_name: row.label,
+        },
+        ProjectedBrowserRowKind::Metaclass { owner, name } => {
+            BrowserNode::Metaclass { owner, name }
+        }
+        ProjectedBrowserRowKind::Relationship { relationship } => {
+            BrowserNode::Relationship(relationship)
+        }
+        ProjectedBrowserRowKind::DeclarationSection {
+            browsed,
+            owner,
+            inheritance_distance,
+            ancestor_chain,
+        } => BrowserNode::DeclarationSection {
+            browsed,
+            owner,
+            inheritance_distance,
+            ancestor_chain,
+        },
+        ProjectedBrowserRowKind::Property {
+            selector,
+            display_name,
+            cpp_type,
+            offset,
+            size,
+            boundary,
+            target,
+            inheritance_distance,
+            ancestor_chain,
+            ..
+        } => BrowserNode::Property(BrowserRow {
+            selector,
+            display_name,
+            cpp_type,
+            offset,
+            size,
+            boundary,
+            target,
+            inherited: inheritance_distance != 0,
+            inheritance_distance,
+            ancestor_chain,
+        }),
+        ProjectedBrowserRowKind::Function {
+            identity,
+            display_name,
+            function,
+            inheritance_distance,
+            ancestor_chain,
+            override_relationship,
+        } => BrowserNode::Function {
+            owner: identity.owner,
+            function,
+            display_name,
+            inheritance_distance,
+            ancestor_chain,
+            override_relationship,
+        },
+        ProjectedBrowserRowKind::EnumVariant {
+            enumeration,
+            raw_name,
+            value,
+        } => BrowserNode::EnumVariant {
+            enumeration,
+            raw_name,
+            display_name: row.label,
+            value,
+        },
+        ProjectedBrowserRowKind::SearchResult { target, .. } => BrowserNode::SearchResult {
+            target,
+            label: row.label,
+        },
+    };
+    BrowserTreeRow {
+        depth: row.depth,
+        node,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,12 +335,6 @@ enum LayoutRow {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct DeclarationSectionKey {
-    browsed: AggregateIdentity,
-    owner: AggregateIdentity,
-}
-
 impl LayoutRow {
     fn anchor(&self) -> LayoutSelectionAnchor {
         match self {
@@ -180,40 +344,20 @@ impl LayoutRow {
     }
 }
 
-impl BrowserRow {
-    fn searchable(&self) -> String {
-        let chain = self
-            .ancestor_chain
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        format!(
-            "{package} package:{package} {kind} {owner} owner:{owner} {display} canonical:{display} {property} property:{property} raw:{property} {cpp_type} type:{cpp_type} 0x{offset:X} offset:0x{offset:X} {offset} ancestor:{chain}",
-            package = self.selector.package,
-            kind = self.selector.owner_kind,
-            owner = self.selector.owner,
-            display = self.display_name,
-            property = self.selector.property,
-            cpp_type = self.cpp_type,
-            offset = self.offset,
-        )
-        .to_ascii_lowercase()
-    }
-}
-
 pub struct TuiState {
-    index: SdkSnapshot,
-    presentation: CanonicalDisplayProjection,
+    index: Arc<SdkSnapshot>,
+    presentation: Arc<CanonicalDisplayProjection>,
+    browser: SdkDeclarationBrowser,
     capabilities: SdkCapabilities,
     pub manifest: SelectionManifest,
     pub resolutions: Vec<SelectionResolution>,
     pub browser_rows: Vec<BrowserTreeRow>,
     filtered_rows: Vec<usize>,
+    browser_row_count: usize,
     search: String,
+    search_pending_since: Option<Instant>,
     expanded_packages: BTreeSet<String>,
     expanded_aggregates: BTreeSet<AggregateIdentity>,
-    collapsed_declaration_sections: BTreeSet<DeclarationSectionKey>,
     collapsed_layout_groups: BTreeSet<String>,
     current_owner: Option<AggregateIdentity>,
     relationship_focus: Option<AggregateIdentity>,
@@ -225,6 +369,9 @@ pub struct TuiState {
     browser_top: usize,
     saved_top: usize,
     details_scroll: u16,
+    browser_horizontal_scroll: u16,
+    saved_horizontal_scroll: u16,
+    details_horizontal_scroll: u16,
     browser_capacity: usize,
     saved_capacity: usize,
     details_capacity: usize,
@@ -236,6 +383,8 @@ pub struct TuiState {
     layout_sort: LayoutSort,
     active_pane: Pane,
     input_mode: InputMode,
+    vim_g_pending: bool,
+    save_progress: Option<SaveProgress>,
     pub dirty: bool,
     pub quit_confirmation: bool,
     pub message: String,
@@ -249,7 +398,7 @@ pub struct TuiState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeSelectionAction {
     SaveOnly(RuntimeDiscoveryRequest),
-    SaveAndContinue(RuntimeDiscoveryRequest),
+    SaveAndPublish(RuntimeDiscoveryRequest),
 }
 
 impl TuiState {
@@ -275,6 +424,24 @@ impl TuiState {
         manifest_path: PathBuf,
         output_path: PathBuf,
     ) -> Self {
+        Self::new_with_presentation_and_scope(
+            index,
+            presentation,
+            KindScope::all(),
+            manifest,
+            manifest_path,
+            output_path,
+        )
+    }
+
+    pub fn new_with_presentation_and_scope(
+        index: SdkSnapshot,
+        presentation: CanonicalDisplayProjection,
+        kind_scope: KindScope,
+        manifest: SelectionManifest,
+        manifest_path: PathBuf,
+        output_path: PathBuf,
+    ) -> Self {
         let capabilities = index.capabilities();
         let resolutions = classify_manifest(&index, &manifest);
         let layout_selection = manifest
@@ -282,18 +449,24 @@ impl TuiState {
             .groups
             .first()
             .map(|group| LayoutSelectionAnchor::Group(group.name.clone()));
+        let index = Arc::new(index);
+        let presentation = Arc::new(presentation);
+        let mut browser = SdkDeclarationBrowser::new(index.clone(), presentation.clone());
+        browser.set_kind_scope(kind_scope);
         let mut state = Self {
             index,
             presentation,
+            browser,
             capabilities,
             manifest,
             resolutions,
             browser_rows: Vec::new(),
             filtered_rows: Vec::new(),
+            browser_row_count: 0,
             search: String::new(),
+            search_pending_since: None,
             expanded_packages: BTreeSet::new(),
             expanded_aggregates: BTreeSet::new(),
-            collapsed_declaration_sections: BTreeSet::new(),
             collapsed_layout_groups: BTreeSet::new(),
             current_owner: None,
             relationship_focus: None,
@@ -305,7 +478,10 @@ impl TuiState {
             browser_top: 0,
             saved_top: 0,
             details_scroll: 0,
-            browser_capacity: 1,
+            browser_horizontal_scroll: 0,
+            saved_horizontal_scroll: 0,
+            details_horizontal_scroll: 0,
+            browser_capacity: 64,
             saved_capacity: 1,
             details_capacity: 1,
             browser_area: Rect::default(),
@@ -316,6 +492,8 @@ impl TuiState {
             layout_sort: LayoutSort::Layout,
             active_pane: Pane::Browser,
             input_mode: InputMode::Normal,
+            vim_g_pending: false,
+            save_progress: None,
             dirty: false,
             quit_confirmation: false,
             message: String::new(),
@@ -354,18 +532,25 @@ impl TuiState {
     }
 
     pub fn selected_browser_row(&self) -> Option<&BrowserRow> {
-        self.filtered_rows
-            .get(self.browser_selection)
-            .and_then(|index| self.browser_rows.get(*index))
+        self.selected_browser_tree_row()
             .and_then(|row| match &row.node {
                 BrowserNode::Property(property) => Some(property),
                 BrowserNode::Package(_)
+                | BrowserNode::PackagePath { .. }
                 | BrowserNode::Aggregate { .. }
                 | BrowserNode::Metaclass { .. }
                 | BrowserNode::Relationship(_)
                 | BrowserNode::DeclarationSection { .. }
-                | BrowserNode::Function { .. } => None,
+                | BrowserNode::Function { .. }
+                | BrowserNode::Enum { .. }
+                | BrowserNode::EnumVariant { .. }
+                | BrowserNode::SearchResult { .. } => None,
             })
+    }
+
+    fn selected_browser_tree_row(&self) -> Option<&BrowserTreeRow> {
+        let local_index = self.browser_selection.checked_sub(self.browser_top)?;
+        self.browser_rows.get(local_index)
     }
 
     fn active_path(&self) -> Option<Vec<SdkSelector>> {
@@ -375,209 +560,63 @@ impl TuiState {
     }
 
     fn rebuild_browser(&mut self) {
-        self.browser_rows.clear();
-        let identities = if let Some(identity) = self
+        if !self.browser.owns_snapshot(&self.index) {
+            let scope = self.browser.kind_scope().clone();
+            self.browser =
+                SdkDeclarationBrowser::new(self.index.clone(), self.presentation.clone());
+            self.browser.set_kind_scope(scope);
+        }
+        self.browser.set_search(self.search.clone());
+        self.browser.set_sort(self.browser_sort);
+        let selected = self.browser.selected_identity().cloned();
+        for package in self.expanded_packages.clone() {
+            self.browser
+                .reveal_identity(&BrowserIdentity::ExactPackage(package));
+        }
+        for identity in self.expanded_aggregates.clone() {
+            self.browser
+                .reveal_identity(&BrowserIdentity::Aggregate(identity));
+        }
+        if let Some(identity) = self
             .current_owner
             .as_ref()
             .or(self.relationship_focus.as_ref())
         {
-            vec![identity.clone()]
-        } else {
-            self.index
-                .aggregates()
-                .map(|aggregate| aggregate.identity())
-                .collect()
-        };
-        let mut by_package = std::collections::BTreeMap::<
-            String,
-            Vec<(AggregateIdentity, String, Vec<BrowserTreeRow>)>,
-        >::new();
-        for identity in identities {
-            let Some(aggregate) = self.index.aggregate(&identity) else {
-                continue;
-            };
-            let aggregate_source = SdkDeclarationIdentity::Aggregate(identity.clone());
-            let mut children = vec![BrowserTreeRow {
-                depth: 2,
-                node: BrowserNode::Metaclass {
-                    owner: identity.clone(),
-                    name: aggregate.metaclass.clone(),
-                },
-            }];
-            children.extend(
-                self.index
-                    .declaration_relationships
-                    .iter()
-                    .filter(|relationship| {
-                        relationship.source == aggregate_source
-                            && matches!(
-                                relationship.kind,
-                                SdkDeclarationRelationshipKind::Extends
-                                    | SdkDeclarationRelationshipKind::Implements
-                            )
-                    })
-                    .cloned()
-                    .map(|relationship| BrowserTreeRow {
-                        depth: 2,
-                        node: BrowserNode::Relationship(relationship),
-                    }),
-            );
-            for section in self.index.declaration_sections(&identity) {
-                let owner = section.aggregate.identity();
-                let section_key = DeclarationSectionKey {
-                    browsed: identity.clone(),
-                    owner: owner.clone(),
-                };
-                children.push(BrowserTreeRow {
-                    depth: 2,
-                    node: BrowserNode::DeclarationSection {
-                        browsed: identity.clone(),
-                        owner: owner.clone(),
-                        inheritance_distance: section.inheritance_distance,
-                        ancestor_chain: section.ancestor_chain.clone(),
-                    },
-                });
-                if self.search.is_empty()
-                    && self.collapsed_declaration_sections.contains(&section_key)
-                {
-                    continue;
-                }
-                let mut declarations = section
-                    .aggregate
-                    .properties
-                    .iter()
-                    .map(|property| {
-                        let canonical_identity = CanonicalIdentity::Property {
-                            owner: owner.clone(),
-                            raw_name: property.name.clone(),
-                            offset: property.offset,
-                        };
-                        BrowserNode::Property(BrowserRow {
-                            selector: SdkSelector {
-                                package: section.aggregate.package.clone(),
-                                owner_kind: section.aggregate.kind,
-                                owner: section.aggregate.name.clone(),
-                                property: property.name.clone(),
-                            },
-                            display_name: self
-                                .presentation
-                                .display(&canonical_identity)
-                                .unwrap_or(&property.name)
-                                .to_owned(),
-                            cpp_type: property.cpp_type.clone(),
-                            offset: property.offset,
-                            size: property.size,
-                            boundary: property.normalized_type.boundary,
-                            target: property.normalized_type.target.clone(),
-                            inherited: section.inheritance_distance > 0,
-                            inheritance_distance: section.inheritance_distance,
-                            ancestor_chain: section.ancestor_chain.clone(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                declarations.extend(section.aggregate.functions.iter().map(|function| {
-                    let function_identity = SdkFunctionIdentity {
-                        owner: owner.clone(),
-                        name: function.name.clone(),
-                    };
-                    let function_source =
-                        SdkDeclarationIdentity::Function(function_identity.clone());
-                    let override_relationship = self
-                        .index
-                        .relationships(&function_source, SdkDeclarationRelationshipKind::Overrides)
-                        .into_iter()
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            SdkDeclarationRelationship::missing(
-                                SdkDeclarationRelationshipKind::Overrides,
-                                function_source,
-                                "SDK index has no exact function override evidence",
-                            )
-                        });
-                    BrowserNode::Function {
-                        owner: owner.clone(),
-                        function: function.clone(),
-                        display_name: self
-                            .presentation
-                            .display(&CanonicalIdentity::Function {
-                                identity: function_identity,
-                            })
-                            .unwrap_or(&function.name)
-                            .to_owned(),
-                        inheritance_distance: section.inheritance_distance,
-                        ancestor_chain: section.ancestor_chain.clone(),
-                        override_relationship,
-                    }
-                }));
-                sort_browser_declarations(&mut declarations, self.browser_sort);
-                children.extend(
-                    declarations
-                        .into_iter()
-                        .map(|node| BrowserTreeRow { depth: 3, node }),
-                );
-            }
-            let aggregate_display = self
-                .presentation
-                .display(&CanonicalIdentity::Aggregate {
-                    identity: identity.clone(),
-                })
-                .unwrap_or(&aggregate.cpp_name)
-                .to_owned();
-            if !browser_aggregate_matches(
-                &identity,
-                &aggregate_display,
-                &aggregate.metaclass,
-                &children,
-                &self.search,
-            ) {
-                continue;
-            }
-            by_package
-                .entry(identity.package.clone())
-                .or_default()
-                .push((identity, aggregate_display, children));
+            self.browser
+                .reveal_identity(&BrowserIdentity::Aggregate(identity.clone()));
         }
-        for (package, mut aggregates) in by_package {
-            aggregates
-                .sort_by(|left, right| (&left.1, &left.0.owner).cmp(&(&right.1, &right.0.owner)));
-            self.browser_rows.push(BrowserTreeRow {
-                depth: 0,
-                node: BrowserNode::Package(package.clone()),
-            });
-            let package_expanded = !self.search.is_empty()
-                || self.current_owner.is_some()
-                || self.relationship_focus.is_some()
-                || self.expanded_packages.contains(&package);
-            if !package_expanded {
-                continue;
-            }
-            for (identity, cpp_name, children) in aggregates {
-                self.browser_rows.push(BrowserTreeRow {
-                    depth: 1,
-                    node: BrowserNode::Aggregate {
-                        identity: identity.clone(),
-                        cpp_name,
-                    },
-                });
-                let aggregate_expanded = !self.search.is_empty()
-                    || self.current_owner.is_some()
-                    || self.relationship_focus.is_some()
-                    || self.expanded_aggregates.contains(&identity);
-                if aggregate_expanded {
-                    self.browser_rows.extend(children);
-                }
-            }
+        if let Some(selected) = selected {
+            self.browser.select(&selected);
         }
-        self.apply_filter();
+        self.refresh_browser_projection();
     }
 
-    fn apply_filter(&mut self) {
+    fn refresh_browser_projection(&mut self) {
+        let mut view = self
+            .browser
+            .view(self.browser_top, self.browser_capacity.max(1));
+        self.browser_row_count = view.total_rows;
+        if self.browser.selected_identity().is_none() && self.browser_row_count != 0 {
+            self.browser.select_rank(0);
+        }
+        self.browser_selection = self.browser.selected_rank().unwrap_or(0);
+        let previous_top = self.browser_top;
+        ensure_index_visible(
+            self.browser_selection,
+            self.browser_capacity,
+            &mut self.browser_top,
+        );
+        if self.browser_top != previous_top {
+            view = self
+                .browser
+                .view(self.browser_top, self.browser_capacity.max(1));
+        }
+        self.browser_rows = view
+            .rows
+            .into_iter()
+            .map(projected_browser_tree_row)
+            .collect();
         self.filtered_rows = (0..self.browser_rows.len()).collect();
-        self.browser_selection = self
-            .browser_selection
-            .min(self.filtered_rows.len().saturating_sub(1));
-        self.browser_top = self.browser_top.min(self.browser_selection);
     }
 
     fn refresh_resolutions(&mut self) {
@@ -670,7 +709,7 @@ impl TuiState {
             .group_containing_item(&removed_name)
             .map(|(_, name)| name);
         let removed = self.manifest.reflection.remove(index);
-        self.manifest.layout.remove_item(&removed.name);
+        self.manifest.layout.remove_item(&removed.name)?;
         if self.layout_selection == Some(LayoutSelectionAnchor::Item(removed_name)) {
             self.layout_selection = containing_group.map(LayoutSelectionAnchor::Group);
         }
@@ -685,7 +724,7 @@ impl TuiState {
     ) -> anyhow::Result<()> {
         if !self.capabilities.select_runtime_targets {
             anyhow::bail!(
-                "{} cannot select Runtime Discovery Targets; use a Current-Invocation Semantic Authority SDK index",
+                "{} cannot make a Runtime Publication Selection; use a Current-Invocation Semantic Authority SDK index",
                 self.index.authority_model.label()
             );
         }
@@ -716,103 +755,150 @@ impl TuiState {
     }
 
     pub fn navigate_selected(&mut self) -> anyhow::Result<()> {
-        let node = self
-            .filtered_rows
-            .get(self.browser_selection)
-            .and_then(|index| self.browser_rows.get(*index))
-            .map(|row| row.node.clone())
+        self.browser.select_rank(self.browser_selection);
+        let projected = self
+            .browser
+            .selected_row()
             .context("no SDK tree node is selected")?;
-        let row = match node {
-            BrowserNode::Package(package) => {
-                if !self.expanded_packages.remove(&package) {
-                    self.expanded_packages.insert(package);
+        match self.browser.activate_selected() {
+            BrowserActivation::Toggled(identity) => {
+                match identity {
+                    BrowserIdentity::ExactPackage(package) => {
+                        if !self.expanded_packages.remove(&package) {
+                            self.expanded_packages.insert(package);
+                        }
+                    }
+                    BrowserIdentity::Aggregate(identity) => {
+                        if !self.expanded_aggregates.remove(&identity) {
+                            self.expanded_aggregates.insert(identity);
+                        }
+                    }
+                    _ => {}
                 }
-                self.rebuild_browser();
+                self.refresh_browser_projection();
                 return Ok(());
             }
-            BrowserNode::Aggregate { identity, .. } => {
-                if !self.expanded_aggregates.remove(&identity) {
-                    self.expanded_aggregates.insert(identity);
-                }
-                self.rebuild_browser();
+            BrowserActivation::Revealed(identity) => {
+                self.search.clear();
+                self.browser_selection = self.browser.selected_rank().unwrap_or(0);
+                ensure_index_visible(
+                    self.browser_selection,
+                    self.browser_capacity,
+                    &mut self.browser_top,
+                );
+                self.refresh_browser_projection();
+                self.message = format!("revealed exact declaration {identity:?}");
                 return Ok(());
             }
-            BrowserNode::Metaclass { .. } => {
+            BrowserActivation::EnumNavigated { target, .. } => {
+                self.browser_selection = self.browser.selected_rank().unwrap_or(0);
+                ensure_index_visible(
+                    self.browser_selection,
+                    self.browser_capacity,
+                    &mut self.browser_top,
+                );
+                self.refresh_browser_projection();
+                self.message = format!("navigated to exact enum {target}");
+                return Ok(());
+            }
+            BrowserActivation::RelationshipNavigated { target, kind, .. } => {
+                self.relationship_focus = Some(target.clone());
+                self.expanded_packages.insert(target.package.clone());
+                self.expanded_aggregates.insert(target.clone());
+                self.browser_selection = self.browser.selected_rank().unwrap_or(0);
+                ensure_index_visible(
+                    self.browser_selection,
+                    self.browser_capacity,
+                    &mut self.browser_top,
+                );
+                self.refresh_browser_projection();
+                self.message = format!("navigated exact {kind} target {target}");
+                return Ok(());
+            }
+            BrowserActivation::Unavailable(diagnostic) => anyhow::bail!(diagnostic),
+            BrowserActivation::None => {}
+        }
+
+        let row = match projected.kind {
+            ProjectedBrowserRowKind::Metaclass { .. } => {
                 anyhow::bail!(
                     "reflection metaclass is an aggregate fact, not a navigable relationship"
                 )
             }
-            BrowserNode::Relationship(relationship) => {
-                let target = relationship.outcome.resolved_target().with_context(|| {
-                    relationship
-                        .outcome
-                        .diagnostic()
-                        .unwrap_or("relationship has no resolved target")
-                        .to_owned()
-                })?;
-                let SdkDeclarationIdentity::Aggregate(target) = target else {
-                    anyhow::bail!("only aggregate relationship endpoints are navigable here");
-                };
-                let target = target.clone();
-                self.search.clear();
-                self.breadcrumbs.clear();
-                self.accumulated_offset = 0;
-                self.current_owner = None;
-                self.relationship_focus = Some(target.clone());
-                self.expanded_packages.insert(target.package.clone());
-                self.expanded_aggregates.insert(target.clone());
-                self.rebuild_browser();
-                self.browser_selection = self
-                    .filtered_rows
-                    .iter()
-                    .position(|row_index| {
-                        matches!(
-                            &self.browser_rows[*row_index].node,
-                            BrowserNode::Aggregate { identity, .. } if *identity == target
-                        )
-                    })
-                    .unwrap_or(0);
-                self.browser_top = self.browser_selection;
-                self.message = format!("navigated exact {} target {target}", relationship.kind);
-                return Ok(());
+            ProjectedBrowserRowKind::Relationship { .. } => {
+                anyhow::bail!("relationship did not produce an exact navigation outcome")
             }
-            BrowserNode::DeclarationSection { browsed, owner, .. } => {
-                let key = DeclarationSectionKey { browsed, owner };
-                if !self.collapsed_declaration_sections.remove(&key) {
-                    self.collapsed_declaration_sections.insert(key);
-                }
-                self.rebuild_browser();
-                return Ok(());
+            ProjectedBrowserRowKind::DeclarationSection { .. } => {
+                anyhow::bail!("declaration section did not respond to expansion")
             }
-            BrowserNode::Function { .. } => {
+            ProjectedBrowserRowKind::Function { .. } => {
                 anyhow::bail!("function declarations have no composable offset boundary")
             }
-            BrowserNode::Property(row) => row,
+            ProjectedBrowserRowKind::Property {
+                selector,
+                offset,
+                boundary,
+                target,
+                ..
+            } => (selector, offset, boundary, target),
+            ProjectedBrowserRowKind::PackagePath { .. }
+            | ProjectedBrowserRowKind::ExactPackage { .. }
+            | ProjectedBrowserRowKind::Aggregate { .. }
+            | ProjectedBrowserRowKind::Enum { .. } => {
+                anyhow::bail!("declaration did not respond to expansion")
+            }
+            ProjectedBrowserRowKind::EnumVariant { .. } => {
+                anyhow::bail!("enum variants have no navigable offset boundary")
+            }
+            ProjectedBrowserRowKind::SearchResult { .. } => {
+                anyhow::bail!("search result did not reveal its exact declaration")
+            }
         };
-        if row.boundary != BoundaryKind::InlineStruct {
+        if row.2 != BoundaryKind::InlineStruct {
             anyhow::bail!(
                 "{}",
-                row.boundary
+                row.2
                     .composition_block_reason()
                     .unwrap_or("property cannot be traversed")
             );
         }
-        let target = row.target.context("inline struct target is unresolved")?;
+        let target = row.3.context("inline struct target is unresolved")?;
         self.accumulated_offset = self
             .accumulated_offset
-            .checked_add(row.offset as u64)
+            .checked_add(row.1 as u64)
             .context("breadcrumb offset overflow")?;
-        self.breadcrumbs.push(row.selector);
+        self.breadcrumbs.push(row.0);
         self.relationship_focus = None;
         self.expanded_packages.insert(target.package.clone());
         self.expanded_aggregates.insert(target.clone());
         self.current_owner = Some(target);
-        self.browser_selection = 0;
         self.rebuild_browser();
+        if let Some(target) = &self.current_owner {
+            let identity = BrowserIdentity::Aggregate(target.clone());
+            self.browser.select(&identity);
+            self.browser_selection = self.browser.selected_rank().unwrap_or(0);
+            ensure_index_visible(
+                self.browser_selection,
+                self.browser_capacity,
+                &mut self.browser_top,
+            );
+            self.refresh_browser_projection();
+        }
         Ok(())
     }
 
     pub fn breadcrumb_back(&mut self) {
+        if self.browser.back_navigation().is_some() {
+            self.relationship_focus = None;
+            self.browser_selection = self.browser.selected_rank().unwrap_or(0);
+            ensure_index_visible(
+                self.browser_selection,
+                self.browser_capacity,
+                &mut self.browser_top,
+            );
+            self.refresh_browser_projection();
+            return;
+        }
         if self.breadcrumbs.pop().is_none() {
             if self.relationship_focus.take().is_some() {
                 self.rebuild_browser();
@@ -840,48 +926,124 @@ impl TuiState {
 
     #[cfg(test)]
     pub fn set_search(&mut self, value: String) {
+        self.apply_search(value);
+    }
+
+    fn apply_search(&mut self, value: String) -> bool {
+        if self.search == value {
+            return false;
+        }
         self.search = value;
         self.rebuild_browser();
+        true
     }
 
+    fn apply_pending_search(&mut self, now: Instant) -> bool {
+        let Some(changed_at) = self.search_pending_since else {
+            return false;
+        };
+        if now.saturating_duration_since(changed_at) < SEARCH_DEBOUNCE {
+            return false;
+        }
+        let InputMode::Search(buffer) = &self.input_mode else {
+            self.search_pending_since = None;
+            return false;
+        };
+        let query = buffer.clone();
+        self.search_pending_since = None;
+        self.apply_search(query)
+    }
+
+    fn search_debounce_remaining(&self, now: Instant) -> Option<Duration> {
+        let changed_at = self.search_pending_since?;
+        Some(SEARCH_DEBOUNCE.saturating_sub(now.saturating_duration_since(changed_at)))
+    }
+
+    #[cfg(test)]
     pub fn save_only(&mut self) -> anyhow::Result<()> {
         save_manifest(&self.manifest_path, &self.manifest)?;
-        self.dirty = false;
-        self.message = format!("saved {}", self.manifest_path.display());
-        Ok(())
+        self.complete_save_action(SaveAction::Only)
     }
 
-    pub fn save_generate(&mut self) -> anyhow::Result<()> {
-        save_manifest(&self.manifest_path, &self.manifest)?;
-        crate::selected_publication::generate_artifacts(
-            &self.index,
-            &self.manifest,
-            &self.output_path,
-        )?;
-        self.dirty = false;
-        self.refresh_resolutions();
-        self.message = format!(
-            "saved manifest and generated {} plus {}",
-            self.output_path.display(),
-            crate::selected_publication::runtime_sdk_path_for(&self.output_path).display()
-        );
-        Ok(())
+    fn begin_save_action(&mut self, action: SaveAction) {
+        if self.save_progress.is_some() {
+            return;
+        }
+        self.quit_confirmation = false;
+        self.vim_g_pending = false;
+        self.message.clear();
+        self.save_progress = Some(SaveProgress {
+            action,
+            completed_steps: 0,
+        });
     }
 
-    pub fn save_and_stop(&mut self) -> anyhow::Result<()> {
-        self.save_only()?;
-        let request = self.manifest.runtime_request()?;
-        self.exit_action = Some(RuntimeSelectionAction::SaveOnly(request));
-        self.should_quit = true;
-        Ok(())
+    fn advance_save_progress(&mut self) -> bool {
+        let Some(progress) = self.save_progress else {
+            return false;
+        };
+        if progress.completed_steps == progress.action.total_steps() {
+            self.save_progress = None;
+            let result = self.complete_save_action(progress.action);
+            self.report(result);
+            return true;
+        }
+
+        let result = match progress.completed_steps {
+            0 => save_manifest(&self.manifest_path, &self.manifest),
+            1 if progress.action == SaveAction::Generate => {
+                crate::selected_publication::generate_artifacts(
+                    &self.index,
+                    &self.manifest,
+                    &self.output_path,
+                )
+                .map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                if let Some(current) = &mut self.save_progress {
+                    current.completed_steps += 1;
+                }
+            }
+            Err(error) => {
+                self.save_progress = None;
+                self.message = format!("{} failed: {error:#}", progress.action.title());
+            }
+        }
+        true
     }
 
-    pub fn save_and_continue(&mut self) -> anyhow::Result<()> {
-        save_manifest(&self.manifest_path, &self.manifest)?;
-        let request = self.manifest.runtime_request()?;
-        self.dirty = false;
-        self.exit_action = Some(RuntimeSelectionAction::SaveAndContinue(request));
-        self.should_quit = true;
+    fn complete_save_action(&mut self, action: SaveAction) -> anyhow::Result<()> {
+        match action {
+            SaveAction::Only => {
+                self.dirty = false;
+                self.message = format!("saved {}", self.manifest_path.display());
+            }
+            SaveAction::Generate => {
+                self.dirty = false;
+                self.refresh_resolutions();
+                self.message = format!(
+                    "saved manifest and generated {} plus {}",
+                    self.output_path.display(),
+                    crate::selected_publication::runtime_sdk_path_for(&self.output_path).display()
+                );
+            }
+            SaveAction::Stop => {
+                self.dirty = false;
+                self.message = format!("saved {}", self.manifest_path.display());
+                let request = self.manifest.runtime_request()?;
+                self.exit_action = Some(RuntimeSelectionAction::SaveOnly(request));
+                self.should_quit = true;
+            }
+            SaveAction::Publish => {
+                let request = self.manifest.runtime_request()?;
+                self.dirty = false;
+                self.exit_action = Some(RuntimeSelectionAction::SaveAndPublish(request));
+                self.should_quit = true;
+            }
+        }
         Ok(())
     }
 
@@ -900,10 +1062,37 @@ impl TuiState {
                     .map(RuntimeDiscoveryTargetId::label)
                     .collect::<Vec<_>>();
                 let aliases = target.canonical_aliases().join(", ");
+                let captured = self
+                    .index
+                    .runtime_target_outcomes
+                    .iter()
+                    .find(|outcome| outcome.target == target)
+                    .map_or_else(
+                        || "capture: no eager outcome".to_owned(),
+                        |outcome| {
+                            let blockers = (!outcome.blocked_by.is_empty()).then(|| {
+                                format!(
+                                    " blocked_by={}",
+                                    outcome
+                                        .blocked_by
+                                        .iter()
+                                        .map(|blocker| format!("{blocker:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                )
+                            });
+                            format!(
+                                "capture: {:?}{}",
+                                outcome.outcome.status(),
+                                blockers.unwrap_or_default()
+                            )
+                        },
+                    );
                 format!(
-                    "[{}] target {} | prerequisites: {} | aliases: {}{}{}",
+                    "[{}] target {} | {} | prerequisites: {} | aliases: {}{}{}",
                     if selected { "x" } else { " " },
                     target.label(),
+                    captured,
                     if dependencies.is_empty() {
                         "none".into()
                     } else {
@@ -1585,7 +1774,7 @@ impl TuiState {
                 self.browser_selection = self
                     .browser_selection
                     .saturating_add_signed(delta)
-                    .min(self.filtered_rows.len().saturating_sub(1));
+                    .min(self.browser_row_count.saturating_sub(1));
             }
             Pane::Saved => {
                 self.saved_selection = self
@@ -1606,6 +1795,10 @@ impl TuiState {
         }
         self.remember_visible_layout_selection();
         self.ensure_active_visible();
+        if self.active_pane == Pane::Browser {
+            self.browser.select_rank(self.browser_selection);
+            self.refresh_browser_projection();
+        }
     }
 
     fn page_active_selection(&mut self, direction: isize) {
@@ -1618,11 +1811,35 @@ impl TuiState {
         self.move_active_selection(direction.saturating_mul(amount));
     }
 
+    fn half_page_active_selection(&mut self, direction: isize) {
+        let amount = match self.active_pane {
+            Pane::Browser => self.browser_capacity,
+            Pane::Saved => self.saved_capacity,
+            Pane::Details => self.details_capacity,
+        }
+        .max(2)
+        .div_ceil(2) as isize;
+        self.move_active_selection(direction.saturating_mul(amount));
+    }
+
+    fn move_active_horizontal_scroll(&mut self, delta: isize) {
+        let scroll = match self.active_pane {
+            Pane::Browser => &mut self.browser_horizontal_scroll,
+            Pane::Saved => &mut self.saved_horizontal_scroll,
+            Pane::Details => &mut self.details_horizontal_scroll,
+        };
+        *scroll = if delta.is_negative() {
+            scroll.saturating_sub(delta.unsigned_abs().min(u16::MAX as usize) as u16)
+        } else {
+            scroll.saturating_add(delta.min(u16::MAX as isize) as u16)
+        };
+    }
+
     fn active_selection_boundary(&mut self, end: bool) {
         match self.active_pane {
             Pane::Browser => {
                 self.browser_selection = if end {
-                    self.filtered_rows.len().saturating_sub(1)
+                    self.browser_row_count.saturating_sub(1)
                 } else {
                     0
                 };
@@ -1638,6 +1855,10 @@ impl TuiState {
         }
         self.remember_visible_layout_selection();
         self.ensure_active_visible();
+        if self.active_pane == Pane::Browser {
+            self.browser.select_rank(self.browser_selection);
+            self.refresh_browser_projection();
+        }
     }
 
     fn ensure_active_visible(&mut self) {
@@ -1673,11 +1894,8 @@ impl TuiState {
     }
 
     fn max_details_scroll(&self) -> u16 {
-        let width = self.details_area.width.saturating_sub(2).max(1) as usize;
         self.details_lines()
-            .iter()
-            .map(|line| line.chars().count().max(1).div_ceil(width))
-            .sum::<usize>()
+            .len()
             .saturating_sub(self.details_capacity)
             .min(u16::MAX as usize) as u16
     }
@@ -1704,8 +1922,10 @@ impl TuiState {
                 let row = mouse.row.saturating_sub(area.y.saturating_add(1)) as usize;
                 match pane {
                     Pane::Browser => {
-                        self.browser_selection = (self.browser_top + row)
-                            .min(self.filtered_rows.len().saturating_sub(1));
+                        self.browser_selection =
+                            (self.browser_top + row).min(self.browser_row_count.saturating_sub(1));
+                        self.browser.select_rank(self.browser_selection);
+                        self.refresh_browser_projection();
                     }
                     Pane::Saved => {
                         self.saved_selection =
@@ -1735,10 +1955,7 @@ impl TuiState {
     }
 
     fn browser_details_lines(&self) -> Vec<String> {
-        let Some(row_index) = self.filtered_rows.get(self.browser_selection) else {
-            return vec!["No SDK declaration selected.".into()];
-        };
-        let Some(row) = self.browser_rows.get(*row_index) else {
+        let Some(row) = self.selected_browser_tree_row() else {
             return vec!["No SDK declaration selected.".into()];
         };
         match &row.node {
@@ -1747,6 +1964,23 @@ impl TuiState {
                 "Source: detached SDK snapshot package hierarchy".into(),
                 "Enter toggles this package.".into(),
             ],
+            BrowserNode::PackagePath {
+                label,
+                raw_packages,
+                ..
+            } => {
+                let mut lines = vec![
+                    format!("Package path segment: {label}"),
+                    "Source: normalized detached SDK package path".into(),
+                    "Enter toggles this path segment.".into(),
+                ];
+                lines.extend(
+                    raw_packages
+                        .iter()
+                        .map(|package| format!("Exact raw package: {package}")),
+                );
+                lines
+            }
             BrowserNode::Aggregate { identity, cpp_name } => vec![
                 format!("Declaration: {cpp_name}"),
                 format!(
@@ -1906,6 +2140,87 @@ impl TuiState {
                 }
                 lines
             }
+            BrowserNode::Enum {
+                identity,
+                display_name,
+            } => vec![
+                format!("Enum: {display_name}"),
+                format!("Exact identity: {}::{}", identity.package, identity.name),
+                "Enter toggles the captured variants.".into(),
+            ],
+            BrowserNode::EnumVariant {
+                enumeration,
+                raw_name,
+                display_name,
+                value,
+            } => vec![
+                format!("Enum variant: {display_name}"),
+                format!("Raw variant spelling: {raw_name}"),
+                format!("Signed captured value: {value}"),
+                format!(
+                    "Exact enum identity: {}::{}",
+                    enumeration.package, enumeration.name
+                ),
+                "Enum variants are browse/search declarations and are not offset-composable."
+                    .into(),
+            ],
+            BrowserNode::SearchResult { target, label } => vec![
+                format!("Search result: {label}"),
+                format!("Exact target: {target:?}"),
+                "Enter clears search and reveals this exact declaration in context.".into(),
+            ],
+        }
+    }
+
+    fn begin_kind_filter(&mut self) {
+        self.input_mode = InputMode::KindFilter(KindFilterState {
+            draft: self.browser.kind_scope().clone(),
+            highlighted: 0,
+        });
+    }
+
+    fn handle_kind_filter_key(&mut self, code: KeyCode) {
+        let InputMode::KindFilter(mut picker) = self.input_mode.clone() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => self.input_mode = InputMode::Normal,
+            KeyCode::Up => {
+                picker.highlighted = picker.highlighted.saturating_sub(1);
+                self.input_mode = InputMode::KindFilter(picker);
+            }
+            KeyCode::Down => {
+                picker.highlighted =
+                    (picker.highlighted + 1).min(DeclarationKind::ALL.len().saturating_sub(1));
+                self.input_mode = InputMode::KindFilter(picker);
+            }
+            KeyCode::Char(' ') => {
+                picker
+                    .draft
+                    .toggle(DeclarationKind::ALL[picker.highlighted]);
+                self.input_mode = InputMode::KindFilter(picker);
+            }
+            KeyCode::Enter => {
+                self.browser.set_kind_scope(picker.draft.clone());
+                self.browser_top = 0;
+                self.browser_selection = 0;
+                self.refresh_browser_projection();
+                self.message = if picker.draft.is_empty() {
+                    "declaration kind filter hides all declarations".into()
+                } else {
+                    format!(
+                        "declaration kinds: {}",
+                        picker
+                            .draft
+                            .iter()
+                            .map(|kind| format!("{kind:?}").to_ascii_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                self.input_mode = InputMode::Normal;
+            }
+            _ => self.input_mode = InputMode::KindFilter(picker),
         }
     }
 
@@ -1928,6 +2243,11 @@ impl TuiState {
                 ],
                 Some(LayoutRow::Item { name, .. }) => vec![
                     format!("Output item: {name}"),
+                    if crate::selected_layout::is_locked_item(&name) {
+                        "Lock: mandatory Core/Core Supporting identity; delete and rename are unavailable, movement and ordering remain enabled.".into()
+                    } else {
+                        "Lock: caller-editable selected item.".into()
+                    },
                     format!(
                         "Value: {}",
                         self.layout_item_value(&name).map_or_else(
@@ -1955,11 +2275,11 @@ impl TuiState {
                 )))
                 .nth(self.saved_selection)
                 .map_or_else(
-                    || vec!["No Runtime Discovery target selected.".into()],
+                    || vec!["No runtime target selected for publication.".into()],
                     |line| {
                         vec![
                             line,
-                            "Source: user-selected Runtime Discovery request".into(),
+                            "Source: detached Runtime Publication Selection".into(),
                         ]
                     },
                 ),
@@ -1974,9 +2294,59 @@ impl TuiState {
         }
     }
 
+    #[cfg(test)]
     fn handle_key(&mut self, code: KeyCode) {
+        self.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn handle_key_event(&mut self, key: KeyEvent) {
+        if self.save_progress.is_some() {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.request_quit();
+            return;
+        }
+        if matches!(self.input_mode, InputMode::Normal)
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.half_page_active_selection(1);
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    self.half_page_active_selection(-1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.handle_key_at(key.code, Instant::now());
+    }
+
+    fn handle_key_at(&mut self, code: KeyCode, now: Instant) {
+        if self.quit_confirmation {
+            match code {
+                KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Esc => {
+                    self.quit_confirmation = false;
+                    self.message = "quit cancelled".into();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(self.input_mode, InputMode::Search(_)) {
+            self.handle_search_key(code, now);
+            return;
+        }
         if matches!(self.input_mode, InputMode::GroupPicker(_)) {
             self.handle_group_picker_key(code);
+            return;
+        }
+        if matches!(self.input_mode, InputMode::KindFilter(_)) {
+            self.handle_kind_filter_key(code);
             return;
         }
         if matches!(self.input_mode, InputMode::LayoutGrab(_)) {
@@ -1984,24 +2354,6 @@ impl TuiState {
             return;
         }
         match &mut self.input_mode {
-            InputMode::Search(buffer) => match code {
-                KeyCode::Esc | KeyCode::Enter => {
-                    self.search = buffer.clone();
-                    self.input_mode = InputMode::Normal;
-                    self.rebuild_browser();
-                }
-                KeyCode::Backspace => {
-                    buffer.pop();
-                    self.search = buffer.clone();
-                    self.rebuild_browser();
-                }
-                KeyCode::Char(character) => {
-                    buffer.push(character);
-                    self.search = buffer.clone();
-                    self.rebuild_browser();
-                }
-                _ => {}
-            },
             InputMode::Alias { buffer, action } => match code {
                 KeyCode::Esc => self.input_mode = InputMode::Normal,
                 KeyCode::Backspace => {
@@ -2039,15 +2391,50 @@ impl TuiState {
                 _ => {}
             },
             InputMode::Normal => self.handle_normal_key(code),
-            InputMode::GroupPicker(_) | InputMode::LayoutGrab(_) => {
+            InputMode::Search(_)
+            | InputMode::GroupPicker(_)
+            | InputMode::KindFilter(_)
+            | InputMode::LayoutGrab(_) => {
                 unreachable!("transient layout modes are handled before borrowing input state")
             }
         }
     }
 
+    fn handle_search_key(&mut self, code: KeyCode, now: Instant) {
+        let InputMode::Search(buffer) = &mut self.input_mode else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => {
+                self.search_pending_since = None;
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Enter => {
+                let query = buffer.clone();
+                self.search_pending_since = None;
+                self.input_mode = InputMode::Normal;
+                self.apply_search(query);
+            }
+            KeyCode::Backspace => {
+                if buffer.pop().is_some() {
+                    self.search_pending_since = Some(now);
+                }
+            }
+            KeyCode::Char(character) => {
+                buffer.push(character);
+                self.search_pending_since = Some(now);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_normal_key(&mut self, code: KeyCode) {
-        if code != KeyCode::Char('q') {
-            self.quit_confirmation = false;
+        if self.vim_g_pending {
+            self.vim_g_pending = false;
+            if code == KeyCode::Char('g') {
+                self.active_selection_boundary(false);
+                return;
+            }
         }
         match code {
             KeyCode::Tab => {
@@ -2057,13 +2444,26 @@ impl TuiState {
                     Pane::Details => Pane::Browser,
                 }
             }
-            KeyCode::Up => self.move_active_selection(-1),
-            KeyCode::Down => self.move_active_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_active_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_active_selection(1),
+            KeyCode::Left | KeyCode::Char('h') => self.move_active_horizontal_scroll(-4),
+            KeyCode::Right | KeyCode::Char('l') => self.move_active_horizontal_scroll(4),
             KeyCode::PageUp => self.page_active_selection(-1),
             KeyCode::PageDown => self.page_active_selection(1),
             KeyCode::Home => self.active_selection_boundary(false),
             KeyCode::End => self.active_selection_boundary(true),
-            KeyCode::Char('/') => self.input_mode = InputMode::Search(self.search.clone()),
+            KeyCode::Char('g') => {
+                self.vim_g_pending = true;
+                self.message = "g… press g again to jump to the first row".into();
+            }
+            KeyCode::Char('G') => self.active_selection_boundary(true),
+            KeyCode::Char('/') => {
+                self.search_pending_since = None;
+                self.input_mode = InputMode::Search(self.search.clone());
+            }
+            KeyCode::Char('f') if self.active_pane == Pane::Browser => {
+                self.begin_kind_filter();
+            }
             KeyCode::Enter => {
                 if self.active_pane == Pane::Browser {
                     let result = self.navigate_selected();
@@ -2138,20 +2538,20 @@ impl TuiState {
             }
             KeyCode::Char('v') => self.cycle_saved_view(),
             KeyCode::Char('s') => {
-                let result = if self.runtime_selection_mode {
-                    self.save_and_stop()
+                let action = if self.runtime_selection_mode {
+                    SaveAction::Stop
                 } else {
-                    self.save_only()
+                    SaveAction::Only
                 };
-                self.report(result);
+                self.begin_save_action(action);
             }
-            KeyCode::Char('g') => {
-                let result = if self.runtime_selection_mode {
-                    self.save_and_continue()
+            KeyCode::Char('X') => {
+                let action = if self.runtime_selection_mode {
+                    SaveAction::Publish
                 } else {
-                    self.save_generate()
+                    SaveAction::Generate
                 };
-                self.report(result);
+                self.begin_save_action(action);
             }
             KeyCode::Char('t') => {
                 if let Some(target) = self.selected_target() {
@@ -2161,7 +2561,7 @@ impl TuiState {
                     self.toggle_local_player_compatibility();
                 }
             }
-            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
             _ => {}
         }
     }
@@ -2199,16 +2599,51 @@ pub fn run_with_presentation(
     output_path: PathBuf,
     migrated_from_schema: Option<u32>,
 ) -> anyhow::Result<()> {
+    run_with_presentation_and_scope(
+        index,
+        presentation,
+        KindScope::all(),
+        manifest,
+        manifest_path,
+        output_path,
+        migrated_from_schema,
+    )
+}
+
+pub fn run_with_presentation_and_scope(
+    index: SdkSnapshot,
+    presentation: CanonicalDisplayProjection,
+    kind_scope: KindScope,
+    manifest: SelectionManifest,
+    manifest_path: PathBuf,
+    output_path: PathBuf,
+    migrated_from_schema: Option<u32>,
+) -> anyhow::Result<()> {
+    tracing::info!(stage = "Indexing", "Offset Generator startup");
+    let mut state = TuiState::new_with_presentation_and_scope(
+        index,
+        presentation,
+        kind_scope,
+        manifest,
+        manifest_path,
+        output_path,
+    );
+    tracing::info!(stage = "Ready", "Offset Generator startup");
     let mut terminal = TerminalSession::enter()?;
-    let mut state =
-        TuiState::new_with_presentation(index, presentation, manifest, manifest_path, output_path);
     state.apply_migration_notice(migrated_from_schema);
     while !state.should_quit {
         terminal.terminal.draw(|frame| draw(frame, &mut state))?;
-        match event::read().context("read Offset Generator input")? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => state.handle_key(key.code),
-            Event::Mouse(mouse) => state.handle_mouse(mouse),
-            _ => {}
+        if state.advance_save_progress() {
+            continue;
+        }
+        let timeout = state.search_debounce_remaining(Instant::now());
+        match read_tui_event(timeout, "read Offset Generator input")? {
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Press => state.handle_key_event(key),
+            Some(Event::Mouse(mouse)) => state.handle_mouse(mouse),
+            Some(_) => {}
+            None => {
+                state.apply_pending_search(Instant::now());
+            }
         }
     }
     Ok(())
@@ -2225,15 +2660,34 @@ pub fn run_runtime_selection(
     state.apply_migration_notice(migrated_from_schema);
     while !state.should_quit {
         terminal.terminal.draw(|frame| draw(frame, &mut state))?;
-        match event::read().context("read Runtime Discovery selector input")? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => state.handle_key(key.code),
-            Event::Mouse(mouse) => state.handle_mouse(mouse),
-            _ => {}
+        if state.advance_save_progress() {
+            continue;
+        }
+        let timeout = state.search_debounce_remaining(Instant::now());
+        match read_tui_event(timeout, "read Runtime Publication Selection input")? {
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Press => state.handle_key_event(key),
+            Some(Event::Mouse(mouse)) => state.handle_mouse(mouse),
+            Some(_) => {}
+            None => {
+                state.apply_pending_search(Instant::now());
+            }
         }
     }
     state.exit_action.context(
-        "Runtime Discovery selection quit without saving; SDK remains available and no runtime attachment was opened",
+        "Runtime Publication Selection quit without saving; the enriched SDK remains available and no runtime attachment was open",
     )
+}
+
+fn read_tui_event(
+    timeout: Option<Duration>,
+    context: &'static str,
+) -> anyhow::Result<Option<Event>> {
+    if let Some(timeout) = timeout
+        && !event::poll(timeout).context("poll TUI input")?
+    {
+        return Ok(None);
+    }
+    event::read().context(context).map(Some)
 }
 
 struct TerminalSession {
@@ -2315,6 +2769,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     state.saved_capacity = right[0].height.saturating_sub(2).max(1) as usize;
     state.details_capacity = right[1].height.saturating_sub(2).max(1) as usize;
     state.ensure_visible();
+    state.refresh_browser_projection();
     draw_browser(frame, panes[0], state);
     draw_saved(frame, right[0], state);
     draw_details(frame, right[1], state);
@@ -2324,6 +2779,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         InputMode::Alias { buffer, .. } => format!("alias> {buffer}"),
         InputMode::GroupName { buffer, .. } => format!("group> {buffer}"),
         InputMode::GroupPicker(picker) => format!("group filter> {}", picker.filter),
+        InputMode::KindFilter(picker) => {
+            format!("kind filter> {} selected", picker.draft.iter().count())
+        }
         InputMode::LayoutGrab(grab) => match &grab.anchor {
             LayoutSelectionAnchor::Group(name) => format!("GRABBED Layout Group [{name}]"),
             LayoutSelectionAnchor::Item(item) => format!("GRABBED item {item}"),
@@ -2331,16 +2789,157 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     };
     frame.render_widget(
         Paragraph::new(format!(
-            "Tab panes  arrows/PgUp/PgDn/Home/End scroll  mouse wheel/click  / search  Enter expand/traverse\na add  n group  e rename  d remove  m choose group  Space grab  o preview sort  O apply  v view\nt toggle target/compat  Backspace path up  s save-only  g save+continue/generate  q quit\n{}\n{}",
+            "Tab panes  j/k or ↑/↓ move  gg/G first/last  h/l or ←/→ pan  Ctrl-u/d page  / search  Enter expand\na add  n group  e rename  d remove  m choose group  Space grab  o preview sort  O apply  v view\nt target/compat  Backspace path up  s save  X save+generate/publish  q/Esc/Ctrl-C quit\n{}\n{}",
             input, state.message
         ))
         .wrap(Wrap { trim: true })
         .block(Block::default().borders(Borders::ALL).title("Actions")),
         areas[2],
     );
-    if let InputMode::GroupPicker(picker) = &state.input_mode {
-        draw_group_picker(frame, picker, state);
+    if let Some(progress) = state.save_progress {
+        draw_save_progress(frame, progress);
+    } else if state.quit_confirmation {
+        draw_quit_confirmation(frame);
+    } else {
+        match &state.input_mode {
+            InputMode::Search(buffer) => {
+                draw_search_dialog(frame, buffer, state.search_pending_since.is_some());
+            }
+            InputMode::Alias { buffer, action } => {
+                draw_alias_dialog(frame, buffer, action);
+            }
+            InputMode::GroupPicker(picker) => draw_group_picker(frame, picker, state),
+            InputMode::KindFilter(picker) => draw_kind_filter(frame, picker),
+            InputMode::Normal | InputMode::GroupName { .. } | InputMode::LayoutGrab(_) => {}
+        }
     }
+}
+
+fn draw_save_progress(frame: &mut ratatui::Frame<'_>, progress: SaveProgress) {
+    let area = centered_rect(60, 24, frame.area());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(progress.action.title());
+    let inner = block.inner(area);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+    let percent = (progress.ratio() * 100.0).round() as u16;
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(progress.stage()).style(Style::default().fg(Color::White)),
+        rows[0],
+    );
+    frame.render_widget(
+        Gauge::default()
+            .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray))
+            .ratio(progress.ratio())
+            .label(format!("{percent}%")),
+        rows[1],
+    );
+}
+
+fn draw_quit_confirmation(frame: &mut ratatui::Frame<'_>) {
+    let area = centered_rect(56, 22, frame.area());
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new("Unsaved changes will be discarded.\n\nq discard and quit · Esc cancel")
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title("Quit without saving?"),
+            ),
+        area,
+    );
+}
+
+fn draw_kind_filter(frame: &mut ratatui::Frame<'_>, picker: &KindFilterState) {
+    let area = centered_rect(48, 42, frame.area());
+    let lines = DeclarationKind::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let selected = picker.draft.contains(kind);
+            let cursor = if index == picker.highlighted {
+                ">"
+            } else {
+                " "
+            };
+            format!(
+                "{cursor} [{}] {}",
+                if selected { "x" } else { " " },
+                format!("{kind:?}").to_ascii_lowercase()
+            )
+        })
+        .chain(std::iter::once(String::new()))
+        .chain(std::iter::once(
+            "Space toggle · Enter apply · Esc cancel".into(),
+        ))
+        .collect::<Vec<_>>();
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines.join("\n")).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("Declaration kinds"),
+        ),
+        area,
+    );
+}
+
+fn draw_search_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, pending: bool) {
+    let area = centered_rect(72, 32, frame.area());
+    let status = if pending {
+        "Waiting for 100 ms of idle time…"
+    } else {
+        "Results are up to date."
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Query\n{buffer}\n\n{status}\nResults update after 100 ms idle\nEnter apply now · Esc close · Backspace edit"
+        ))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("Search SDK declarations"),
+        ),
+        area,
+    );
+}
+
+fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, action: &AliasAction) {
+    let area = centered_rect(64, 28, frame.area());
+    let title = match action {
+        AliasAction::Add(_) => "Add selected offset alias",
+        AliasAction::Rename(_) => "Rename selected offset alias",
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Alias\n{buffer}\n\nEnter accept · Esc cancel · Backspace edit"
+        ))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(title),
+        ),
+        area,
+    );
 }
 
 fn draw_group_picker(frame: &mut ratatui::Frame<'_>, picker: &GroupPickerState, state: &TuiState) {
@@ -2409,34 +3008,43 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 
 fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
     let capacity = area.height.saturating_sub(2) as usize;
-    let start = state.browser_top;
     let items = state
         .filtered_rows
         .iter()
         .enumerate()
-        .skip(start)
         .take(capacity)
-        .filter_map(|(visible_index, row_index)| {
+        .filter_map(|(local_index, row_index)| {
             let row = state.browser_rows.get(*row_index)?;
+            let visible_index = state.browser_top + local_index;
             let mut style = Style::default();
             if visible_index == state.browser_selection {
                 style = style.bg(Color::Blue).add_modifier(Modifier::BOLD);
             }
             let indent = "  ".repeat(row.depth as usize);
             let text = match &row.node {
+                BrowserNode::PackagePath {
+                    identity, label, ..
+                } => format!(
+                    "{indent}{} {label}",
+                    if state.browser.is_expanded(identity) {
+                        "▾"
+                    } else {
+                        "▸"
+                    }
+                ),
                 BrowserNode::Package(package) => {
-                    let expanded = !state.search.is_empty()
-                        || state.current_owner.is_some()
-                        || state.expanded_packages.contains(package);
+                    let expanded = state
+                        .browser
+                        .is_expanded(&BrowserIdentity::ExactPackage(package.clone()));
                     format!(
                         "{indent}{} package {package}",
                         if expanded { "▾" } else { "▸" }
                     )
                 }
                 BrowserNode::Aggregate { identity, cpp_name } => {
-                    let expanded = !state.search.is_empty()
-                        || state.current_owner.is_some()
-                        || state.expanded_aggregates.contains(identity);
+                    let expanded = state
+                        .browser
+                        .is_expanded(&BrowserIdentity::Aggregate(identity.clone()));
                     format!(
                         "{indent}{} {} {cpp_name}",
                         if expanded { "▾" } else { "▸" },
@@ -2471,12 +3079,13 @@ fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
                     inheritance_distance,
                     ..
                 } => {
-                    let key = DeclarationSectionKey {
-                        browsed: browsed.clone(),
-                        owner: owner.clone(),
-                    };
-                    let expanded = !state.search.is_empty()
-                        || !state.collapsed_declaration_sections.contains(&key);
+                    let expanded =
+                        state
+                            .browser
+                            .is_expanded(&BrowserIdentity::DeclarationSection {
+                                browsed: browsed.clone(),
+                                owner: owner.clone(),
+                            });
                     let label = if *inheritance_distance == 0 {
                         "Declared here".into()
                     } else {
@@ -2504,8 +3113,31 @@ fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
                     };
                     format!("{indent}• function {display_name}{override_label}")
                 }
+                BrowserNode::Enum {
+                    identity,
+                    display_name,
+                } => format!(
+                    "{indent}{} enum {display_name}",
+                    if state
+                        .browser
+                        .is_expanded(&BrowserIdentity::Enum(identity.clone()))
+                    {
+                        "▾"
+                    } else {
+                        "▸"
+                    }
+                ),
+                BrowserNode::EnumVariant { display_name, .. } => {
+                    format!("{indent}• variant {display_name}")
+                }
+                BrowserNode::SearchResult { label, .. } => {
+                    format!("{indent}⌕ {label}")
+                }
             };
-            Some(ListItem::new(Line::from(Span::styled(text, style))))
+            Some(ListItem::new(Line::from(Span::styled(
+                horizontal_slice(text, state.browser_horizontal_scroll),
+                style,
+            ))))
         })
         .collect::<Vec<_>>();
     let border = if state.active_pane == Pane::Browser {
@@ -2518,7 +3150,14 @@ fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border))
-                .title(format!("SDK declaration tree · {:?}", state.browser_sort)),
+                .title(if state.search.trim().is_empty() {
+                    format!("SDK declaration tree · {:?}", state.browser_sort)
+                } else {
+                    format!(
+                        "Declaration Search Results ({}) · {:?}",
+                        state.browser_row_count, state.browser_sort
+                    )
+                }),
         ),
         area,
     );
@@ -2591,7 +3230,10 @@ fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
             } else {
                 Style::default().fg(color)
             };
-            ListItem::new(Line::from(Span::styled(line, style)))
+            ListItem::new(Line::from(Span::styled(
+                horizontal_slice(line, state.saved_horizontal_scroll),
+                style,
+            )))
         })
         .skip(start)
         .take(capacity)
@@ -2623,8 +3265,7 @@ fn draw_details(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
     };
     frame.render_widget(
         Paragraph::new(state.details_lines().join("\n"))
-            .scroll((state.details_scroll, 0))
-            .wrap(Wrap { trim: false })
+            .scroll((state.details_scroll, state.details_horizontal_scroll))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -2635,146 +3276,6 @@ fn draw_details(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
-fn sort_browser_declarations(rows: &mut [BrowserNode], sort: BrowserSort) {
-    match sort {
-        BrowserSort::Declaration => {}
-        BrowserSort::Name => rows.sort_by(|left, right| {
-            browser_declaration_name(left).cmp(browser_declaration_name(right))
-        }),
-        BrowserSort::Offset => rows.sort_by(|left, right| {
-            (
-                browser_declaration_offset(left),
-                browser_declaration_name(left),
-            )
-                .cmp(&(
-                    browser_declaration_offset(right),
-                    browser_declaration_name(right),
-                ))
-        }),
-        BrowserSort::Type => rows.sort_by(|left, right| {
-            (
-                browser_declaration_type(left),
-                browser_declaration_name(left),
-            )
-                .cmp(&(
-                    browser_declaration_type(right),
-                    browser_declaration_name(right),
-                ))
-        }),
-    }
-}
-
-fn browser_declaration_name(row: &BrowserNode) -> &str {
-    match row {
-        BrowserNode::Property(property) => property.display_name.as_str(),
-        BrowserNode::Function { display_name, .. } => display_name.as_str(),
-        _ => "",
-    }
-}
-
-fn browser_declaration_offset(row: &BrowserNode) -> u32 {
-    match row {
-        BrowserNode::Property(property) => property.offset,
-        _ => u32::MAX,
-    }
-}
-
-fn browser_declaration_type(row: &BrowserNode) -> &str {
-    match row {
-        BrowserNode::Property(property) => property.cpp_type.as_str(),
-        BrowserNode::Function { .. } => "function",
-        _ => "",
-    }
-}
-
-fn browser_aggregate_matches(
-    identity: &AggregateIdentity,
-    cpp_name: &str,
-    metaclass: &str,
-    children: &[BrowserTreeRow],
-    query: &str,
-) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let mut searchable = format!(
-        "{} package:{} {} owner:{} {cpp_name} metaclass:{metaclass}",
-        identity.package, identity.package, identity.owner_kind, identity.owner
-    )
-    .to_ascii_lowercase();
-    for child in children {
-        searchable.push(' ');
-        searchable.push_str(&browser_node_searchable(&child.node));
-    }
-    query
-        .split_whitespace()
-        .all(|token| searchable.contains(&token.to_ascii_lowercase()))
-}
-
-fn browser_node_searchable(node: &BrowserNode) -> String {
-    match node {
-        BrowserNode::Package(package) => format!("package:{package} {package}"),
-        BrowserNode::Aggregate { identity, cpp_name } => {
-            format!(
-                "package:{} owner:{} {identity} {cpp_name}",
-                identity.package, identity.owner
-            )
-        }
-        BrowserNode::Metaclass { owner, name } => {
-            format!("metaclass:{name} {name} {owner}")
-        }
-        BrowserNode::Relationship(relationship) => {
-            let mut value = format!(
-                "relationship:{} {} status:{} {}",
-                relationship.kind,
-                relationship.kind,
-                relationship.outcome.status_name(),
-                relationship.source
-            );
-            if let Some(target) = relationship.outcome.resolved_target() {
-                value.push_str(&format!(" target:{target} {target}"));
-            }
-            if let Some(diagnostic) = relationship.outcome.diagnostic() {
-                value.push_str(&format!(" diagnostic:{diagnostic}"));
-            }
-            value
-        }
-        BrowserNode::DeclarationSection {
-            owner,
-            inheritance_distance,
-            ancestor_chain,
-            ..
-        } => format!(
-            "ancestor:{owner} inherited distance:{inheritance_distance} chain:{}",
-            ancestor_chain
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" -> ")
-        ),
-        BrowserNode::Property(property) => property.searchable(),
-        BrowserNode::Function {
-            owner,
-            function,
-            display_name,
-            override_relationship,
-            ancestor_chain,
-            ..
-        } => format!(
-            "function:{display_name} canonical:{display_name} raw:{} owner:{owner} flags:0x{:X} {} ancestor:{}",
-            function.name,
-            function.flags,
-            browser_node_searchable(&BrowserNode::Relationship(override_relationship.clone())),
-            ancestor_chain
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" -> ")
-        ),
-    }
-    .to_ascii_lowercase()
-}
-
 fn ensure_index_visible(index: usize, capacity: usize, top: &mut usize) {
     let capacity = capacity.max(1);
     if index < *top {
@@ -2782,6 +3283,10 @@ fn ensure_index_visible(index: usize, capacity: usize, top: &mut usize) {
     } else if index >= top.saturating_add(capacity) {
         *top = index.saturating_add(1).saturating_sub(capacity);
     }
+}
+
+fn horizontal_slice(value: String, offset: u16) -> String {
+    value.chars().skip(offset as usize).collect()
 }
 
 fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
@@ -2795,8 +3300,8 @@ fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
 mod tests {
     use super::*;
     use crate::sdk_snapshot::{
-        AggregateKind, BoundaryKind, NormalizedType, SdkAggregate, SdkAuthorityModel, SdkPackage,
-        SdkProperty,
+        AggregateKind, BoundaryKind, NormalizedType, SdkAggregate, SdkAuthorityModel, SdkEnum,
+        SdkPackage, SdkProperty,
     };
     use std::collections::BTreeMap;
 
@@ -2849,6 +3354,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -2899,6 +3405,30 @@ mod tests {
             "manifest.toml".into(),
             "offsets.rs".into(),
         )
+    }
+
+    fn eager_fixture() -> SdkSnapshot {
+        let mut snapshot = fixture();
+        let gnames = snapshot
+            .bootstrap_discoveries
+            .iter_mut()
+            .find_map(|record| match record {
+                crate::sdk_snapshot::BootstrapDiscoveryRecord::GNames(evidence) => {
+                    match &mut evidence.outcome {
+                        crate::sdk_snapshot::DiscoveryOutcome::Unique { value } => Some(value),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .unwrap();
+        gnames.root_pointer_dereferences = 1;
+        gnames.inner_storage_rva = Some(gnames.storage_rva - 0x20);
+        gnames.inner_resume_operation = Some(2);
+        snapshot.runtime_request = RuntimeDiscoveryRequest::all_supported();
+        snapshot.runtime_target_outcomes = crate::live_capture::build_target_outcomes(&snapshot);
+        snapshot.verify_eager_runtime_accounting().unwrap();
+        snapshot
     }
 
     #[test]
@@ -2988,12 +3518,15 @@ mod tests {
         state.set_search("canonical:canonicallocation".into());
         assert!(state.filtered_rows.iter().any(|index| matches!(
             &state.browser_rows[*index].node,
-            BrowserNode::Property(property) if property.selector.property == "Location"
+            BrowserNode::SearchResult {
+                target: BrowserIdentity::Property { name, .. },
+                ..
+            } if name == "Location"
         )));
         state.set_search("raw:location".into());
         assert!(state.filtered_rows.iter().any(|index| matches!(
             &state.browser_rows[*index].node,
-            BrowserNode::Property(property) if property.display_name == "CanonicalLocation"
+            BrowserNode::SearchResult { label, .. } if label.contains("CanonicalLocation")
         )));
         state.set_search(String::new());
         select(&mut state, "Location");
@@ -3116,6 +3649,188 @@ mod tests {
     }
 
     #[test]
+    fn enum_navigation_and_back_leave_composition_manifest_and_dirty_state_unchanged() {
+        let mut snapshot = fixture();
+        snapshot
+            .packages
+            .get_mut("Engine")
+            .unwrap()
+            .enums
+            .push(SdkEnum {
+                package: "Engine".into(),
+                name: "EMode".into(),
+                cpp_name: "EMode".into(),
+                variants: vec![("Idle".into(), 0), ("Running".into(), 1)],
+            });
+        snapshot.packages.get_mut("Engine").unwrap().classes[0]
+            .properties
+            .push(SdkProperty {
+                name: "Mode".into(),
+                property_class: "EnumProperty".into(),
+                cpp_type: "EMode".into(),
+                offset: 0x40,
+                element_size: 1,
+                array_dim: 1,
+                size: 1,
+                flags: 0,
+                bool_mask: None,
+                normalized_type: NormalizedType {
+                    boundary: BoundaryKind::Scalar,
+                    target: None,
+                },
+            });
+        snapshot.populate_test_declaration_relationships();
+        snapshot.populate_test_enum_references();
+        snapshot.verify().unwrap();
+        let mut state = TuiState::new(
+            snapshot,
+            SelectionManifest::default(),
+            "manifest.toml".into(),
+            "offsets.rs".into(),
+        );
+        select(&mut state, "Mode");
+        state.browser.select_rank(state.browser_selection);
+        let property = state.browser.selected_identity().cloned();
+        let manifest = state.manifest.clone();
+
+        state.navigate_selected().unwrap();
+        assert!(matches!(
+            state.browser.selected_identity(),
+            Some(BrowserIdentity::Enum(identity)) if identity.name == "EMode"
+        ));
+        assert!(state.breadcrumbs.is_empty());
+        assert_eq!(state.accumulated_offset, 0);
+        assert_eq!(state.manifest, manifest);
+        assert!(!state.dirty);
+
+        state.breadcrumb_back();
+        assert_eq!(state.browser.selected_identity(), property.as_ref());
+        assert!(state.breadcrumbs.is_empty());
+        assert_eq!(state.accumulated_offset, 0);
+    }
+
+    #[test]
+    fn alias_rename_dialog_is_visible_and_enter_commits() {
+        let mut state = state();
+        select(&mut state, "Location");
+        state.add_selected_with_alias("LOCATION".into()).unwrap();
+        focus_layout_row(
+            &mut state,
+            |row| matches!(row, LayoutRow::Item { name, .. } if name == "LOCATION"),
+        );
+
+        state.handle_key(KeyCode::Char('e'));
+        let dialog = rendered(&mut state);
+        assert!(dialog.contains("Rename selected offset alias"));
+        assert!(dialog.contains("Enter accept"));
+        assert!(dialog.contains("LOCATION"));
+
+        for _ in 0.."LOCATION".len() {
+            state.handle_key(KeyCode::Backspace);
+        }
+        for character in "ACTOR_LOCATION".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert_eq!(state.manifest.reflection[0].name, "ACTOR_LOCATION");
+        assert!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .any(|group| group.items.iter().any(|item| item == "ACTOR_LOCATION"))
+        );
+        assert!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .all(|group| group.items.iter().all(|item| item != "LOCATION"))
+        );
+    }
+
+    #[test]
+    fn search_dialog_buffers_typing_until_the_query_is_applied() {
+        let mut state = state();
+
+        state.handle_key(KeyCode::Char('/'));
+        for character in "location".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+
+        assert_eq!(state.search, "");
+        let dialog = rendered(&mut state);
+        assert!(dialog.contains("Search SDK declarations"));
+        assert!(dialog.contains("location"));
+        assert!(dialog.contains("Enter apply now"));
+
+        state.handle_key(KeyCode::Enter);
+
+        assert_eq!(state.search, "location");
+        assert!(matches!(state.input_mode, InputMode::Normal));
+    }
+
+    #[test]
+    fn declaration_kind_popup_applies_atomically_and_escape_discards_the_draft() {
+        let mut state = state();
+        let snapshot_before = (*state.index).clone();
+        let manifest_before = state.manifest.clone();
+
+        state.handle_key(KeyCode::Char('f'));
+        assert!(rendered(&mut state).contains("Declaration kinds"));
+        state.handle_key(KeyCode::Char(' '));
+        state.handle_key(KeyCode::Esc);
+        assert!(state.browser.kind_scope().is_all());
+
+        state.handle_key(KeyCode::Char('f'));
+        state.handle_key(KeyCode::Char(' '));
+        state.handle_key(KeyCode::Enter);
+        assert!(!state.browser.kind_scope().contains(DeclarationKind::Class));
+        assert!(state.browser.kind_scope().contains(DeclarationKind::Struct));
+        assert_eq!(*state.index, snapshot_before);
+        assert_eq!(state.manifest, manifest_before);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn search_dialog_applies_after_debounce_and_discards_only_pending_edits_on_escape() {
+        let mut state = state();
+        let typed_at = Instant::now();
+
+        state.handle_key_at(KeyCode::Char('/'), typed_at);
+        for character in "location".chars() {
+            state.handle_key_at(KeyCode::Char(character), typed_at);
+        }
+
+        assert_eq!(
+            state.search_debounce_remaining(typed_at),
+            Some(SEARCH_DEBOUNCE)
+        );
+        assert!(!state.apply_pending_search(typed_at + SEARCH_DEBOUNCE - Duration::from_millis(1)));
+        assert_eq!(state.search, "");
+        assert!(state.apply_pending_search(typed_at + SEARCH_DEBOUNCE));
+        assert_eq!(state.search, "location");
+        assert!(matches!(state.input_mode, InputMode::Search(_)));
+
+        state.handle_key_at(
+            KeyCode::Char('x'),
+            typed_at + SEARCH_DEBOUNCE + Duration::from_millis(1),
+        );
+        state.handle_key_at(
+            KeyCode::Esc,
+            typed_at + SEARCH_DEBOUNCE + Duration::from_millis(1),
+        );
+
+        assert_eq!(state.search, "location");
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert_eq!(state.search_pending_since, None);
+    }
+
+    #[test]
     fn failed_cross_namespace_rename_preserves_the_manifest() {
         let mut state = state();
         state
@@ -3163,22 +3878,114 @@ mod tests {
     fn incremental_field_filters_and_unsaved_quit_prompt_work() {
         let mut state = state();
         state.set_search("package:engine property:location offset:0x20".into());
-        assert!(state.filtered_rows.len() >= 4);
+        assert_eq!(state.browser_row_count, 1);
         assert!(state.browser_rows.iter().any(|row| {
-            matches!(&row.node, BrowserNode::Property(property) if property.selector.property == "Location")
+            matches!(
+                &row.node,
+                BrowserNode::SearchResult {
+                    target: BrowserIdentity::Property { name, .. },
+                    ..
+                } if name == "Location"
+            )
         }));
         state.dirty = true;
         state.request_quit();
         assert!(state.quit_confirmation);
         assert!(!state.should_quit);
+        assert!(rendered(&mut state).contains("Quit without saving?"));
         state.request_quit();
         assert!(state.should_quit);
     }
 
     #[test]
+    fn normal_mode_supports_vim_vertical_boundaries_and_clean_escape_quit() {
+        let mut state = state();
+        state.set_search("kind:property".into());
+        assert!(state.browser_row_count > 1);
+
+        state.handle_key(KeyCode::Char('j'));
+        assert_eq!(state.browser_selection, 1);
+        state.handle_key(KeyCode::Char('k'));
+        assert_eq!(state.browser_selection, 0);
+
+        state.handle_key(KeyCode::Char('G'));
+        assert_eq!(state.browser_selection, state.browser_row_count - 1);
+        state.handle_key(KeyCode::Char('g'));
+        state.handle_key(KeyCode::Char('g'));
+        assert_eq!(state.browser_selection, 0);
+
+        state.handle_key(KeyCode::Esc);
+        assert!(state.should_quit);
+
+        let mut ctrl_c_state = super::tests::state();
+        ctrl_c_state.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(ctrl_c_state.should_quit);
+    }
+
+    #[test]
+    fn execute_key_opens_progress_popup_before_generation() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "dumper_tui_progress_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let mut state = TuiState::new(
+            eager_fixture(),
+            SelectionManifest::default(),
+            directory.join("manifest.toml"),
+            directory.join("offsets.rs"),
+        );
+
+        state.handle_key(KeyCode::Char('X'));
+
+        let screen = rendered(&mut state);
+        assert!(screen.contains("Save and generate"));
+        assert!(screen.contains("Saving manifest"));
+        assert!(screen.contains("0%"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn vim_horizontal_motion_pans_only_the_focused_pane() {
+        let mut state = state();
+        select(&mut state, "Location");
+        state
+            .add_selected_with_alias(
+                "THIS_IS_A_VERY_LONG_SELECTED_OFFSET_ALIAS_FOR_HORIZONTAL_SCROLLING".into(),
+            )
+            .unwrap();
+        state.active_pane = Pane::Saved;
+        let before = rendered(&mut state);
+        assert!(before.contains("THIS_IS_A_VERY_LONG_SELECTED_OFFSET_ALIAS"));
+
+        state.handle_key(KeyCode::Char('l'));
+
+        let after = rendered(&mut state);
+        assert_ne!(after, before);
+        assert_eq!(state.saved_horizontal_scroll, 4);
+        assert_eq!(state.browser_horizontal_scroll, 0);
+        assert_eq!(state.details_horizontal_scroll, 0);
+
+        state.handle_key(KeyCode::Char('h'));
+        assert_eq!(state.saved_horizontal_scroll, 0);
+
+        state.active_pane = Pane::Details;
+        let details_before = rendered(&mut state);
+        state.handle_key(KeyCode::Right);
+        let details_after = rendered(&mut state);
+        assert_ne!(details_after, details_before);
+        assert_eq!(state.details_horizontal_scroll, 4);
+        assert_eq!(state.saved_horizontal_scroll, 0);
+    }
+
+    #[test]
     fn automatic_discoveries_are_visible_but_not_editable_selections() {
         let mut state = state();
-        state.index.runtime_discoveries[0].outcome =
+        Arc::make_mut(&mut state.index).runtime_discoveries[0].outcome =
             crate::sdk_snapshot::DiscoveryOutcome::Unsupported {
                 diagnostic: "runtime state was unsuitable".into(),
             };
@@ -3239,7 +4046,7 @@ mod tests {
         let manifest_path = directory.join("offset-selections.toml");
         let output_path = directory.join("offsets.rs");
         let mut state = TuiState::new(
-            fixture(),
+            eager_fixture(),
             SelectionManifest::default(),
             manifest_path.clone(),
             output_path.clone(),
@@ -3251,7 +4058,8 @@ mod tests {
         select(&mut state, "Owner");
         state.add_selected_with_alias("ACTOR_OWNER".into()).unwrap();
 
-        state.handle_key(KeyCode::Char('g'));
+        state.handle_key(KeyCode::Char('X'));
+        drive_save_progress(&mut state);
         assert!(state.message.contains("move these items out of Unassigned"));
         focus_layout_row(
             &mut state,
@@ -3335,10 +4143,22 @@ mod tests {
         );
 
         state.handle_key(KeyCode::Char('s'));
+        drive_save_progress(&mut state);
         assert!(manifest_path.exists());
         let persisted = crate::offset_generator::load_manifest(&manifest_path).unwrap();
         assert_eq!(persisted.layout, state.manifest.layout);
-        state.handle_key(KeyCode::Char('g'));
+        state.handle_key(KeyCode::Char('X'));
+        assert!(rendered(&mut state).contains("Save and generate"));
+        assert!(state.advance_save_progress());
+        let generating = rendered(&mut state);
+        assert!(generating.contains("Generating artifacts"));
+        assert!(generating.contains("50%"));
+        assert!(state.advance_save_progress());
+        let complete = rendered(&mut state);
+        assert!(complete.contains("Complete"));
+        assert!(complete.contains("100%"));
+        assert!(state.advance_save_progress());
+        assert!(state.save_progress.is_none());
 
         let generated = std::fs::read_to_string(&output_path).unwrap();
         assert!(generated.contains("pub const ACTOR_LOCATION: u64 = 0x20;"));
@@ -3355,7 +4175,8 @@ mod tests {
         state.handle_key(KeyCode::End);
         state.handle_key(KeyCode::Enter);
         state.output_path = directory.join("blocked.rs");
-        state.handle_key(KeyCode::Char('g'));
+        state.handle_key(KeyCode::Char('X'));
+        drive_save_progress(&mut state);
         assert!(state.message.contains("move these items out of Unassigned"));
         focus_layout_row(
             &mut state,
@@ -3367,17 +4188,64 @@ mod tests {
     }
 
     #[test]
+    fn runtime_execute_progress_finishes_with_save_and_publish() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "dumper_runtime_tui_progress_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let mut state = TuiState::new_for_runtime_selection(
+            fixture(),
+            SelectionManifest::default(),
+            directory.join("manifest.toml"),
+        );
+
+        state.handle_key(KeyCode::Char('X'));
+        assert!(rendered(&mut state).contains("Save and publish"));
+        drive_save_progress(&mut state);
+
+        assert!(state.should_quit);
+        assert!(matches!(
+            state.exit_action,
+            Some(RuntimeSelectionAction::SaveAndPublish(_))
+        ));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn sdk_browser_is_a_collapsible_package_aggregate_property_tree() {
         let mut state = state();
         assert!(state.browser_rows.iter().all(|row| row.depth == 0));
         state.browser_selection = state
             .browser_rows
             .iter()
-            .position(|row| matches!(&row.node, BrowserNode::Package(name) if name == "Engine"))
+            .position(|row| matches!(&row.node, BrowserNode::PackagePath { label, .. } if label == "Engine"))
+            .unwrap();
+        state.navigate_selected().unwrap();
+        state.browser_selection = state
+            .browser_rows
+            .iter()
+            .position(|row| {
+                row.depth == 1
+                    && matches!(&row.node, BrowserNode::PackagePath { label, .. } if label == "Script")
+            })
+            .unwrap();
+        state.navigate_selected().unwrap();
+        state.browser_selection = state
+            .browser_rows
+            .iter()
+            .position(|row| {
+                row.depth == 2
+                    && matches!(&row.node, BrowserNode::Package(name) if name == "Engine")
+            })
             .unwrap();
         state.navigate_selected().unwrap();
         assert!(state.browser_rows.iter().any(|row| {
-            row.depth == 1
+            row.depth == 3
                 && matches!(&row.node, BrowserNode::Aggregate { identity, .. } if identity.owner == "Actor")
         }));
         state.browser_selection = state
@@ -3389,7 +4257,7 @@ mod tests {
             .unwrap();
         state.navigate_selected().unwrap();
         assert!(state.browser_rows.iter().any(|row| {
-            row.depth == 3
+            row.depth == 5
                 && matches!(&row.node, BrowserNode::Property(property) if property.selector.property == "Location")
         }));
     }
@@ -3435,11 +4303,11 @@ mod tests {
             owner_kind: AggregateKind::Class,
             owner: "Duplicate".into(),
         };
-        let actor_aggregate = &mut state.index.packages.get_mut("Engine").unwrap().classes[0];
+        let index = Arc::make_mut(&mut state.index);
+        let actor_aggregate = &mut index.packages.get_mut("Engine").unwrap().classes[0];
         actor_aggregate.super_cpp_name = Some("ABaseActor".into());
         actor_aggregate.functions.push(function.clone());
-        state
-            .index
+        index
             .packages
             .get_mut("Engine")
             .unwrap()
@@ -3450,22 +4318,22 @@ mod tests {
                 "ABaseActor",
                 vec![function.clone()],
             ));
-        state.index.packages.insert(
+        index.packages.insert(
             "First".into(),
             SdkPackage {
                 classes: vec![class("First", "Duplicate", "UDuplicate", vec![])],
                 ..SdkPackage::default()
             },
         );
-        state.index.packages.insert(
+        index.packages.insert(
             "Second".into(),
             SdkPackage {
                 classes: vec![class("Second", "Duplicate", "UDuplicate", vec![])],
                 ..SdkPackage::default()
             },
         );
-        state.index.populate_test_declaration_relationships();
-        state.index.replace_relationships(
+        index.populate_test_declaration_relationships();
+        index.replace_relationships(
             &SdkDeclarationIdentity::Aggregate(actor.clone()),
             SdkDeclarationRelationshipKind::Extends,
             vec![SdkDeclarationRelationship::resolved(
@@ -3474,7 +4342,7 @@ mod tests {
                 SdkDeclarationIdentity::Aggregate(base.clone()),
             )],
         );
-        state.index.replace_relationships(
+        index.replace_relationships(
             &SdkDeclarationIdentity::Aggregate(actor.clone()),
             SdkDeclarationRelationshipKind::Implements,
             vec![
@@ -3494,7 +4362,7 @@ mod tests {
             owner: actor.clone(),
             name: "Tick".into(),
         });
-        state.index.replace_relationships(
+        index.replace_relationships(
             &tick,
             SdkDeclarationRelationshipKind::Overrides,
             vec![SdkDeclarationRelationship::resolved(
@@ -3506,7 +4374,7 @@ mod tests {
                 }),
             )],
         );
-        state.index.verify().unwrap();
+        index.verify().unwrap();
         state.expanded_packages.insert("Engine".into());
         state.expanded_aggregates.insert(actor.clone());
         state.rebuild_browser();
@@ -3532,15 +4400,34 @@ mod tests {
         assert!(state.browser_rows.iter().any(|row| {
             matches!(
                 &row.node,
+                BrowserNode::SearchResult {
+                    target: BrowserIdentity::Aggregate(identity),
+                    ..
+                } if *identity == actor
+            )
+        }));
+        state.browser_selection = state
+            .browser_rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    &row.node,
+                    BrowserNode::SearchResult {
+                        target: BrowserIdentity::Aggregate(identity),
+                        ..
+                    } if *identity == actor
+                )
+            })
+            .unwrap();
+        state.handle_key(KeyCode::Enter);
+        assert!(state.browser_rows.iter().any(|row| {
+            matches!(
+                &row.node,
                 BrowserNode::Relationship(relationship)
                     if relationship.outcome.resolved_target()
                         == Some(&SdkDeclarationIdentity::Aggregate(first.clone()))
             )
         }));
-        assert!(state.browser_rows.iter().any(|row| {
-            matches!(&row.node, BrowserNode::Aggregate { identity, .. } if *identity == actor)
-        }));
-        state.set_search(String::new());
 
         state.browser_selection = state
             .filtered_rows
@@ -3573,11 +4460,7 @@ mod tests {
         state.handle_key(KeyCode::Enter);
         assert_eq!(state.relationship_focus, Some(base.clone()));
         assert!(matches!(
-            state
-                .filtered_rows
-                .get(state.browser_selection)
-                .and_then(|index| state.browser_rows.get(*index))
-                .map(|row| &row.node),
+            state.selected_browser_tree_row().map(|row| &row.node),
             Some(BrowserNode::Aggregate { identity, .. }) if *identity == base
         ));
     }
@@ -3595,7 +4478,7 @@ mod tests {
             owner_kind: AggregateKind::Struct,
             owner: "Vector".into(),
         });
-        state.index.replace_relationships(
+        Arc::make_mut(&mut state.index).replace_relationships(
             &actor,
             SdkDeclarationRelationshipKind::Extends,
             vec![SdkDeclarationRelationship {
@@ -3633,7 +4516,7 @@ mod tests {
         assert!(screen.contains("Candidate (not selected)"));
         assert!(!state.dirty);
 
-        state.index.replace_relationships(
+        Arc::make_mut(&mut state.index).replace_relationships(
             &actor,
             SdkDeclarationRelationshipKind::Extends,
             vec![SdkDeclarationRelationship::missing(
@@ -3659,7 +4542,7 @@ mod tests {
         assert!(screen.contains("Status: missing"));
         assert!(screen.contains("Diagnostic:"));
 
-        state.index.replace_relationships(
+        Arc::make_mut(&mut state.index).replace_relationships(
             &actor,
             SdkDeclarationRelationshipKind::Extends,
             vec![SdkDeclarationRelationship {
@@ -3699,7 +4582,18 @@ mod tests {
         state.toggle_selected_layout_group();
         state.layout_sort = LayoutSort::Name;
         state.apply_layout_sort().unwrap();
-        assert_eq!(state.manifest.layout.groups[0].items.len(), 2);
+        assert_eq!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == crate::selected_layout::DECODER_GROUP)
+                .unwrap()
+                .items
+                .len(),
+            2
+        );
 
         state.manifest.layout.add_group("Actor".into()).unwrap();
         select(&mut state, "Location");
@@ -3745,6 +4639,7 @@ mod tests {
     fn rendered(state: &mut TuiState) -> String {
         const WIDTH: u16 = 120;
         const HEIGHT: u16 = 34;
+        state.browser.select_rank(state.browser_selection);
         let backend = ratatui::backend::TestBackend::new(WIDTH, HEIGHT);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| draw(frame, state)).unwrap();
@@ -3757,6 +4652,19 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn drive_save_progress(state: &mut TuiState) {
+        for _ in 0..4 {
+            if state.save_progress.is_none() {
+                return;
+            }
+            assert!(state.advance_save_progress());
+        }
+        assert!(
+            state.save_progress.is_none(),
+            "save progress did not finish"
+        );
     }
 
     #[test]
@@ -3842,7 +4750,17 @@ mod tests {
         state.handle_key(KeyCode::Char(' '));
         state.handle_key(KeyCode::End);
         assert!(rendered(&mut state).contains("GRABBED item B"));
-        assert_eq!(state.manifest.layout.groups[1].items, ["A", "C", "B"]);
+        assert_eq!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == "World")
+                .unwrap()
+                .items,
+            ["A", "C", "B"]
+        );
         assert!(
             matches!(state.selected_layout_row(), Some(LayoutRow::Item { name, .. }) if name == "B")
         );
@@ -3860,7 +4778,17 @@ mod tests {
         state.handle_key(KeyCode::Char(' '));
         state.handle_key(KeyCode::Home);
         state.handle_key(KeyCode::Char(' '));
-        assert_eq!(state.manifest.layout.groups[1].items, ["B", "A", "C"]);
+        assert_eq!(
+            state
+                .manifest
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == "World")
+                .unwrap()
+                .items,
+            ["B", "A", "C"]
+        );
         assert!(state.dirty);
         assert!(
             matches!(state.selected_layout_row(), Some(LayoutRow::Item { name, .. }) if name == "B")
@@ -3888,7 +4816,7 @@ mod tests {
                 .iter()
                 .map(|group| group.name.as_str())
                 .collect::<Vec<_>>(),
-            ["Name Decoders", "Actor", "World", "Unassigned"]
+            ["Core", "Name Decoders", "Actor", "World", "Unassigned"]
         );
         assert!(matches!(
             state.selected_layout_row(),

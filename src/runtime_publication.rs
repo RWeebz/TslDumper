@@ -184,6 +184,10 @@ pub enum RootOperation {
 pub struct GNamesRootRecipe {
     pub storage_rva: HexU32,
     pub operations: Vec<RootOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_storage_rva: Option<HexU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_resume_operation: Option<u32>,
     pub chunks_member_offset: HexU32,
     pub element_count_member_offset: HexU32,
     pub chunk_count_member_offset: HexU32,
@@ -733,6 +737,8 @@ fn gnames_recipe(value: &crate::sdk_snapshot::GNamesValue) -> anyhow::Result<GNa
     Ok(GNamesRootRecipe {
         storage_rva: HexU32(value.storage_rva),
         operations,
+        inner_storage_rva: value.inner_storage_rva.map(HexU32),
+        inner_resume_operation: value.inner_resume_operation,
         chunks_member_offset: HexU32(value.pointer_read_offset),
         element_count_member_offset: HexU32(value.element_count_offset),
         chunk_count_member_offset: HexU32(value.chunk_count_offset),
@@ -1115,6 +1121,28 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
         document.gnames.value.storage_rva,
         document.build.image_size,
     )?;
+    if document.gnames.value.inner_storage_rva.is_some()
+        != document.gnames.value.inner_resume_operation.is_some()
+    {
+        anyhow::bail!(
+            "GNAMES inner checkpoint must retain both storage and resume-operation evidence"
+        );
+    }
+    if let (Some(inner), Some(resume)) = (
+        document.gnames.value.inner_storage_rva,
+        document.gnames.value.inner_resume_operation,
+    ) {
+        validate_storage_rva("GNAMES inner storage", inner, document.build.image_size)?;
+        if resume == 0
+            || usize::try_from(resume).map_or(true, |resume| {
+                resume >= document.gnames.value.operations.len()
+            })
+        {
+            anyhow::bail!(
+                "GNAMES inner checkpoint resume operation is outside the complete root recipe"
+            );
+        }
+    }
     validate_storage_rva(
         "GOBJECTS array storage",
         document.gobjects.value.array_storage_rva,
@@ -1569,7 +1597,7 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub struct GNamesRootRecipe {{ pub storage_rva: u32, pub operations: &'static [RootOperation], pub chunks_member_offset: u32, pub element_count_member_offset: u32, pub chunk_count_member_offset: u32, pub count_width: u32, pub chunks_pointer: PointerDecoding, pub element_count: PointerDecoding, pub chunk_count: PointerDecoding, pub entry_pointer_decodings: &'static [PointerDecoding], pub entry_header: PointerDecoding }}"
+        "pub struct GNamesRootRecipe {{ pub storage_rva: u32, pub operations: &'static [RootOperation], pub inner_storage_rva: Option<u32>, pub inner_resume_operation: Option<usize>, pub chunks_member_offset: u32, pub element_count_member_offset: u32, pub chunk_count_member_offset: u32, pub count_width: u32, pub chunks_pointer: PointerDecoding, pub element_count: PointerDecoding, pub chunk_count: PointerDecoding, pub entry_pointer_decodings: &'static [PointerDecoding], pub entry_header: PointerDecoding }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
@@ -1663,8 +1691,16 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "];")?;
     writeln!(
         output,
-        "pub const GNAMES: GNamesRootRecipe = GNamesRootRecipe {{ storage_rva: 0x{:X}, operations: GNAMES_OPERATIONS, chunks_member_offset: 0x{:X}, element_count_member_offset: 0x{:X}, chunk_count_member_offset: 0x{:X}, count_width: 0x{:X}, chunks_pointer: {}, element_count: {}, chunk_count: {}, entry_pointer_decodings: GNAMES_ENTRY_POINTER_DECODINGS, entry_header: {} }};",
+        "pub const GNAMES: GNamesRootRecipe = GNamesRootRecipe {{ storage_rva: 0x{:X}, operations: GNAMES_OPERATIONS, inner_storage_rva: {}, inner_resume_operation: {}, chunks_member_offset: 0x{:X}, element_count_member_offset: 0x{:X}, chunk_count_member_offset: 0x{:X}, count_width: 0x{:X}, chunks_pointer: {}, element_count: {}, chunk_count: {}, entry_pointer_decodings: GNAMES_ENTRY_POINTER_DECODINGS, entry_header: {} }};",
         catalog.gnames.storage_rva.0,
+        catalog
+            .gnames
+            .inner_storage_rva
+            .map_or_else(|| "None".into(), |value| format!("Some(0x{:X})", value.0)),
+        catalog
+            .gnames
+            .inner_resume_operation
+            .map_or_else(|| "None".into(), |value| format!("Some({value})")),
         catalog.gnames.chunks_member_offset.0,
         catalog.gnames.element_count_member_offset.0,
         catalog.gnames.chunk_count_member_offset.0,
@@ -2234,10 +2270,7 @@ fn write_authoritative_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdk_snapshot::{
-        DiscoveryOutcome, RuntimePathEdge, RuntimePathLocation, RuntimePathRole,
-        RuntimeTransitionKind, ValidationEvidence, ValidationPredicate,
-    };
+    use crate::sdk_snapshot::{DiscoveryOutcome, ValidationEvidence, ValidationPredicate};
     use std::collections::BTreeMap;
 
     fn validation(predicate: ValidationPredicate) -> ValidationEvidence {
@@ -2271,29 +2304,13 @@ mod tests {
                     .validations
                     .push(validation(ValidationPredicate::ExactClassMembership));
             }
-            if record.id == RuntimeOffsetId::ActorsArray {
-                record
-                    .path
-                    .as_mut()
-                    .expect("fixture ActorsArray path")
-                    .edges
-                    .insert(
-                        0,
-                        RuntimePathEdge {
-                            source: RuntimePathRole::World,
-                            destination: RuntimePathRole::Level,
-                            location: RuntimePathLocation::MemberOffset(0x70),
-                            pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
-                            transition: RuntimeTransitionKind::UObject,
-                        },
-                    );
-            }
         }
         SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::new(),
             bootstrap_discoveries,
             runtime_discoveries,

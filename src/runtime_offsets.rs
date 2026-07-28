@@ -5643,11 +5643,21 @@ mod tests {
     }
 
     fn actor_fixture(field_offset: u32) -> (FakeMemory, ObjectSnapshot, BTreeSet<u64>, u64) {
+        actor_fixture_with_layout(field_offset, 0, 8, 12, 0x1_5000, 0x1_3000, 0x1_4000)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn actor_fixture_with_layout(
+        field_offset: u32,
+        data_member_offset: u32,
+        count_member_offset: u32,
+        capacity_member_offset: u32,
+        array_data: u64,
+        actor_a: u64,
+        actor_b: u64,
+    ) -> (FakeMemory, ObjectSnapshot, BTreeSet<u64>, u64) {
         let actor_class = 0x1_1000;
         let level = 0x1_2000;
-        let actor_a = 0x1_3000;
-        let actor_b = 0x1_4000;
-        let array_data = 0x1_5000;
         let objects = ObjectSnapshot::from_objects(vec![
             object(actor_class, 0, "Actor"),
             object(actor_a, actor_class, "ActorA"),
@@ -5656,9 +5666,10 @@ mod tests {
         let actor_classes = BTreeSet::from([actor_class]);
         let mut memory = FakeMemory::new();
         memory.write(level + 0x20, &[0; 0x70]);
-        memory.write_u64(level + field_offset as u64, array_data);
-        memory.write_u32(level + field_offset as u64 + 8, 2);
-        memory.write_u32(level + field_offset as u64 + 12, 2);
+        let header = level + u64::from(field_offset);
+        memory.write_u64(header + u64::from(data_member_offset), array_data);
+        memory.write_u32(header + u64::from(count_member_offset), 2);
+        memory.write_u32(header + u64::from(capacity_member_offset), 2);
         memory.write_u64(array_data, actor_a);
         memory.write_u64(array_data + 8, actor_b);
         (memory, objects, actor_classes, level)
@@ -5737,6 +5748,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6194,6 +6206,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6567,6 +6580,63 @@ mod tests {
     }
 
     #[test]
+    fn actor_array_discovery_follows_independently_relocated_geometry_and_addresses() {
+        for (
+            field_offset,
+            data_member_offset,
+            count_member_offset,
+            capacity_member_offset,
+            array_data,
+            actor_a,
+            actor_b,
+        ) in [
+            (0x30, 0, 8, 12, 0x1_5000, 0x1_3000, 0x1_4000),
+            (0x68, 8, 0, 4, 0x1_A000, 0x1_8000, 0x1_9000),
+        ] {
+            let (memory, objects, actor_classes, level) = actor_fixture_with_layout(
+                field_offset,
+                data_member_offset,
+                count_member_offset,
+                capacity_member_offset,
+                array_data,
+                actor_a,
+                actor_b,
+            );
+            let (build, capture_id) = provenance();
+
+            let discovery = discover_actor_array_candidate(
+                &memory,
+                &IdentityDecrypt,
+                ActorArrayProbe {
+                    level_address: level,
+                    objects: &objects,
+                    actor_class_addresses: &actor_classes,
+                    window: CandidateWindow {
+                        start: 0x20,
+                        end_exclusive: 0x80,
+                        alignment: 8,
+                    },
+                    array_layout_span: 16,
+                    build,
+                    capture_id,
+                },
+            );
+
+            assert_eq!(
+                discovery.0.outcome.value(),
+                Some(&RuntimeDiscoveryValue::ActorArrayPath {
+                    level_to_container_offset: 0,
+                    array_field_offset: field_offset,
+                    data_member_offset,
+                    count_member_offset,
+                    capacity_member_offset,
+                })
+            );
+            assert_eq!(discovery.1, vec![actor_a, actor_b]);
+        }
+    }
+
+    #[test]
     fn old_direct_level_actor_array_is_rejected_as_an_incompatible_path() {
         let package = object(0x1_0000, 0, "/Script/Engine");
         let world_class = ObjectInfo {
@@ -6611,6 +6681,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6743,6 +6814,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -6957,6 +7029,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -7102,6 +7175,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -7405,6 +7479,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -8618,6 +8693,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -8689,6 +8765,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -8737,6 +8814,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -8796,6 +8874,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -9046,6 +9125,7 @@ mod tests {
                 authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
                 provenance: SdkProvenance { build, capture_id },
                 declaration_relationships: Vec::new(),
+                enum_references: Vec::new(),
                 packages: BTreeMap::from([(
                     "Engine".into(),
                     SdkPackage {

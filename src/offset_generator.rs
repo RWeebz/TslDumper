@@ -5,20 +5,27 @@ use crate::sdk_snapshot::{
     RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId, SdkSelector, SdkSnapshot,
     SemanticAnchor, ValidationEvidence, WordDecoder32,
 };
-use crate::selected_layout::{DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, SelectedOffsetLayout};
+use crate::selected_layout::{
+    CORE_ITEMS, DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, SelectedOffsetLayout,
+};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 7;
+pub const SELECTION_SCHEMA_VERSION: u32 = 9;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
+
+pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 1;
 
 const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
     "XENUINE_DECRYPT",
     "GOBJECTS",
+    "GOBJECTS_ARRAY_STORAGE",
+    "GOBJECTS_COUNT_STORAGE",
     "GNAMES",
+    "GNAMES_INNER_STORAGE",
     "GNAMES_PTR_READ",
     "CHUNK_SIZE",
     "GNAMES_CHUNK_SIZE",
@@ -57,6 +64,8 @@ pub struct SelectionManifest {
     #[serde(default)]
     pub runtime_targets: BTreeSet<crate::runtime_selection::RuntimeDiscoveryTargetId>,
     pub compatibility: crate::runtime_selection::RuntimeCompatibilityOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_consumer_coverage: Option<ExternalConsumerCoverageContract>,
     pub layout: SelectedOffsetLayout,
 }
 
@@ -68,6 +77,7 @@ impl Default for SelectionManifest {
             reflection: Vec::new(),
             runtime_targets: BTreeSet::new(),
             compatibility: crate::runtime_selection::RuntimeCompatibilityOptions::default(),
+            external_consumer_coverage: None,
             layout: SelectedOffsetLayout::default(),
         }
     }
@@ -85,8 +95,9 @@ impl SelectionManifest {
 
     pub fn planned_output_symbols(&self) -> anyhow::Result<BTreeSet<String>> {
         let request = self.runtime_request()?;
-        let mut output = [DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER]
+        let mut output = CORE_ITEMS
             .into_iter()
+            .chain([DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER])
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         output.extend(self.reflection.iter().map(|entry| entry.name.clone()));
@@ -98,11 +109,18 @@ impl SelectionManifest {
                     .map(|name| (*name).to_owned()),
             );
         }
-        for target in &request.selected_targets {
+        for target in &request.expanded_targets {
             output.insert(target.recipe_symbol().into());
         }
         if request.compatibility.local_player_alias {
             output.insert("LOCAL_PLAYER".into());
+        }
+        if self
+            .external_consumer_coverage
+            .as_ref()
+            .is_some_and(ExternalConsumerCoverageContract::requires_object_id)
+        {
+            output.insert("OBJECT_ID".into());
         }
         Ok(output)
     }
@@ -114,22 +132,261 @@ impl SelectionManifest {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalConsumerCoverageContract {
+    pub version: u32,
+    pub entries: Vec<ExternalConsumerCoverageEntry>,
+}
+
+impl ExternalConsumerCoverageContract {
+    /// The reviewed semantic inventory from the external `address.rs` audit.
+    /// It intentionally contains no numeric value, address, RVA, pointer
+    /// recipe, or previous capture result.
+    pub fn external_address_table_v1() -> Self {
+        use ExternalConsumerAuthorityClass as Authority;
+        use ExternalConsumerCompatibility as Compatibility;
+        use ExternalConsumerCoverageMapping as Mapping;
+
+        let canonical =
+            |external_name: &str, item: &str, authority| ExternalConsumerCoverageEntry {
+                external_name: external_name.into(),
+                mapping: Mapping::CanonicalItem {
+                    item: item.into(),
+                    authority,
+                },
+            };
+        let compatibility = |external_name: &str, mapping| ExternalConsumerCoverageEntry {
+            external_name: external_name.into(),
+            mapping: Mapping::Compatibility { mapping },
+        };
+        let unresolved = |external_name: &str, discovery| ExternalConsumerCoverageEntry {
+            external_name: external_name.into(),
+            mapping: Mapping::Unresolved {
+                discovery,
+                missing_authority: ExternalConsumerMissingAuthority::RuntimeSemanticDiscovery,
+            },
+        };
+
+        Self {
+            version: EXTERNAL_CONSUMER_COVERAGE_VERSION,
+            entries: vec![
+                canonical("XENUINE_DECRYPT", "XENUINE_DECRYPT", Authority::Core),
+                canonical("UWORLD", "UWORLD", Authority::Core),
+                compatibility("GNAMES", Compatibility::GNamesRootAndInnerCheckpoint),
+                compatibility("GNAMES_PTR_READ", Compatibility::GNamesRootOperations),
+                canonical("CHUNK_SIZE", "CHUNK_SIZE", Authority::Core),
+                canonical(
+                    "CURRENT_LEVEL",
+                    "CURRENT_LEVEL",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "GAME_INSTANCE",
+                    "GAME_INSTANCE",
+                    Authority::RuntimeSemanticDiscovery,
+                ),
+                compatibility("LOCAL_PLAYER", Compatibility::LocalPlayersArray),
+                compatibility("ACTORS_ARRAY", Compatibility::ActorListSplit),
+                canonical(
+                    "PLAYER_CONTROLLER",
+                    "PLAYER_CONTROLLER",
+                    Authority::RuntimeSemanticDiscovery,
+                ),
+                canonical("LOCAL_PAWN", "LOCAL_PAWN", Authority::GObjectsReflection),
+                canonical(
+                    "CONTROLLER_PAWN",
+                    "CONTROLLER_PAWN",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "PLAYER_CAMERA_MANAGER",
+                    "PLAYER_CAMERA_MANAGER",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "ROOT_COMPONENT",
+                    "ROOT_COMPONENT",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "SPECTATED_COUNT",
+                    "SPECTATED_COUNT",
+                    Authority::GObjectsReflection,
+                ),
+                canonical("TEAM_ID", "TEAM_ID", Authority::GObjectsReflection),
+                canonical("GENDER", "GENDER", Authority::GObjectsReflection),
+                unresolved("BONE_ARRAY", RuntimeOffsetId::BoneArray),
+                canonical("MESH", "MESH", Authority::GObjectsReflection),
+                unresolved("COMPONENT_TO_WORLD", RuntimeOffsetId::ComponentToWorld),
+                unresolved(
+                    "ACTOR_ROOT_COMPONENT_POSITION",
+                    RuntimeOffsetId::RootComponentTranslation,
+                ),
+                unresolved("COMPONENT_VELOCITY", RuntimeOffsetId::ComponentVelocity),
+                canonical(
+                    "CAMERA_CACHE_FOV",
+                    "CAMERA_CACHE_FOV",
+                    Authority::DeterministicComposition,
+                ),
+                canonical(
+                    "CAMERA_CACHE_LOCATION",
+                    "CAMERA_CACHE_LOCATION",
+                    Authority::DeterministicComposition,
+                ),
+                canonical(
+                    "CAMERA_CACHE_ROTATION",
+                    "CAMERA_CACHE_ROTATION",
+                    Authority::DeterministicComposition,
+                ),
+                canonical(
+                    "WEAPON_PROCESSOR",
+                    "WEAPON_PROCESSOR",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "EQUIPPED_WEAPONS",
+                    "EQUIPPED_WEAPONS",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "CURRENT_WEAPON_INDEX",
+                    "CURRENT_WEAPON_INDEX",
+                    Authority::DeterministicComposition,
+                ),
+                canonical(
+                    "WEAPON_TRAJECTORY_DATA",
+                    "WEAPON_TRAJECTORY_DATA",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "TRAJECTORY_CONFIG",
+                    "TRAJECTORY_CONFIG",
+                    Authority::GObjectsReflection,
+                ),
+                unresolved("TRAJECTORY_GRAVITY_Z", RuntimeOffsetId::TrajectoryGravityZ),
+                compatibility(
+                    "MESH_3P",
+                    Compatibility::CanonicalItem {
+                        item: "MESH_3P_WEAPON".into(),
+                    },
+                ),
+                canonical(
+                    "FIRING_ATTACH_POINT",
+                    "FIRING_ATTACH_POINT",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "SCOPING_ATTACH_POINT",
+                    "SCOPING_ATTACH_POINT",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "WEAPON_CONFIG_WEAPON_CLASS",
+                    "WEAPON_CONFIG_WEAPON_CLASS",
+                    Authority::DeterministicComposition,
+                ),
+                canonical(
+                    "BALLISTIC_CURVE",
+                    "BALLISTIC_CURVE",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "FLOAT_CURVES",
+                    "FLOAT_CURVES",
+                    Authority::GObjectsReflection,
+                ),
+                canonical("KEYS", "KEYS", Authority::GObjectsReflection),
+                canonical(
+                    "ANIM_SCRIPT_INSTANCE",
+                    "ANIM_SCRIPT_INSTANCE",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "VEHICLE_RIDER_COMPONENT",
+                    "VEHICLE_RIDER_COMPONENT",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "LAST_VEHICLE_PAWN",
+                    "LAST_VEHICLE_PAWN",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "REPLICATED_MOVEMENT",
+                    "REPLICATED_MOVEMENT",
+                    Authority::DeterministicComposition,
+                ),
+                canonical("SEAT_INDEX", "SEAT_INDEX", Authority::GObjectsReflection),
+                canonical("OBJECT_ID", "OBJECT_ID", Authority::CoreSupporting),
+            ],
+        }
+    }
+
+    pub fn requires_object_id(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                &entry.mapping,
+                ExternalConsumerCoverageMapping::CanonicalItem { item, .. }
+                    if item == "OBJECT_ID"
+            )
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalConsumerCoverageEntry {
+    pub external_name: String,
+    #[serde(flatten)]
+    pub mapping: ExternalConsumerCoverageMapping,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalConsumerCoverageMapping {
+    CanonicalItem {
+        item: String,
+        authority: ExternalConsumerAuthorityClass,
+    },
+    Compatibility {
+        mapping: ExternalConsumerCompatibility,
+    },
+    Unresolved {
+        discovery: RuntimeOffsetId,
+        missing_authority: ExternalConsumerMissingAuthority,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalConsumerAuthorityClass {
+    Core,
+    CoreSupporting,
+    GObjectsReflection,
+    RuntimeSemanticDiscovery,
+    DeterministicComposition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalConsumerCompatibility {
+    GNamesRootAndInnerCheckpoint,
+    GNamesRootOperations,
+    LocalPlayersArray,
+    ActorListSplit,
+    CanonicalItem { item: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalConsumerMissingAuthority {
+    RuntimeSemanticDiscovery,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestReviewLoad {
     pub manifest: SelectionManifest,
     pub migrated_from_schema: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SchemaFiveSelectionManifest {
-    schema_version: u32,
-    profile: OutputProfile,
-    #[serde(default)]
-    reflection: Vec<ReflectionSelection>,
-    #[serde(default)]
-    runtime_targets: BTreeSet<crate::runtime_selection::RuntimeDiscoveryTargetId>,
-    compatibility: crate::runtime_selection::RuntimeCompatibilityOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,12 +660,18 @@ pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
         .and_then(|value| u32::try_from(value).ok());
     if schema_version == Some(4) {
         anyhow::bail!(
-            "selection manifest schema 4 predates Runtime Discovery Targets and the Selected Offset Layout; rebuild and save a schema-7 manifest instead of silently inserting publication intent"
+            "selection manifest schema 4 predates Runtime Publication Selection, the locked Combined Selected Offset Layout, and External Consumer Coverage; rebuild and save a schema-9 manifest instead of silently inserting publication intent"
         );
     }
     if schema_version == Some(5) {
         anyhow::bail!(
-            "selection manifest schema 5 has no Selected Offset Layout; open it in the interactive TUI for explicit schema-7 grouping review"
+            "selection manifest schema 5 predates locked Core layout items, Runtime Publication Selection, and External Consumer Coverage; create a schema-9 manifest"
+        );
+    }
+    if matches!(schema_version, Some(7 | 8)) {
+        anyhow::bail!(
+            "selection manifest schema {} requires explicit interactive migration to schema 9 so dependency-closed recipes and External Consumer Coverage are reviewed",
+            schema_version.expect("matched schema")
         );
     }
     let manifest: SelectionManifest = toml::from_str(&contents)
@@ -430,38 +693,32 @@ pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestRe
         .ok()
         .and_then(|value| value.get("schema_version")?.as_integer())
         .and_then(|value| u32::try_from(value).ok());
-    if schema_version == Some(6) {
-        let mut manifest: SelectionManifest = toml::from_str(&contents)
-            .with_context(|| format!("parse schema-6 selection manifest {}", path.display()))?;
+    if matches!(schema_version, Some(7 | 8)) {
+        let mut manifest: SelectionManifest = toml::from_str(&contents).with_context(|| {
+            format!(
+                "parse schema-{} selection manifest {}",
+                schema_version.expect("matched schema"),
+                path.display()
+            )
+        })?;
         manifest.schema_version = SELECTION_SCHEMA_VERSION;
+        manifest.layout.insert_locked_core_items();
         manifest.reconcile_layout()?;
         validate_manifest(&manifest)?;
         return Ok(ManifestReviewLoad {
             manifest,
-            migrated_from_schema: Some(6),
+            migrated_from_schema: schema_version,
         });
     }
-    if schema_version != Some(5) {
-        return Ok(ManifestReviewLoad {
-            manifest: load_manifest(path)?,
-            migrated_from_schema: None,
-        });
+    if matches!(schema_version, Some(5 | 6)) {
+        anyhow::bail!(
+            "selection manifest schema {} cannot represent Runtime Publication Selection, locked Core identities, and External Consumer Coverage; create a schema-9 manifest",
+            schema_version.expect("matched schema")
+        );
     }
-    let legacy: SchemaFiveSelectionManifest = toml::from_str(&contents)
-        .with_context(|| format!("parse schema-5 selection manifest {}", path.display()))?;
-    let mut manifest = SelectionManifest {
-        schema_version: SELECTION_SCHEMA_VERSION,
-        profile: legacy.profile,
-        reflection: legacy.reflection,
-        runtime_targets: legacy.runtime_targets,
-        compatibility: legacy.compatibility,
-        layout: SelectedOffsetLayout::default(),
-    };
-    manifest.reconcile_layout()?;
-    validate_manifest(&manifest)?;
     Ok(ManifestReviewLoad {
-        manifest,
-        migrated_from_schema: Some(5),
+        manifest: load_manifest(path)?,
+        migrated_from_schema: None,
     })
 }
 
@@ -509,10 +766,123 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
         }
     }
     manifest.runtime_request()?.validate()?;
+    if let Some(coverage) = &manifest.external_consumer_coverage {
+        validate_external_consumer_coverage(coverage)?;
+        if manifest.compatibility.local_player_alias {
+            anyhow::bail!(
+                "External Consumer Coverage maps LOCAL_PLAYER to the canonical LOCAL_PLAYERS array and cannot emit the deprecated singular compatibility alias"
+            );
+        }
+        let planned = manifest.planned_output_symbols()?;
+        for item in external_coverage_required_items(coverage) {
+            if !planned.contains(&item) {
+                anyhow::bail!(
+                    "External Consumer Coverage requires canonical item {item}, but publication intent does not plan it"
+                );
+            }
+        }
+    }
     manifest
         .layout
         .validate_plan_for_save(&manifest.planned_output_symbols()?)?;
     Ok(())
+}
+
+pub fn validate_external_consumer_coverage(
+    coverage: &ExternalConsumerCoverageContract,
+) -> anyhow::Result<()> {
+    if coverage.version != EXTERNAL_CONSUMER_COVERAGE_VERSION {
+        anyhow::bail!(
+            "unsupported External Consumer Coverage version {} (expected {})",
+            coverage.version,
+            EXTERNAL_CONSUMER_COVERAGE_VERSION
+        );
+    }
+    let expected = ExternalConsumerCoverageContract::external_address_table_v1()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.external_name, entry.mapping))
+        .collect::<BTreeMap<_, _>>();
+    let mut actual = BTreeMap::new();
+    for entry in &coverage.entries {
+        validate_alias(&entry.external_name)
+            .with_context(|| format!("invalid external consumer symbol {}", entry.external_name))?;
+        if actual
+            .insert(entry.external_name.clone(), entry.mapping.clone())
+            .is_some()
+        {
+            anyhow::bail!(
+                "External Consumer Coverage contains duplicate mapping for {}",
+                entry.external_name
+            );
+        }
+    }
+    let unknown = actual
+        .keys()
+        .filter(|name| !expected.contains_key(*name))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "External Consumer Coverage contains unknown external symbols: {}",
+            unknown.join(", ")
+        );
+    }
+    let missing = expected
+        .keys()
+        .filter(|name| !actual.contains_key(*name))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "External Consumer Coverage is incomplete; missing audited symbols: {}",
+            missing.join(", ")
+        );
+    }
+    for (name, expected_mapping) in expected {
+        if actual.get(&name) != Some(&expected_mapping) {
+            anyhow::bail!(
+                "External Consumer Coverage mapping for {name} does not match the reviewed semantic mapping"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn external_coverage_required_items(
+    coverage: &ExternalConsumerCoverageContract,
+) -> BTreeSet<String> {
+    let mut items = BTreeSet::new();
+    for entry in &coverage.entries {
+        match &entry.mapping {
+            ExternalConsumerCoverageMapping::CanonicalItem { item, .. } => {
+                items.insert(item.clone());
+            }
+            ExternalConsumerCoverageMapping::Compatibility { mapping } => match mapping {
+                ExternalConsumerCompatibility::GNamesRootAndInnerCheckpoint => {
+                    items.extend(["GNAMES".into(), "GNAMES_INNER_STORAGE".into()]);
+                }
+                ExternalConsumerCompatibility::GNamesRootOperations => {
+                    items.insert("GNAMES".into());
+                }
+                ExternalConsumerCompatibility::LocalPlayersArray => {
+                    items.extend(["LOCAL_PLAYERS".into(), "PLAYER_CONTROLLER_RECIPE".into()]);
+                }
+                ExternalConsumerCompatibility::ActorListSplit => {
+                    items.extend([
+                        "ACTOR_LIST_RECIPE".into(),
+                        "ACTOR_CONTAINER".into(),
+                        "ACTORS_ARRAY".into(),
+                    ]);
+                }
+                ExternalConsumerCompatibility::CanonicalItem { item } => {
+                    items.insert(item.clone());
+                }
+            },
+            ExternalConsumerCoverageMapping::Unresolved { .. } => {}
+        }
+    }
+    items
 }
 
 pub fn validate_manifest_for_generation(manifest: &SelectionManifest) -> anyhow::Result<()> {
@@ -1566,6 +1936,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -1652,7 +2023,7 @@ mod tests {
 
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 7);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 9);
         for legacy in [
             "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
             "last_generated_sdk={game_version='old'}",
@@ -1668,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_seven_manifest_round_trips_closed_targets_layout_and_compatibility() {
+    fn schema_nine_manifest_round_trips_closed_targets_layout_and_compatibility() {
         let manifest = reviewed_manifest(SelectionManifest {
             runtime_targets: [
                 crate::runtime_selection::RuntimeDiscoveryTargetId::LocalPawn,
@@ -1697,7 +2068,67 @@ mod tests {
     }
 
     #[test]
-    fn schema_seven_save_only_round_trips_layout_review_errors() {
+    fn external_consumer_coverage_is_a_complete_typed_forty_four_symbol_contract() {
+        let contract = ExternalConsumerCoverageContract::external_address_table_v1();
+        assert_eq!(contract.entries.len(), 44);
+        validate_external_consumer_coverage(&contract).unwrap();
+        assert_eq!(
+            contract
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry.mapping,
+                    ExternalConsumerCoverageMapping::Unresolved { .. }
+                ))
+                .count(),
+            5
+        );
+
+        let mut duplicate = contract.clone();
+        duplicate.entries.push(duplicate.entries[0].clone());
+        assert!(
+            validate_external_consumer_coverage(&duplicate)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate mapping")
+        );
+
+        let mut unknown = contract.clone();
+        unknown.entries[0].external_name = "UNKNOWN_EXTERNAL_SYMBOL".into();
+        assert!(
+            validate_external_consumer_coverage(&unknown)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown external symbols")
+        );
+
+        let mut changed = contract.clone();
+        changed.entries[0].mapping = ExternalConsumerCoverageMapping::CanonicalItem {
+            item: "UWORLD".into(),
+            authority: ExternalConsumerAuthorityClass::Core,
+        };
+        assert!(
+            validate_external_consumer_coverage(&changed)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match the reviewed semantic mapping")
+        );
+
+        let mut unknown_field = serde_json::to_value(&contract).unwrap();
+        unknown_field["entries"][0]["historical_value"] = serde_json::json!("0x1234");
+        assert!(
+            serde_json::from_value::<ExternalConsumerCoverageContract>(unknown_field).is_err(),
+            "the numeric-free coverage wire contract must reject unknown fields"
+        );
+
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("offset-selections.toml");
+        let manifest = load_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.external_consumer_coverage, Some(contract));
+        validate_manifest_for_generation(&manifest).unwrap();
+    }
+
+    #[test]
+    fn schema_nine_save_only_round_trips_layout_review_errors() {
         let root = std::env::temp_dir().join(format!(
             "offset_manifest_review_{}_{}",
             std::process::id(),
@@ -1709,16 +2140,22 @@ mod tests {
         let path = root.join("selection.toml");
         std::fs::create_dir_all(&root).unwrap();
         let mut manifest = SelectionManifest::default();
-        manifest.layout.groups[0]
+        let decoder = manifest
+            .layout
+            .groups
+            .iter()
+            .position(|group| group.name == crate::selected_layout::DECODER_GROUP)
+            .unwrap();
+        manifest.layout.groups[decoder]
             .items
             .push(crate::selected_layout::DECRYPT_NAME_INDEX.into());
-        manifest.layout.groups[0].items.push("ORPHAN".into());
+        manifest.layout.groups[decoder].items.push("ORPHAN".into());
 
         save_manifest(&path, &manifest).unwrap();
         assert_eq!(load_manifest(&path).unwrap(), manifest);
         assert!(validate_manifest_for_generation(&manifest).is_err());
 
-        manifest.layout.groups[0].items.remove(2);
+        manifest.layout.groups[decoder].items.remove(2);
         assert!(
             validate_manifest_for_generation(&manifest)
                 .unwrap_err()
@@ -1751,7 +2188,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_five_can_only_migrate_into_interactive_unassigned_review() {
+    fn schema_five_is_too_old_for_interactive_migration() {
         let root = std::env::temp_dir().join(format!(
             "offset_manifest_schema5_{}_{}",
             std::process::id(),
@@ -1774,50 +2211,59 @@ mod tests {
                 .to_string()
                 .contains("schema 5")
         );
-        let review = load_or_new_manifest_for_review(&path).unwrap();
-        assert_eq!(review.migrated_from_schema, Some(5));
-        assert_eq!(review.manifest.schema_version, SELECTION_SCHEMA_VERSION);
-        let unassigned = review
-            .manifest
-            .layout
-            .groups
-            .iter()
-            .find(|group| group.name == crate::selected_layout::UNASSIGNED_GROUP)
-            .unwrap();
-        assert!(unassigned.items.contains(&"LOCAL_PAWN".into()));
-        validate_manifest(&review.manifest).unwrap();
-        assert!(validate_manifest_for_generation(&review.manifest).is_err());
+        let error = load_or_new_manifest_for_review(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("schema 5"), "{error}");
+        assert!(error.contains("schema-9"), "{error}");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn schema_six_manifest_migrates_only_through_explicit_review() {
-        let root = std::env::temp_dir().join(format!(
-            "offset_manifest_schema6_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("selection.toml");
-        let legacy = reviewed_manifest(SelectionManifest {
-            schema_version: 6,
-            runtime_targets: [crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList]
-                .into_iter()
-                .collect(),
-            ..SelectionManifest::default()
-        });
-        std::fs::write(&path, toml::to_string_pretty(&legacy).unwrap()).unwrap();
+    fn schema_seven_and_eight_manifests_migrate_only_through_explicit_review() {
+        for legacy_schema in [7, 8] {
+            let root = std::env::temp_dir().join(format!(
+                "offset_manifest_schema{legacy_schema}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("selection.toml");
+            let mut legacy = reviewed_manifest(SelectionManifest {
+                schema_version: legacy_schema,
+                runtime_targets: [crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList]
+                    .into_iter()
+                    .collect(),
+                ..SelectionManifest::default()
+            });
+            legacy
+                .layout
+                .groups
+                .retain(|group| group.name != crate::selected_layout::CORE_GROUP);
+            std::fs::write(&path, toml::to_string_pretty(&legacy).unwrap()).unwrap();
 
-        assert!(load_manifest(&path).is_err());
-        let review = load_or_new_manifest_for_review(&path).unwrap();
-        assert_eq!(review.migrated_from_schema, Some(6));
-        assert_eq!(review.manifest.schema_version, SELECTION_SCHEMA_VERSION);
-        assert_eq!(review.manifest.runtime_targets, legacy.runtime_targets);
-        validate_manifest(&review.manifest).unwrap();
-        let _ = std::fs::remove_dir_all(root);
+            assert!(load_manifest(&path).is_err());
+            let review = load_or_new_manifest_for_review(&path).unwrap();
+            assert_eq!(review.migrated_from_schema, Some(legacy_schema));
+            assert_eq!(review.manifest.schema_version, SELECTION_SCHEMA_VERSION);
+            assert_eq!(review.manifest.runtime_targets, legacy.runtime_targets);
+            assert_eq!(
+                review
+                    .manifest
+                    .layout
+                    .groups
+                    .iter()
+                    .find(|group| group.name == crate::selected_layout::CORE_GROUP)
+                    .unwrap()
+                    .items,
+                crate::selected_layout::CORE_ITEMS.map(str::to_owned)
+            );
+            validate_manifest(&review.manifest).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

@@ -375,6 +375,8 @@ impl CurrentBuild6A59Cc87Definition {
                     xe_step(0x483E_CE5E, true),
                     xe_step(0x483E_CE79, false),
                 ],
+                inner_storage_rva: None,
+                inner_resume_operation: None,
                 root_steps: Vec::new(),
                 entry_xe_keys: Vec::new(),
             },
@@ -2611,16 +2613,18 @@ raw_name = "Owner"
         state.set_search("canonical:canonicalcount".into());
         assert!(state.browser_rows.iter().any(|row| matches!(
             &row.node,
-            crate::tui::BrowserNode::Property(property)
-                if property.selector.property == "Count"
-                    && property.display_name == "CanonicalCount"
+            crate::tui::BrowserNode::SearchResult {
+                target: crate::sdk_browser::BrowserIdentity::Property { name, .. },
+                label,
+            } if name == "Count" && label.contains("CanonicalCount")
         )));
         state.set_search("raw:count".into());
         assert!(state.browser_rows.iter().any(|row| matches!(
             &row.node,
-            crate::tui::BrowserNode::Property(property)
-                if property.selector.property == "Count"
-                    && property.display_name == "CanonicalCount"
+            crate::tui::BrowserNode::SearchResult {
+                target: crate::sdk_browser::BrowserIdentity::Property { name, .. },
+                label,
+            } if name == "Count" && label.contains("CanonicalCount")
         )));
 
         state
@@ -2673,7 +2677,8 @@ raw_name = "Owner"
                 && path[0].property == "Count"
         ));
         let report = crate::selected_publication::load_discovery_report(&report_path).unwrap();
-        assert!(report.request.is_empty());
+        assert!(report.capture_request.is_empty());
+        assert!(report.publication_selection.is_empty());
         assert!(report.target_outcomes.is_empty());
 
         let previous_selected = std::fs::read(&selected_path).unwrap();

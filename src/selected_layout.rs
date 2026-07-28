@@ -8,9 +8,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DECODER_GROUP: &str = "Name Decoders";
+pub const CORE_GROUP: &str = "Core";
 pub const UNASSIGNED_GROUP: &str = "Unassigned";
 pub const DECRYPT_NAME_INDEX: &str = "DecryptNameIndex";
 pub const DECRYPT_NAME_NUMBER: &str = "DecryptNameNumber";
+pub const CORE_ITEMS: [&str; 8] = [
+    "XENUINE_DECRYPT",
+    "UWORLD",
+    "GNAMES",
+    "GNAMES_INNER_STORAGE",
+    "CHUNK_SIZE",
+    "GOBJECTS",
+    "GOBJECTS_ARRAY_STORAGE",
+    "GOBJECTS_COUNT_STORAGE",
+];
+
+pub fn is_locked_item(item: &str) -> bool {
+    CORE_ITEMS.contains(&item)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +37,10 @@ impl Default for SelectedOffsetLayout {
     fn default() -> Self {
         Self {
             groups: vec![
+                SelectedOffsetGroup {
+                    name: CORE_GROUP.into(),
+                    items: CORE_ITEMS.into_iter().map(str::to_owned).collect(),
+                },
                 SelectedOffsetGroup {
                     name: DECODER_GROUP.into(),
                     items: vec![DECRYPT_NAME_INDEX.into(), DECRYPT_NAME_NUMBER.into()],
@@ -154,6 +173,40 @@ impl SelectedOffsetLayout {
         unassigned.items.dedup();
     }
 
+    /// Insert the mandatory identities directly into Core. Locking follows
+    /// item identity after this migration, so later group moves are allowed.
+    pub fn insert_locked_core_items(&mut self) {
+        for group in &mut self.groups {
+            group.items.retain(|item| !is_locked_item(item));
+        }
+        let core = if let Some(index) = self
+            .groups
+            .iter()
+            .position(|group| group.name == CORE_GROUP)
+        {
+            &mut self.groups[index]
+        } else {
+            self.groups.insert(
+                0,
+                SelectedOffsetGroup {
+                    name: CORE_GROUP.into(),
+                    items: Vec::new(),
+                },
+            );
+            &mut self.groups[0]
+        };
+        core.items = CORE_ITEMS.into_iter().map(str::to_owned).collect();
+        self.ensure_unassigned_group();
+        if let Some(index) = self
+            .groups
+            .iter()
+            .position(|group| group.name == UNASSIGNED_GROUP)
+        {
+            let unassigned = self.groups.remove(index);
+            self.groups.push(unassigned);
+        }
+    }
+
     pub fn assign_to_group(&mut self, item: &str, group_name: &str) -> anyhow::Result<bool> {
         self.validate_structure()?;
         if !self.groups.iter().any(|group| group.name == group_name) {
@@ -182,6 +235,9 @@ impl SelectedOffsetLayout {
     }
 
     pub fn rename_item(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
+        if is_locked_item(old) {
+            anyhow::bail!("locked Core item '{old}' cannot be renamed");
+        }
         let mut candidate = self.clone();
         let item = candidate
             .groups
@@ -195,10 +251,14 @@ impl SelectedOffsetLayout {
         Ok(())
     }
 
-    pub fn remove_item(&mut self, item: &str) {
+    pub fn remove_item(&mut self, item: &str) -> anyhow::Result<()> {
+        if is_locked_item(item) {
+            anyhow::bail!("locked Core item '{item}' cannot be removed");
+        }
         for group in &mut self.groups {
             group.items.retain(|candidate| candidate != item);
         }
+        Ok(())
     }
 
     pub fn add_group(&mut self, name: String) -> anyhow::Result<()> {
@@ -473,8 +533,9 @@ mod tests {
 
     #[test]
     fn explicit_groups_order_available_items_and_preserve_unavailable_slots() {
-        let planned = ["A", "B", DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER]
+        let planned = CORE_ITEMS
             .into_iter()
+            .chain(["A", "B", DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER])
             .map(str::to_owned)
             .collect();
         let mut layout = SelectedOffsetLayout::default();
@@ -492,10 +553,10 @@ mod tests {
                 String::as_str,
             )
             .unwrap();
-        assert_eq!(grouped[0].name, DECODER_GROUP);
-        assert_eq!(grouped[0].items, [DECRYPT_NAME_NUMBER]);
-        assert_eq!(grouped[1].name, "World");
-        assert_eq!(grouped[1].items, ["A", "B"]);
+        assert_eq!(grouped[1].name, DECODER_GROUP);
+        assert_eq!(grouped[1].items, [DECRYPT_NAME_NUMBER]);
+        assert_eq!(grouped[2].name, "World");
+        assert_eq!(grouped[2].items, ["A", "B"]);
         assert!(
             layout
                 .group_available_items(vec!["OUTSIDE".to_owned()], String::as_str)
@@ -505,8 +566,9 @@ mod tests {
 
     #[test]
     fn unassigned_and_orphaned_items_fail_closed() {
-        let planned = [DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, "A"]
+        let planned = CORE_ITEMS
             .into_iter()
+            .chain([DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, "A"])
             .map(str::to_owned)
             .collect();
         let mut layout = SelectedOffsetLayout::default();
@@ -546,8 +608,9 @@ mod tests {
 
     #[test]
     fn save_review_preserves_duplicate_and_orphaned_items_but_generation_rejects_them() {
-        let planned = [DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER]
+        let planned = CORE_ITEMS
             .into_iter()
+            .chain([DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER])
             .map(str::to_owned)
             .collect();
         let mut layout = SelectedOffsetLayout::default();
@@ -579,15 +642,15 @@ mod tests {
         layout.assign_to_group("A", "Actor").unwrap();
         layout.assign_to_group("B", "Actor").unwrap();
 
-        assert_eq!(layout.move_group_to_boundary(2, false).unwrap(), 0);
+        assert_eq!(layout.move_group_to_boundary(3, false).unwrap(), 0);
         assert_eq!(layout.groups[0].name, "Actor");
         assert_eq!(layout.groups.last().unwrap().name, UNASSIGNED_GROUP);
-        assert!(layout.move_group_to_boundary(3, false).is_err());
+        assert!(layout.move_group_to_boundary(4, false).is_err());
 
         assert_eq!(layout.move_item_to_boundary(0, 0, true).unwrap(), 1);
         assert_eq!(layout.groups[0].items, ["B", "A"]);
         assert_eq!(
-            layout.groups[1].items,
+            layout.groups[2].items,
             [DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER]
         );
     }
@@ -604,7 +667,7 @@ mod tests {
                 .apply_group_item_order("World", vec!["A".into(), "B".into()])
                 .unwrap()
         );
-        assert_eq!(layout.groups[1].items, ["A", "B"]);
+        assert_eq!(layout.groups[2].items, ["A", "B"]);
         assert!(
             !layout
                 .apply_group_item_order("World", vec!["A".into(), "B".into()])
@@ -618,5 +681,29 @@ mod tests {
                 .is_err()
         );
         assert_eq!(layout, before);
+    }
+
+    #[test]
+    fn locked_core_items_cannot_be_deleted_or_renamed_but_can_move_and_reorder() {
+        let mut layout = SelectedOffsetLayout::default();
+        let before = layout.clone();
+        assert!(layout.remove_item("GNAMES").is_err());
+        assert_eq!(layout, before);
+        assert!(layout.rename_item("GNAMES", "NAMES").is_err());
+        assert_eq!(layout, before);
+
+        assert!(layout.assign_to_group("GNAMES", DECODER_GROUP).unwrap());
+        let decoder = layout
+            .groups
+            .iter()
+            .position(|group| group.name == DECODER_GROUP)
+            .unwrap();
+        let index = layout.groups[decoder]
+            .items
+            .iter()
+            .position(|item| item == "GNAMES")
+            .unwrap();
+        layout.move_item_to_boundary(decoder, index, false).unwrap();
+        assert_eq!(layout.groups[decoder].items.first().unwrap(), "GNAMES");
     }
 }

@@ -26,6 +26,7 @@ mod reflection_layout;
 mod runtime_offsets;
 mod runtime_publication;
 mod runtime_selection;
+mod sdk_browser;
 mod sdk_dump;
 #[cfg(test)]
 mod sdk_dump_replay;
@@ -40,7 +41,8 @@ use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use memory::{AttachedProcess, MemoryTransport, MemoryTuning};
 use pe_dumper::PeDumper;
-use sdk_snapshot::{RequestedOutputs, SdkSnapshot};
+use sdk_browser::{DeclarationKind, KindScope};
+use sdk_snapshot::{RequestedOutputs, SdkLoadStage, SdkSnapshot};
 use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 use tracing_subscriber::prelude::*;
@@ -75,7 +77,7 @@ enum Commands {
     /// Initialize or inspect the closed Pattern Catalog input
     #[command(name = "pattern-catalog")]
     PatternCatalog(PatternCatalogArgs),
-    /// Browse schema-14 semantic or pinned SDK indexes and curate allowed offsets
+    /// Browse schema-16 semantic or pinned SDK indexes and curate allowed offsets
     #[command(name = "offset-generator")]
     OffsetGenerator(OffsetGeneratorArgs),
 }
@@ -203,7 +205,7 @@ struct PatternCatalogInitArgs {
 
 #[derive(Args, Debug, Clone)]
 struct OffsetGeneratorArgs {
-    /// Existing schema-14 SDK index (pinned indexes require a sibling canonical overlay)
+    /// Existing schema-16 SDK index (pinned indexes require a sibling canonical overlay)
     #[arg(long, default_value = "output/sdk-index.json")]
     index: PathBuf,
     /// Rolling offset selection manifest
@@ -215,6 +217,9 @@ struct OffsetGeneratorArgs {
     /// Generate immediately from selectors supported by the index authority
     #[arg(long)]
     generate: bool,
+    /// Declaration kind visible at startup; repeat to select a union
+    #[arg(long, value_enum, conflicts_with = "generate")]
+    kind: Vec<DeclarationKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,27 +536,27 @@ fn run_selected_semantic_workflow(
         &index_path,
         CaptureTarget::UnrealWindow,
         CapturePublication::Direct,
-        capture_profile::CaptureRequest::sdk_only(),
+        capture_profile::CaptureRequest::eager_runtime(),
         |snapshot| {
             if !interactive_terminal() {
                 if !manifest_existed {
                     anyhow::bail!(
-                        "Runtime Discovery Target review requires a terminal or an existing schema-7 manifest; SDK and base index were preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
+                        "Runtime Publication Selection requires a terminal or an existing schema-9 manifest; the enriched SDK index was preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
                         pattern_catalog.display(),
                         selections_path.display(),
                         output.display()
                     );
                 }
                 let manifest = offset_generator::load_or_new_manifest(&selections_path).context(
-                    "load the reviewed Runtime Discovery selector manifest after preserving SDK outputs",
+                    "load the reviewed Runtime Publication Selection manifest after preserving SDK outputs",
                 )?;
-                return Ok(DetachedRuntimeDecision::Continue(
+                return Ok(DetachedRuntimeDecision::Publish(
                     manifest.runtime_request()?,
                 ));
             }
             let review = offset_generator::load_or_new_manifest_for_review(&selections_path)
                 .context(
-                    "load the Runtime Discovery selector manifest for interactive layout review after preserving SDK outputs",
+                    "load the Runtime Publication Selection manifest for detached interactive layout review",
                 )?;
             match tui::run_runtime_selection(
                 snapshot.clone(),
@@ -562,8 +567,8 @@ fn run_selected_semantic_workflow(
                 tui::RuntimeSelectionAction::SaveOnly(request) => {
                     Ok(DetachedRuntimeDecision::SaveOnly(request))
                 }
-                tui::RuntimeSelectionAction::SaveAndContinue(request) => {
-                    Ok(DetachedRuntimeDecision::Continue(request))
+                tui::RuntimeSelectionAction::SaveAndPublish(request) => {
+                    Ok(DetachedRuntimeDecision::Publish(request))
                 }
             }
         },
@@ -573,12 +578,12 @@ fn run_selected_semantic_workflow(
         tracing::info!(
             index = %index_path.display(),
             selections = %selections_path.display(),
-            "Saved the Runtime Discovery Request without opening a second attachment"
+            "Saved the Runtime Publication Selection; the eager capture remains detached and unpublished"
         );
         return Ok(());
     }
     let manifest = offset_generator::load_manifest(&selections_path)
-        .context("reload the saved Runtime Discovery Request for selected publication")?;
+        .context("reload the detached Runtime Publication Selection for combined publication")?;
     let (provenance, report) = selected_publication::generate_artifacts(
         &capture.snapshot,
         &manifest,
@@ -590,8 +595,7 @@ fn run_selected_semantic_workflow(
         provenance = %provenance.display(),
         report = %report.display(),
         runtime_sdk = %runtime_sdk.display(),
-        runtime_reattached = capture.runtime_reattached,
-        "Published the caller-selected Offset Catalog separately from the fixed Core Offset Catalog"
+        "Published the combined Core, Core-supporting, and caller-selected Offset Catalog"
     );
     Ok(())
 }
@@ -630,9 +634,31 @@ fn validate_full_output_destination(output: &Path, force_output: bool) -> anyhow
 }
 
 fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
+    if args.generate && !args.kind.is_empty() {
+        anyhow::bail!(
+            "--kind controls only the interactive declaration browser and cannot be combined with --generate"
+        );
+    }
+    let kind_scope = if args.kind.is_empty() {
+        KindScope::all()
+    } else {
+        KindScope::from_kinds(args.kind.iter().copied())
+    };
     let selections = workspace_write_path(&args.selections)?;
     let output = workspace_write_path(&args.output)?;
-    let index = SdkSnapshot::load(&args.index)?;
+    let index = SdkSnapshot::load_with_stages(&args.index, |stage| {
+        let name = match stage {
+            SdkLoadStage::Reading => "Reading",
+            SdkLoadStage::Deserializing => "Deserializing",
+            SdkLoadStage::Normalizing => "Normalizing",
+            SdkLoadStage::Verifying => "Verifying",
+        };
+        tracing::info!(stage = name, "Offset Generator startup");
+    })?;
+    tracing::info!(
+        stage = "Validating canonical presentation",
+        "Offset Generator startup"
+    );
     let presentation =
         canonical_names::CanonicalDisplayProjection::load_for_index(&args.index, &index)
             .context("load the authority-bound canonical display projection")?;
@@ -659,9 +685,10 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
         );
     }
     let review = offset_generator::load_or_new_manifest_for_review(&selections)?;
-    tui::run_with_presentation(
+    tui::run_with_presentation_and_scope(
         index,
         presentation,
+        kind_scope,
         review.manifest,
         selections,
         output,
@@ -677,7 +704,7 @@ fn capture_and_emit(
     target: CaptureTarget,
     publication: CapturePublication<'_>,
 ) -> anyhow::Result<CaptureAndEmitResult> {
-    let request = capture_profile::CaptureRequest::first_milestone();
+    let request = capture_profile::CaptureRequest::eager_runtime();
     let runtime_request = request.runtime_discovery.clone();
     capture_and_emit_with_decision(
         args,
@@ -687,7 +714,7 @@ fn capture_and_emit(
         target,
         publication,
         request,
-        move |_| Ok(DetachedRuntimeDecision::Continue(runtime_request)),
+        move |_| Ok(DetachedRuntimeDecision::Publish(runtime_request)),
         matches!(publication, CapturePublication::Staged { .. }),
     )
 }
@@ -695,7 +722,7 @@ fn capture_and_emit(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DetachedRuntimeDecision {
     SaveOnly(crate::runtime_selection::RuntimeDiscoveryRequest),
-    Continue(crate::runtime_selection::RuntimeDiscoveryRequest),
+    Publish(crate::runtime_selection::RuntimeDiscoveryRequest),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -708,7 +735,7 @@ fn capture_and_emit_with_decision<F>(
     publication: CapturePublication<'_>,
     capture_request: capture_profile::CaptureRequest,
     decide: F,
-    retain_incomplete_runtime: bool,
+    _retain_incomplete_runtime: bool,
 ) -> anyhow::Result<CaptureAndEmitResult>
 where
     F: FnOnce(&SdkSnapshot) -> anyhow::Result<DetachedRuntimeDecision>,
@@ -757,9 +784,6 @@ where
             })?)
         }
     };
-    let pinned_pid = validated_window_target
-        .as_ref()
-        .map(|target| target.attached.pid);
     let sdk_phase = (|| -> anyhow::Result<_> {
         let (attached, captured_module) = match validated_window_target {
             Some(target) => (target.attached, target.module),
@@ -810,17 +834,18 @@ where
         tracing::info!(
             pid = attached.pid,
             output = %sdk_output.display(),
-            "SDK and detached JSON emitted; closing the first attachment before runtime discovery"
+            "SDK and detached JSON emitted; retaining the semantic attachment for eager runtime discovery"
         );
         Ok((
             result.capture.snapshot,
             result.runtime_handoff,
             result.summary,
-            attached.pid,
+            attached,
+            captured_module,
         ))
     })();
     let failure_output = publication.destination().unwrap_or(output);
-    let (sdk_snapshot, mut runtime_handoff, summary, first_pid) =
+    let (sdk_snapshot, runtime_handoff, summary, attached, captured_module) =
         preserve_capture_failure(sdk_phase, failure_output, CapturePhase::SdkCapture)?;
 
     let runtime_input_index = match publication {
@@ -846,61 +871,44 @@ where
     };
 
     let mut detached_snapshot = SdkSnapshot::load(&runtime_input_index)
-        .context("reload the emitted SDK JSON at the detached selection boundary")?;
-    let decision = decide(&detached_snapshot)?;
-    let (runtime_request, continue_runtime) = match decision {
-        DetachedRuntimeDecision::SaveOnly(request) => (request, false),
-        DetachedRuntimeDecision::Continue(request) => (request, true),
-    };
-    runtime_request.validate()?;
-    detached_snapshot.runtime_request = runtime_request.clone();
+        .context("reload the emitted SDK JSON at the durable runtime checkpoint")?;
+    let eager_request = capture_request.runtime_discovery.clone();
+    eager_request.validate()?;
+    detached_snapshot.runtime_request = eager_request;
     detached_snapshot.runtime_target_outcomes.clear();
-    detached_snapshot
-        .write_index(&runtime_input_index)
-        .context("persist the normalized Runtime Discovery Request before reattachment")?;
-    runtime_handoff.set_runtime_request(runtime_request.clone())?;
     drop(sdk_snapshot);
-    if !continue_runtime || runtime_request.is_empty() {
-        return Ok(CaptureAndEmitResult {
-            snapshot: detached_snapshot,
-            debug_candidates: Vec::new(),
-            runtime_reattached: false,
-            continued_after_selection: continue_runtime,
-        });
-    }
-    let runtime_phase = (|| -> anyhow::Result<_> {
-        let attached = attach_capture_target(args, tuning, pinned_pid)
-            .context("reattach runtime/GWorld discovery phase")?;
-        require_same_runtime_process(first_pid, attached.pid)?;
-        let captured_module = bootstrap::capture_executable_sections_with_policy(
-            &attached.memory,
-            attached.module_base,
-            args.section_capture_policy(),
-        )?;
-        let capture = live_capture::LiveRuntimeCapture::new(
-            &attached.memory,
-            attached.module_base,
-            &captured_module,
-            &pattern_catalog,
-            detached_snapshot,
-            runtime_handoff,
-        );
-        let runtime_capture = if retain_incomplete_runtime {
-            capture.capture_for_publication()?
-        } else {
-            live_capture::RuntimePublicationCapture {
-                snapshot: capture.capture()?,
-                debug_candidates: Vec::new(),
-            }
-        };
-        runtime_capture
-            .snapshot
-            .write_index(index_path)
-            .context("replace the base SDK JSON with completed runtime evidence")?;
-        Ok(runtime_capture)
-    })();
-    let runtime_capture =
-        preserve_capture_failure(runtime_phase, failure_output, CapturePhase::RuntimeReattach)?;
+    let (runtime_capture, decision) = coordinate_eager_runtime_and_detached_selection(
+        attached,
+        captured_module,
+        |attached, captured_module| {
+            let runtime_phase = (|| -> anyhow::Result<_> {
+                let capture = live_capture::LiveRuntimeCapture::new(
+                    &attached.memory,
+                    attached.module_base,
+                    captured_module,
+                    &pattern_catalog,
+                    detached_snapshot,
+                    runtime_handoff,
+                );
+                let runtime_capture = capture.capture_for_publication()?;
+                runtime_capture
+                    .snapshot
+                    .verify_eager_runtime_accounting()
+                    .context("verify complete eager runtime target accounting")?;
+                runtime_capture.snapshot.write_index(index_path).context(
+                    "publish the enriched SDK index with complete eager runtime accounting",
+                )?;
+                Ok(runtime_capture)
+            })();
+            preserve_capture_failure(runtime_phase, failure_output, CapturePhase::EagerRuntime)
+        },
+        |runtime_capture| decide(&runtime_capture.snapshot),
+    )?;
+    let (publication_selection, continue_publication) = match decision {
+        DetachedRuntimeDecision::SaveOnly(selection) => (selection, false),
+        DetachedRuntimeDecision::Publish(selection) => (selection, true),
+    };
+    publication_selection.validate()?;
     let runtime_snapshot = &runtime_capture.snapshot;
     tracing::info!(
         gnames_chunk_size = format!("0x{:X}", summary.configured_gnames_chunk_size),
@@ -929,13 +937,13 @@ where
         reflection_omissions = summary.reflection_omissions,
         sdk_packages = runtime_snapshot.packages.len(),
         output = %output.display(),
-        "Two-attachment SDK and runtime capture completed"
+        eager_targets = runtime_snapshot.runtime_target_outcomes.len(),
+        "Single-attachment SDK checkpoint and eager runtime capture completed before detached selection"
     );
     Ok(CaptureAndEmitResult {
         snapshot: runtime_capture.snapshot,
         debug_candidates: runtime_capture.debug_candidates,
-        runtime_reattached: true,
-        continued_after_selection: true,
+        continued_after_selection: continue_publication,
     })
 }
 
@@ -943,8 +951,23 @@ where
 struct CaptureAndEmitResult {
     snapshot: SdkSnapshot,
     debug_candidates: Vec<crate::sdk_snapshot::DiscoveryDebugCandidate>,
-    runtime_reattached: bool,
     continued_after_selection: bool,
+}
+
+/// Highest-level acceptance seam for the safety-critical handoff: eager work
+/// runs once on the sole attachment, both attachment-owned values are dropped,
+/// and only then may detached publication selection execute.
+fn coordinate_eager_runtime_and_detached_selection<A, M, E, D>(
+    attachment: A,
+    module_session: M,
+    capture_eager: impl FnOnce(&A, &M) -> anyhow::Result<E>,
+    select_detached: impl FnOnce(&E) -> anyhow::Result<D>,
+) -> anyhow::Result<(E, D)> {
+    let enriched = capture_eager(&attachment, &module_session)?;
+    drop(module_session);
+    drop(attachment);
+    let decision = select_detached(&enriched)?;
+    Ok((enriched, decision))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1059,19 +1082,19 @@ fn attach_capture_target(
 #[derive(Debug, Clone, Copy)]
 enum CapturePhase {
     SdkCapture,
-    RuntimeReattach,
+    EagerRuntime,
 }
 
 impl CapturePhase {
     fn stage(self) -> &'static str {
         match self {
             Self::SdkCapture => "sdk_capture",
-            Self::RuntimeReattach => "runtime_reattach",
+            Self::EagerRuntime => "eager_runtime_capture",
         }
     }
 
     fn sdk_preserved(self) -> bool {
-        matches!(self, Self::RuntimeReattach)
+        matches!(self, Self::EagerRuntime)
     }
 }
 
@@ -1163,15 +1186,6 @@ fn write_capture_failure(
     Ok(path)
 }
 
-fn require_same_runtime_process(sdk_pid: u32, runtime_pid: u32) -> anyhow::Result<()> {
-    if sdk_pid != runtime_pid {
-        anyhow::bail!(
-            "runtime reattachment selected PID {runtime_pid}, but SDK capture used PID {sdk_pid}; refusing stale retained addresses"
-        );
-    }
-    Ok(())
-}
-
 fn require_dumpable_snapshot(
     snapshot: &SdkSnapshot,
     summary: &sdk_runtime::TraversalSummary,
@@ -1232,7 +1246,101 @@ fn lexical_normalize(path: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_selection::RuntimeDiscoveryTargetId;
     use clap::CommandFactory;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[test]
+    fn eager_coordinator_fake_proves_single_attachment_counts_order_and_detached_selection() {
+        struct AttachmentProbe(Rc<RefCell<Vec<String>>>);
+        impl Drop for AttachmentProbe {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("detach".into());
+            }
+        }
+        struct FakeCaptureAdapter {
+            events: Rc<RefCell<Vec<String>>>,
+            eager_calls: Cell<u32>,
+            gworld_calls: Cell<u32>,
+            attempts: RefCell<[u32; 6]>,
+            reads: RefCell<[u32; 6]>,
+        }
+        impl FakeCaptureAdapter {
+            fn capture_eager(&self) {
+                self.eager_calls.set(self.eager_calls.get() + 1);
+                self.gworld_calls.set(self.gworld_calls.get() + 1);
+                self.events.borrow_mut().push("gworld".into());
+                for (index, target) in RuntimeDiscoveryTargetId::ALL.into_iter().enumerate() {
+                    self.attempts.borrow_mut()[index] += 1;
+                    self.events.borrow_mut().push(format!("target::{target:?}"));
+                    // ActorGcList models a dependency-blocked target: it is
+                    // still accounted exactly once but performs no detector reads.
+                    if target != RuntimeDiscoveryTargetId::ActorGcList {
+                        self.reads.borrow_mut()[index] += 1;
+                    }
+                }
+            }
+        }
+
+        let events = Rc::new(RefCell::new(vec![
+            "attach".into(),
+            "xedecrypt_init".into(),
+            "gnames_walk".into(),
+            "gobjects_walk".into(),
+            "sdk_checkpoint".into(),
+        ]));
+        let adapter = FakeCaptureAdapter {
+            events: events.clone(),
+            eager_calls: Cell::new(0),
+            gworld_calls: Cell::new(0),
+            attempts: RefCell::new([0; 6]),
+            reads: RefCell::new([0; 6]),
+        };
+        let attachment = AttachmentProbe(events.clone());
+        let (_, decision) = coordinate_eager_runtime_and_detached_selection(
+            attachment,
+            (),
+            |_, _| {
+                adapter.capture_eager();
+                Ok("enriched")
+            },
+            |enriched| {
+                assert_eq!(*enriched, "enriched");
+                assert_eq!(events.borrow().last().map(String::as_str), Some("detach"));
+                events.borrow_mut().push("selection".into());
+                Ok("publish")
+            },
+        )
+        .unwrap();
+        assert_eq!(decision, "publish");
+        events.borrow_mut().push("publish".into());
+
+        assert_eq!(adapter.eager_calls.get(), 1);
+        assert_eq!(adapter.gworld_calls.get(), 1);
+        assert_eq!(*adapter.attempts.borrow(), [1; 6]);
+        assert_eq!(*adapter.reads.borrow(), [1, 0, 1, 1, 1, 1]);
+        assert_eq!(
+            events.borrow().as_slice(),
+            [
+                "attach",
+                "xedecrypt_init",
+                "gnames_walk",
+                "gobjects_walk",
+                "sdk_checkpoint",
+                "gworld",
+                "target::ActorList",
+                "target::ActorGcList",
+                "target::PlayerController",
+                "target::LocalPawn",
+                "target::CameraManager",
+                "target::RootComponent",
+                "detach",
+                "selection",
+                "publish",
+            ]
+        );
+    }
 
     #[test]
     fn help_exposes_product_and_research_commands() {
@@ -1254,13 +1362,13 @@ mod tests {
     }
 
     #[test]
-    fn offset_generator_help_explains_schema_fourteen_pinned_companion_and_authority_gate() {
+    fn offset_generator_help_explains_schema_sixteen_pinned_companion_and_authority_gate() {
         let mut command = Cli::command();
         let offset_generator = command
             .find_subcommand_mut("offset-generator")
             .expect("offset-generator command");
         let help = offset_generator.render_long_help().to_string();
-        assert!(help.contains("schema-14 semantic or pinned SDK indexes"));
+        assert!(help.contains("schema-16 semantic or pinned SDK indexes"));
         assert!(help.contains("pinned indexes require a sibling canonical overlay"));
         assert!(help.contains("selectors supported by the index authority"));
     }
@@ -1361,6 +1469,60 @@ mod tests {
         };
         assert!(args.generate);
         assert_eq!(args.output, PathBuf::from("output/selected-offsets.rs"));
+        assert!(args.kind.is_empty());
+    }
+
+    #[test]
+    fn offset_generator_kind_is_repeatable_idempotent_and_defaults_to_all() {
+        let omitted = Cli::try_parse_from(["dumper", "offset-generator"]).unwrap();
+        let Commands::OffsetGenerator(omitted) = omitted.command else {
+            panic!("expected offset-generator command");
+        };
+        assert!(omitted.kind.is_empty());
+
+        let one = Cli::try_parse_from(["dumper", "offset-generator", "--kind", "struct"]).unwrap();
+        let Commands::OffsetGenerator(one) = one.command else {
+            panic!("expected offset-generator command");
+        };
+        assert_eq!(one.kind, [DeclarationKind::Struct]);
+
+        let repeated = Cli::try_parse_from([
+            "dumper",
+            "offset-generator",
+            "--kind",
+            "property",
+            "--kind",
+            "function",
+            "--kind",
+            "property",
+        ])
+        .unwrap();
+        let Commands::OffsetGenerator(repeated) = repeated.command else {
+            panic!("expected offset-generator command");
+        };
+        assert_eq!(
+            KindScope::from_kinds(repeated.kind.iter().copied())
+                .iter()
+                .collect::<Vec<_>>(),
+            [DeclarationKind::Property, DeclarationKind::Function]
+        );
+    }
+
+    #[test]
+    fn offset_generator_kind_rejects_invalid_values_and_generate_mode() {
+        let invalid = Cli::try_parse_from(["dumper", "offset-generator", "--kind", "interface"])
+            .unwrap_err()
+            .to_string();
+        assert!(invalid.contains("invalid value 'interface'"), "{invalid}");
+
+        let conflict =
+            Cli::try_parse_from(["dumper", "offset-generator", "--kind", "enum", "--generate"])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            conflict.contains("cannot be used with '--generate'"),
+            "{conflict}"
+        );
     }
 
     #[test]
@@ -1441,15 +1603,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_reattach_requires_the_sdk_capture_pid() {
-        require_same_runtime_process(36544, 36544).unwrap();
-        let error = require_same_runtime_process(36544, 40000)
-            .expect_err("a different runtime PID would make retained addresses stale")
-            .to_string();
-        assert!(error.contains("refusing stale retained addresses"));
-    }
-
-    #[test]
     fn capture_failure_bundle_preserves_the_original_error_and_phase_authority() {
         let root = std::env::temp_dir().join(format!(
             "dumper_failure_bundle_{}_{}",
@@ -1510,7 +1663,7 @@ mod tests {
         );
         let path = write_capture_failure(
             &root,
-            CapturePhase::RuntimeReattach,
+            CapturePhase::EagerRuntime,
             &anyhow::Error::new(runtime_error),
         )
         .unwrap();

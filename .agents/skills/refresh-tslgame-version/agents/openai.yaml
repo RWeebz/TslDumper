@@ -1,0 +1,4 @@
+interface:
+  display_name: "Refresh TslGame Version"
+  short_description: "Refresh a TslGame build across all authority surfaces"
+  default_prompt: "Use $refresh-tslgame-version to refresh this repository for a newly updated TslGame build with fail-closed evidence and verification."

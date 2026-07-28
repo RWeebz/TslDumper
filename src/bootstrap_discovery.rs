@@ -1837,6 +1837,8 @@ struct SemanticPointerRecipe {
 struct SemanticGNamesRootRecipe {
     storage_rva: u32,
     root_xe_steps: Vec<crate::engine::GNamesXeStep>,
+    inner_storage_rva: Option<u32>,
+    inner_resume_operation: Option<u32>,
 }
 
 /// Current-invocation storage roots referenced by decoded executable operands.
@@ -1954,6 +1956,7 @@ fn semantic_pointer_root_candidates_from_storage(
 fn semantic_gnames_root_candidates_from_catalog(
     memory: &impl crate::memory::MemoryReader,
     module_base: u64,
+    module_image_size: u32,
     recipes: &[crate::pattern_catalog::DecodedGNamesRootRecipe],
     decrypt_recipe: &DiscoveredDecrypt,
     decrypt: &impl crate::decrypt::PointerDecrypt,
@@ -1966,6 +1969,8 @@ fn semantic_gnames_root_candidates_from_catalog(
     for recipe in recipes {
         let mut value = memory.read_u64(module_base + u64::from(recipe.storage_rva))?;
         let mut resolved_steps = Vec::with_capacity(recipe.steps.len());
+        let mut operation_index = 0u32;
+        let mut inner_checkpoint = None;
         let mut viable = true;
         for step in &recipe.steps {
             let routine = memory.read_u64(module_base + u64::from(step.routine_storage_rva))?;
@@ -1978,12 +1983,25 @@ fn semantic_gnames_root_candidates_from_catalog(
                 break;
             };
             let decoded = decrypt.decrypt_ptr_with_key_slot(u64::from(step.key), value, secondary);
+            operation_index = operation_index.saturating_add(1);
             value = if step.dereference_after {
                 if !canonical_user_address(decoded) {
                     viable = false;
                     break;
                 }
-                memory.read_u64(decoded)?
+                let dereferenced = memory.read_u64(decoded)?;
+                operation_index = operation_index.saturating_add(1);
+                if let Some(rva) = decoded
+                    .checked_sub(module_base)
+                    .and_then(|rva| u32::try_from(rva).ok())
+                    .filter(|rva| *rva < module_image_size)
+                {
+                    // Retain the deepest semantically executed module cell.
+                    // This checkpoint is observed from the accepted root
+                    // recipe and is never inferred from a delta to storage_rva.
+                    inner_checkpoint = Some((rva, operation_index));
+                }
+                dereferenced
             } else {
                 decoded
             };
@@ -1998,6 +2016,8 @@ fn semantic_gnames_root_candidates_from_catalog(
                 SemanticGNamesRootRecipe {
                     storage_rva: recipe.storage_rva,
                     root_xe_steps: resolved_steps,
+                    inner_storage_rva: inner_checkpoint.map(|(rva, _)| rva),
+                    inner_resume_operation: inner_checkpoint.map(|(_, operation)| operation),
                 },
                 value,
             ));
@@ -2260,6 +2280,8 @@ fn verified_tsl_gnames_recipe(
                 secondary: false,
                 dereference_after: false,
             }],
+            inner_storage_rva: None,
+            inner_resume_operation: None,
             root_steps: Vec::new(),
             entry_xe_keys: Vec::new(),
         },
@@ -2647,6 +2669,8 @@ fn select_gnames_recipe(
         entry_header_xe_key: layout.root.root.entry_header_key,
         root_pointer_dereferences: 0,
         root_xe_steps: layout.root.root.root_recipe.root_xe_steps.clone(),
+        inner_storage_rva: layout.root.root.root_recipe.inner_storage_rva,
+        inner_resume_operation: layout.root.root.root_recipe.inner_resume_operation,
         root_steps: Vec::new(),
         entry_xe_keys: Vec::new(),
     };
@@ -2855,6 +2879,8 @@ pub struct DiscoveredGNames {
     pub entry_header_xe_key: Option<crate::engine::GNamesXeKey>,
     pub root_pointer_dereferences: u8,
     pub root_xe_steps: Vec<crate::engine::GNamesXeStep>,
+    pub inner_storage_rva: Option<u32>,
+    pub inner_resume_operation: Option<u32>,
     pub root_steps: Vec<crate::engine::GNamesRootStep>,
     pub entry_xe_keys: Vec<u32>,
 }
@@ -2878,6 +2904,8 @@ pub fn test_discovered_gnames(
         entry_header_xe_key: definition.entry_header_xe_key,
         root_pointer_dereferences: definition.root_pointer_dereferences,
         root_xe_steps: definition.root_xe_steps,
+        inner_storage_rva: None,
+        inner_resume_operation: None,
         root_steps: definition.root_steps,
         entry_xe_keys: definition.entry_xe_keys,
     }
@@ -3624,13 +3652,16 @@ fn verified_tsl_uobject_tuple(
 pub struct PreGNamesBootstrap {
     provenance: SdkProvenance,
     decrypt: DiscoveredDecrypt,
+    runtime_decrypt: Option<crate::decrypt::XeDecrypt>,
     gnames: DiscoveredGNames,
     records: Vec<BootstrapDiscoveryRecord>,
 }
 
 impl PreGNamesBootstrap {
-    pub fn decrypt_recipe(&self) -> &DiscoveredDecrypt {
-        &self.decrypt
+    pub(crate) fn take_runtime_decrypt(&mut self) -> anyhow::Result<crate::decrypt::XeDecrypt> {
+        self.runtime_decrypt
+            .take()
+            .context("pre-GNames bootstrap already consumed its one XeDecrypt initialization")
     }
 
     pub(crate) fn into_parts(
@@ -4080,6 +4111,8 @@ fn gnames_value(recipe: &DiscoveredGNames) -> anyhow::Result<crate::sdk_snapshot
         entry_header_xe_key: recipe.entry_header_xe_key,
         root_pointer_dereferences: recipe.root_pointer_dereferences,
         root_xe_steps: recipe.root_xe_steps.clone(),
+        inner_storage_rva: recipe.inner_storage_rva,
+        inner_resume_operation: recipe.inner_resume_operation,
         root_steps: recipe.root_steps.clone(),
         entry_xe_keys: recipe.entry_xe_keys.clone(),
     })
@@ -4124,6 +4157,7 @@ pub(crate) fn discover_pre_gnames_bootstrap_from_catalog<M: crate::memory::Memor
     let root_candidates = semantic_gnames_root_candidates_from_catalog(
         memory,
         module_base,
+        captured_module.identity.image_size,
         &decoded_root_recipes,
         &decrypt,
         &live_decrypt,
@@ -4214,6 +4248,7 @@ pub(crate) fn discover_pre_gnames_bootstrap_from_catalog<M: crate::memory::Memor
     Ok(PreGNamesBootstrap {
         provenance,
         decrypt,
+        runtime_decrypt: Some(live_decrypt),
         gnames,
         records: vec![decrypt_record, gnames_record],
     })
@@ -4259,6 +4294,8 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
                     SemanticGNamesRootRecipe {
                         storage_rva: recipe.storage_rva,
                         root_xe_steps,
+                        inner_storage_rva: None,
+                        inner_resume_operation: None,
                     },
                     root,
                 )
@@ -4344,6 +4381,8 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
         outcome: crate::sdk_snapshot::DiscoveryOutcome::Unique {
             value: crate::sdk_snapshot::GNamesValue {
                 storage_rva: gnames.storage_rva,
+                inner_storage_rva: gnames.inner_storage_rva,
+                inner_resume_operation: gnames.inner_resume_operation,
                 pointer_read_offset: u32::try_from(gnames.chunks_offset)
                     .context("GNames chunks offset exceeds detached schema width")?,
                 chunk_size: gnames.chunk_size,
@@ -4400,6 +4439,7 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
     Ok(PreGNamesBootstrap {
         provenance,
         decrypt,
+        runtime_decrypt: Some(live_decrypt),
         gnames,
         records: vec![decrypt_record, gnames_record],
     })
@@ -5013,7 +5053,7 @@ mod tests {
         let keyed_storage_rva = 0x2200;
         let secondary_keyed_storage_rva = 0x2208;
         let first = 0x0000_0002_0000;
-        let second = 0x0000_0003_0000;
+        let second = module_base + 0x3000;
         let root = 0x0000_0004_0000;
         let keys = [0x1234, 0x5678, 0x9ABC];
         let primary_routine = 0x0000_0005_0000;
@@ -5051,6 +5091,7 @@ mod tests {
         let candidates = semantic_gnames_root_candidates_from_catalog(
             &memory,
             module_base,
+            0x10_000,
             &[recipe],
             &decrypt,
             &XorKeyDecrypt,
@@ -5071,6 +5112,65 @@ mod tests {
                 .iter()
                 .all(|step| !step.secondary)
         );
+        assert_eq!(candidates[0].0.inner_storage_rva, Some(0x3000));
+        assert_eq!(candidates[0].0.inner_resume_operation, Some(4));
+
+        let relocated_outer_rva = 0x2800u32;
+        memory.write_u64(
+            module_base + u64::from(relocated_outer_rva),
+            first ^ keys[0],
+        );
+        let relocated_outer = semantic_gnames_root_candidates_from_catalog(
+            &memory,
+            module_base,
+            0x10_000,
+            &[crate::pattern_catalog::DecodedGNamesRootRecipe {
+                storage_rva: relocated_outer_rva,
+                steps: keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, key)| crate::pattern_catalog::DecodedGNamesXeStep {
+                        key: key as u32,
+                        routine_storage_rva: routine_alias_rva as u32,
+                        dereference_after: index < 2,
+                    })
+                    .collect(),
+            }],
+            &decrypt,
+            &XorKeyDecrypt,
+        )
+        .unwrap();
+        assert_eq!(relocated_outer[0].0.storage_rva, relocated_outer_rva);
+        assert_eq!(relocated_outer[0].0.inner_storage_rva, Some(0x3000));
+
+        // Relocate only the executed inner cell. The supporting projection
+        // must follow the live checkpoint instead of preserving any numeric
+        // delta from the outer GNAMES storage.
+        let relocated_second = module_base + 0x3800;
+        memory.write_u64(first, relocated_second ^ keys[1]);
+        memory.write_u64(relocated_second, root ^ keys[2]);
+        let relocated = semantic_gnames_root_candidates_from_catalog(
+            &memory,
+            module_base,
+            0x10_000,
+            &[crate::pattern_catalog::DecodedGNamesRootRecipe {
+                storage_rva: storage_rva as u32,
+                steps: keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, key)| crate::pattern_catalog::DecodedGNamesXeStep {
+                        key: key as u32,
+                        routine_storage_rva: routine_alias_rva as u32,
+                        dereference_after: index < 2,
+                    })
+                    .collect(),
+            }],
+            &decrypt,
+            &XorKeyDecrypt,
+        )
+        .unwrap();
+        assert_eq!(relocated[0].0.inner_storage_rva, Some(0x3800));
+        assert_eq!(relocated[0].0.inner_resume_operation, Some(4));
     }
 
     #[test]
@@ -5089,6 +5189,8 @@ mod tests {
                 root_recipe: SemanticGNamesRootRecipe {
                     storage_rva: 0x2000,
                     root_xe_steps: Vec::new(),
+                    inner_storage_rva: None,
+                    inner_resume_operation: None,
                 },
                 chunks_offset: 0x10,
                 chunks_key: Some(crate::engine::GNamesXeKey {
@@ -5152,6 +5254,8 @@ mod tests {
                 SemanticGNamesRootRecipe {
                     storage_rva: 0x2000,
                     root_xe_steps: Vec::new(),
+                    inner_storage_rva: None,
+                    inner_resume_operation: None,
                 },
                 root,
             )],
@@ -5199,6 +5303,8 @@ mod tests {
                 root_recipe: SemanticGNamesRootRecipe {
                     storage_rva: 0x2000,
                     root_xe_steps: Vec::new(),
+                    inner_storage_rva: None,
+                    inner_resume_operation: None,
                 },
                 chunks_offset: 0x10,
                 chunks_key: None,
@@ -5236,6 +5342,8 @@ mod tests {
                 root_recipe: SemanticGNamesRootRecipe {
                     storage_rva: 0x2000,
                     root_xe_steps: Vec::new(),
+                    inner_storage_rva: None,
+                    inner_resume_operation: None,
                 },
                 chunks_offset: 0x10,
                 chunks_key: None,

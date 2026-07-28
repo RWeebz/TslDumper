@@ -883,8 +883,8 @@ impl AttachedProcess {
     }
 
     /// Attach to an already selected PID. This is the semantic-production
-    /// route's no-fallback boundary: callers may pin the PID obtained from the
-    /// Unreal window and reuse it for the second attachment without process
+    /// route's no-fallback boundary: callers pin the PID obtained from the
+    /// Unreal window for the one validated semantic attachment without process
     /// enumeration or resident-memory ranking.
     pub fn attach_pid(
         transport: MemoryTransport,

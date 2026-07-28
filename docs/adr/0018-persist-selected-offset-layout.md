@@ -4,6 +4,10 @@ status: accepted
 
 # Persist the Selected Offset Layout separately from provenance
 
+> Superseded in part by ADR 0026: Core and Core Supporting identities now
+> participate in the same physical combined layout. ADR 0027 advances the
+> manifest to schema 9 for External Consumer Coverage intent.
+
 The caller-selected generator currently renders one globally name-sorted item
 list, while consumer files such as an `address.rs` are arranged by explicit
 consumer concerns. The Offset Manifest will therefore carry a Selected Offset
@@ -27,10 +31,10 @@ Generated selected Rust remains a flat consumer API. Support types stay before
 the value sections; each group renders as a comment heading separated by a
 blank line, and every emitted alias or recipe has a deterministic human-readable
 Offset Source comment derived from its typed authority. The companion
-provenance retains the ordered layout and complete typed evidence. The fixed
-Core Offset Catalog and the caller-selected catalog remain separate authority
-artifacts as required by ADR 0017; this decision does not merge their fields or
-copy values from an External Behavioral Reference.
+provenance retains the ordered layout and complete typed evidence. The original
+separate-artifact rule below is historical; ADR 0026 replaces it with one
+physical combined artifact while preserving distinct typed authority sections
+and prohibiting copied External Behavioral Reference values.
 
 `DecryptNameIndex` and `DecryptNameNumber` are always-planned selected-catalog
 items in the initial `Name Decoders` group. They are emitted as executable Rust
@@ -48,7 +52,8 @@ the persisted result. SDK Browser, Layout, and Details surfaces retain
 independent vertical viewport state. The focused or mouse-hovered surface
 supports Up/Down, Page Up/Page Down, Home/End, and mouse wheel navigation. Long
 exact paths and runtime recipes wrap and scroll in the Details surface instead
-of introducing horizontal scrolling.
+of introducing horizontal scrolling. ADR 0025 supersedes this final viewport
+choice while retaining the independent-pane requirement.
 
 Changing an item's Layout Group is deliberate destination selection rather
 than repeated mutation. From an item, `m` opens a filterable group picker in

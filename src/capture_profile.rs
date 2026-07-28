@@ -165,12 +165,24 @@ impl CaptureRequest {
         }
     }
 
+    #[cfg(test)]
     pub fn sdk_only() -> Self {
         Self {
             profile: OutputProfile::FirstMilestone,
             requested_optional: BTreeSet::new(),
             runtime_sampling: RuntimeSampling::default(),
             runtime_discovery: RuntimeDiscoveryRequest::empty(),
+        }
+    }
+
+    /// Capture every Runtime Discovery Target supported by the closed target
+    /// registry before detached Runtime Publication Selection begins.
+    pub fn eager_runtime() -> Self {
+        Self {
+            profile: OutputProfile::FirstMilestone,
+            requested_optional: BTreeSet::new(),
+            runtime_sampling: RuntimeSampling::default(),
+            runtime_discovery: RuntimeDiscoveryRequest::all_supported(),
         }
     }
 
@@ -528,6 +540,7 @@ mod tests {
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
             declaration_relationships: Vec::new(),
+            enum_references: Vec::new(),
             packages: Default::default(),
             bootstrap_discoveries,
             runtime_discoveries,
@@ -591,6 +604,29 @@ mod tests {
             RuntimeOffsetId::RootComponent,
         ] {
             assert!(!request.should_run(id), "{id:?} was not requested");
+        }
+    }
+
+    #[test]
+    fn eager_runtime_attempts_every_closed_target_once() {
+        let request = CaptureRequest::eager_runtime();
+        assert_eq!(
+            request.runtime_discovery.selected_targets,
+            RuntimeDiscoveryTargetId::ALL.into_iter().collect()
+        );
+        for id in [
+            RuntimeOffsetId::GWorld,
+            RuntimeOffsetId::ActorsArray,
+            RuntimeOffsetId::ActorsForGc,
+            RuntimeOffsetId::GameInstance,
+            RuntimeOffsetId::LocalPlayers,
+            RuntimeOffsetId::PlayerController,
+            RuntimeOffsetId::AcknowledgedPawn,
+            RuntimeOffsetId::ControllerPawn,
+            RuntimeOffsetId::PlayerCameraManager,
+            RuntimeOffsetId::RootComponent,
+        ] {
+            assert!(request.should_run(id), "{id:?} was not eagerly requested");
         }
     }
 }

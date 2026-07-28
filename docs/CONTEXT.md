@@ -3,8 +3,8 @@
 This document is the normative domain and production-authority guide for the
 Dumper workspace. ADRs record why the architecture changed; this document states
 the rules contributors must apply now. If historical documentation conflicts
-with this guide, follow ADR 0009 as scoped by ADRs 0014, 0021, 0022, and 0023
-and this guide.
+with this guide, follow ADR 0009 as scoped by ADRs 0014, 0021, 0022, 0023, 0026,
+and 0027 and this guide.
 
 ## Production authority models
 
@@ -18,7 +18,7 @@ Production has two explicit, non-fallback authority models:
    mapped state varies by invocation.
    It may supply the reviewed XeDecrypt, GNames, GObjects, UObject, and V3
    reflection recipes needed to emit C++ SDK headers, NamesDump, ObjectsDump,
-   and a schema-14 SDK index with a distinct pinned authority binding. It
+   and a schema-16 SDK index with a distinct pinned authority binding. It
    performs no Runtime Semantic Discovery and stops after transactional SDK
    publication. A later explicit detached Offset Generator session may consume
    the pinned index only for exact reflected-property workflows.
@@ -413,14 +413,14 @@ explicit omission.
 
 _Avoid_: runtime-validated alias, complete traversal.
 
-### Runtime Discovery Request
+### Runtime Publication Selection
 
-A detached collection of Runtime Discovery Targets a consumer wants discovered
-during runtime reattachment. It names semantic paths rather than numeric
-locations, and its required prerequisite paths are closed before live discovery
-begins.
+A detached collection of already-attempted Runtime Discovery Targets a consumer
+wants published. It names semantic paths rather than numeric locations. Capture
+always attempts the complete supported dependency graph before detachment; this
+selection cannot trigger live work, process attachment, or detector reruns.
 
-_Avoid_: offset checklist, interactive live traversal.
+_Avoid_: Runtime Discovery Request, offset checklist, interactive live traversal.
 
 ### Runtime Discovery Target
 
@@ -566,9 +566,68 @@ pretty-name output.
 A navigational projection of exact SDK packages, aggregates, declarations, and
 their SDK Declaration Relationships. An Inherited Declaration remains bound to
 its exact directly declaring owner; the tree is not Selected Offset Layout or
-publication intent.
+publication intent. Enum declarations and variants are browse-only facts. An
+exact enum-typed property may navigate to its referenced enum without becoming
+a composable offset path or changing the property's saved identity.
 
 _Avoid_: flattened property list, offset tree, generated layout.
+
+### Package Path Tree
+
+The structural package portion of the SDK Declaration Tree. Slash-separated
+raw package names become nested path segments. Native and `/Script/` packages
+use the visible `Package -> Script -> Package` form, while malformed raw names
+remain reachable beneath `Unparsed Packages`. A displayed path segment retains
+its exact raw package identity or identities and may be both package-bearing
+and the parent of deeper segments without becoming duplicate selectable rows.
+
+_Avoid_: display-name package identity, flattened package list, inferred package
+authority.
+
+### Declaration Kind Filter
+
+An optional presentation scope limiting SDK Declaration Tree browsing and
+search to selected declaration kinds without removing declarations from the
+verified SDK index or changing exact saved identities. The complete unfiltered
+tree remains the default. The scope may be seeded before browsing and changed
+interactively without restarting the browsing session. It is a multi-selection:
+the `f` popup uses Space to toggle Class, Struct, Enum, Property, and Function,
+Enter to apply, and Escape to cancel. A repeatable `--kind` startup option seeds
+the same selection; omitting it selects every kind.
+
+_Avoid_: required performance flag, single-choice kind filter, SDK index filter,
+authority filter.
+
+### Enum Reference Navigation
+
+A read-only link from an exact enum-typed property, including an enum element
+inside an array or set, to its exact enum declaration and variants. Navigation
+does not cross the property's composition boundary, add to its Property Offset,
+or make enum variant values selectable for generation. New SDK indexes retain
+the exact enum identity. An older detached index may derive that target only
+when exactly one enum matches; missing or multiple matches leave navigation
+unavailable rather than selecting by order.
+
+_Avoid_: enum offset traversal, composable enum path, generated enum value.
+
+### Declaration Search Result
+
+A search projection containing each matching exact SDK declaration or enum once
+with the package, directly declaring owner, and navigation context needed to
+reveal it in the SDK Declaration Tree. Search does not expand unrelated
+subtrees or duplicate an Inherited Declaration under every descendant.
+
+_Avoid_: search-expanded tree, matching aggregate subtree, inherited duplicate.
+
+### Declaration Search Input
+
+The modal draft query used to produce a Declaration Search Result. Editing the
+draft does not rebuild the SDK Declaration Tree per keystroke: the current draft
+is applied after 100 milliseconds without input, while Enter applies it
+immediately. Escape closes the modal and discards only edits that have not yet
+been applied by the debounce.
+
+_Avoid_: per-keystroke tree rebuild, hidden search prompt, blocking-only search.
 
 ### SDK Declaration Relationship
 
@@ -619,7 +678,8 @@ historical value does not reclassify it as a Property Offset.
 
 The version-controlled collection of semantic reflection selectors, Runtime
 Discovery Targets, stable consumer aliases, explicit compatibility options,
-and the Selected Offset Layout. It may describe what to discover and how to
+the Selected Offset Layout, and optional External Consumer Coverage Contract.
+It may describe what to discover and how to
 present it, but it must not contain an accepted number, resolved value, AOB,
 production RVA, profile fallback, or manual authority.
 
@@ -627,6 +687,30 @@ An Offset Manifest is authority-independent intent. Loading it under a weaker
 authority never deletes or converts unsupported semantic selectors, Runtime
 Discovery Targets, compatibility options, or layout entries. Those records
 remain visible and save losslessly, while capability checks block publication.
+
+### External Consumer Coverage Contract
+
+The optional, versioned, numeric-free portion of detached publication intent
+that inventories the reviewed external-consumer symbol set. Each entry is
+classified as Core, Core Supporting, GObjects Reflection, Runtime Semantic
+Discovery, deterministic composition, an explicit compatibility mapping, or a
+typed unresolved requirement. It may name canonical catalog items, target
+recipes, projections, and missing Runtime Discovery IDs; it may not contain an
+offset, RVA, address, pointer recipe, accepted value, historical value, or
+fallback.
+
+When present, the contract is complete and closed. Unknown, missing, duplicate,
+or semantically changed mappings block publication. Accepted entries must map
+to the authority-bearing item or typed recipe/projection in the same Combined
+Selected Offset Catalog. Deferred entries remain visible in the Discovery
+Report with the missing authority and a non-unique status, while receiving no
+Rust or C++ placeholder. Legacy names do not rename canonical authority:
+`LOCAL_PLAYER` maps to the `LOCAL_PLAYERS` array contract, the flattened legacy
+Actors entry maps to the separate Actor Container and Actor Array roles, and
+legacy `MESH_3P` maps to canonical `MESH_3P_WEAPON`.
+
+_Avoid_: external values manifest, compatibility fallback table, accepted
+address inventory.
 
 ### Selected Offset Layout
 
@@ -668,6 +752,16 @@ request and runtime availability are empty. Mixed unsupported intent blocks the
 entire selected publication rather than emitting a subset. The catalog is
 separate from the fixed Core Offset Catalog and cannot add fields to or
 implicitly replace that production contract.
+
+Under Current-Invocation Semantic Authority, target dependency closure is also
+publication closure. Every accepted prerequisite recipe is emitted once as its
+own catalog item and dependent recipes retain typed target references instead
+of copying prerequisite paths. The runtime SDK companion derives the primary
+Actor List view from that single recipe: the Level member is typed as storage
+for a Raw/Xe-decoded native-container address, while the Actor Array header and
+its data/count/capacity geometry are laid out inside a separate native-container
+prefix. Raw and canonical reflected SDK headers continue to show unreflected
+Level bytes as padding.
 
 _Avoid_: extended Core Offset Catalog, partial selected offsets.
 
@@ -722,7 +816,7 @@ existing complete typed discovery-evidence contract, while
 `reviewed_build_pinned` carries a reviewed definition ID/version and the exact
 timestamp, `SizeOfImage`, and `.text` name/RVA/size/SHA-256 binding. Pinned
 indexes retain declarations and relationships but contain no bootstrap/runtime
-records, Runtime Discovery Request, or runtime outcomes.
+    records, eager runtime capture plans, or runtime outcomes.
 
 A number loaded from an index is not independently authoritative. Semantic
 records must be admissible, internally complete, and bound to the root build
@@ -733,30 +827,29 @@ cannot be promoted or relabeled; they require recapture.
 
 ## Semantic-discovery stages and dependencies
 
-The semantic-discovery pipeline has two deep live operations separated by a
-durable SDK boundary. Callers do not invoke bootstrap typestates, registry walks,
-reflection traversal, or individual runtime detectors; each deep module owns
-its dependency ordering, bounded probes, accounting, and evidence construction.
+The semantic-discovery pipeline has two deep live operations on one attachment,
+with a durable SDK checkpoint between them. Callers do not invoke bootstrap
+typestates, registry walks, reflection traversal, or individual runtime
+detectors; each deep module owns its dependency ordering, bounded probes,
+accounting, and evidence construction.
 
 `LiveCapture` accepts the first attached Memory Reader, captured module,
 validated Pattern Catalog, and Capture Request. It owns bootstrap, the one
 complete walk of each registry, and reflection declaration capture, then
-returns a detached Capture Result plus a private current-session runtime
-handoff. The SDK and SDK index are verified and written before this attachment
-is closed.
+returns a Capture Result plus a private same-session runtime handoff. The base
+SDK and SDK index are verified, written, and reloaded while that attachment
+remains alive.
 
-In the request-driven selector workflow, the detached SDK index is then opened
-in the TUI while no process handle is retained. Saving closes and validates a
-dependency-complete Runtime Discovery Request before the second attachment.
-The fixed production catalog workflow instead uses its fixed request and does
-not consume TUI selections.
+`LiveRuntimeCapture` then consumes the same attachment, captured module, reloaded
+SDK index, validated Pattern Catalog, and private handoff. It owns GWorld and
+attempts every supported Runtime Discovery Target exactly once in dependency
+order. The handoff retains the initialized XeDecrypt and Object Snapshot, so
+this phase neither initializes XeDecrypt again nor repeats a registry walk.
 
-`LiveRuntimeCapture` accepts a fresh attachment to the same PID, a freshly
-captured matching module, the SDK index reloaded from JSON, the validated
-Pattern Catalog, and the private handoff. It owns GWorld and all requested
-Runtime Semantic Discovery. The handoff retains the Object Snapshot so this
-phase cannot trigger another complete registry walk; its ephemeral addresses
-are never serialized as detached authority.
+Only after the enriched index is verified and written are the module session
+and process/driver attachment dropped. The TUI then edits a Runtime Publication
+Selection over typed outcomes already in that index. Saving or publishing from
+the TUI performs no live reads and cannot attach to a process.
 
 Process attachment, YAML/file parsing, the durable JSON handoff, and final
 artifact writes remain outside both deep modules. This keeps transport and
@@ -766,7 +859,7 @@ operation enforceable at their interfaces.
 For Windows production semantic discovery, process selection means resolving
 the `UnrealWindow` class with `FindWindowW`, obtaining its PID with
 `GetWindowThreadProcessId`, and validating the readable `TslGame.exe` module
-and PE identity. The validated PID is pinned across both attachments. Missing
+and PE identity. That validation creates the sole semantic attachment. Missing
 or invalid window selection fails closed; process-name enumeration and
 resident-memory ranking are not fallbacks.
 
@@ -803,8 +896,8 @@ memory, and exact class identities. It covers GWorld and native consumer facts
 such as world ownership chains, actor arrays, runtime transforms, temporal
 velocity, skeletal storage, and trajectory configuration.
 
-This work runs inside `LiveRuntimeCapture` after the SDK is durable and the CLI
-has reattached to the same PID. It resolves the current ephemeral UWorld through
+This work runs inside `LiveRuntimeCapture` after the SDK is durable, on the same
+still-live attachment. It resolves the current ephemeral UWorld through
 the validated GWorld candidate and retained Object Snapshot, traverses the
 required live World/Level/Actor and component relationships, and completes every
 requested runtime detector before returning. Absolute live object addresses are
@@ -822,9 +915,9 @@ offsets merely because consumers expose them.
 
 The detached Offset Generator does not attach to a process or perform Runtime
 Semantic Discovery. It resolves Property Offsets from exact SDK declarations and
-consumes already accepted Runtime Discovery records for Native Offsets. If a
-required detector was not completed by `LiveRuntimeCapture`, generation fails
-with a missing result and a new capture is required.
+consumes already accepted Runtime Discovery records for Native Offsets. It may
+publish any selected accepted subset; unavailable targets retain typed outcomes
+and layout positions without emitting stale/default Rust symbols.
 
 ## The bootstrap circular dependency
 
@@ -845,10 +938,12 @@ current module and live memory
   -> one complete GObjects Walk
   -> reflection-layout discovery and declaration capture
   -> verify and emit the SDK and SDK index
-  -> detach and reattach to the same PID
-  -> GWorld discovery from the retained Object Snapshot
-  -> bounded runtime-offset discovery
-  -> enriched SDK index and generated artifacts
+  -> GWorld discovery from the retained Object Snapshot on the same attachment
+  -> attempt every supported runtime target once in dependency order
+  -> verify and emit the enriched SDK index
+  -> detach
+  -> detached Runtime Publication Selection
+  -> transactional combined artifacts
 ```
 
 Some stages constrain one another and may use bounded candidate probes, but a
@@ -965,7 +1060,7 @@ the module interface.
 Build-pinned tests additionally cover the complete identity conjunction before
 memory reads, bounded locator cardinality/extraction, fixed corruption cases,
 one complete walk per registry, the reviewed V3 address-selected decoder,
-retained-only rendering, transactional publication of the schema-14 index and
+retained-only rendering, transactional publication of the schema-16 index and
 canonical companion set, the absence of semantic and post-SDK work, and
 byte-identical output across Memory Transports. Detached tests bind the sibling
 overlay, derive TUI capabilities from authority, preserve unsupported manifest
@@ -996,13 +1091,14 @@ copied routine, old output, or static fallback. Property Offset resolution and
 ordinary post-walk Runtime Semantic Discovery do not introduce additional
 Signature Scanning dependencies.
 
-### Two-attachment handoff and provenance
+### Single-attachment eager capture and detached publication
 
-Tests prove one complete GNames Walk and one complete GObjects Walk, deny later
-registry access, cross a JSON serialization/deserialization boundary, verify
-the same PID and module/build provenance on reattachment, verify release-mode
-terminal accounting, reject build/capture mismatches, and enforce the generated
-constant/provenance bijection.
+Tests prove one attachment, one XeDecrypt initialization, one complete GNames
+Walk, one complete GObjects Walk, a durable JSON checkpoint, one GWorld pass,
+and one attempt per supported target in dependency order. They prove blocked
+targets perform no reads, detachment precedes TUI selection, reject build or
+capture mismatches, and enforce the complete Rust/provenance symbol bijection
+and four-file rollback.
 
 Architecture-policy tests inspect production structure and configuration rather
 than banning words repository-wide. Historical ADR text, diagnostics, and
