@@ -1530,6 +1530,31 @@ fn render_properties(
         let raw_reflected_name = canonical.and_then(|canonical| {
             canonical.raw_property_name(owner, property.offset, &property.name)
         });
+
+        let mut name = sanitize_identifier(&property.name);
+        if !used_names.insert(name.clone()) {
+            name = format!("{}_0x{:X}", name, property.offset);
+            used_names.insert(name.clone());
+        }
+
+        if property.offset < start {
+            let array = if property.array_dim > 1 {
+                format!("[{}]", property.array_dim)
+            } else {
+                String::new()
+            };
+            if let Some(raw) = raw_reflected_name {
+                write!(output, "\n\t// Raw reflected name: {raw}").unwrap();
+            }
+            write!(
+                output,
+                "\n\t// {} {}{}; // 0x{:04X}(0x{:04X}) reflected superclass-tail reuse",
+                property.cpp_type, name, array, property.offset, property.size
+            )
+            .unwrap();
+            continue;
+        }
+
         if property.offset > cursor {
             if bit_cursor > 0 {
                 cursor = cursor.saturating_add(1);
@@ -1540,12 +1565,6 @@ fn render_properties(
                 padding_index += 1;
                 cursor = property.offset;
             }
-        }
-
-        let mut name = sanitize_identifier(&property.name);
-        if !used_names.insert(name.clone()) {
-            name = format!("{}_0x{:X}", name, property.offset);
-            used_names.insert(name.clone());
         }
 
         if let Some(mask) = property.bool_mask {
@@ -1891,16 +1910,16 @@ fn validate_property_boundary(
     super_size: u32,
     aggregate_size: u32,
 ) -> anyhow::Result<()> {
-    if property.offset < super_size {
-        anyhow::bail!(
-            "offset 0x{:X} is below inherited boundary 0x{super_size:X}",
-            property.offset
-        );
-    }
     let end = property
         .offset
         .checked_add(property.size)
         .context("property end offset overflow")?;
+    if property.offset < super_size && end != super_size {
+        anyhow::bail!(
+            "range 0x{:X}..0x{end:X} overlaps inherited storage without ending at superclass tail 0x{super_size:X}",
+            property.offset
+        );
+    }
     if end > aggregate_size {
         anyhow::bail!(
             "range 0x{:X}..0x{end:X} exceeds aggregate size 0x{aggregate_size:X}",
@@ -2194,14 +2213,45 @@ mod tests {
     }
 
     #[test]
-    fn local_properties_must_fit_after_the_inherited_boundary() {
+    fn local_properties_allow_only_exact_superclass_tail_reuse() {
         let inherited = property("TailReuse", "int32_t", 0xF8, 4);
+        let exact_tail = property("ExactTailReuse", "int32_t", 0xFC, 4);
         let local = property("Local", "int32_t", 0x100, 4);
         let overflowing = property("Overflowing", "int32_t", 0x110, 8);
 
         assert!(validate_property_boundary(&inherited, 0x100, 0x118).is_err());
+        assert!(validate_property_boundary(&exact_tail, 0x100, 0x118).is_ok());
         assert!(validate_property_boundary(&local, 0x100, 0x118).is_ok());
         assert!(validate_property_boundary(&overflowing, 0x100, 0x114).is_err());
+    }
+
+    #[test]
+    fn rendering_comments_out_reflected_superclass_tail_reuse() {
+        let properties = vec![
+            property("TailReuse", "float", 0xFC, 4),
+            property("Local", "int32_t", 0x104, 4),
+        ];
+        let mut output = String::new();
+
+        render_properties(
+            &mut output,
+            &AggregateIdentity {
+                package: "Test".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "Derived".into(),
+            },
+            &properties,
+            0x100,
+            0x108,
+            None,
+        );
+
+        assert!(
+            output
+                .contains("// float TailReuse; // 0x00FC(0x0004) reflected superclass-tail reuse")
+        );
+        assert!(output.contains("char pad_100[0x4]; // 0x0100(0x0004)"));
+        assert!(output.contains("int32_t Local; // 0x0104(0x0004)"));
     }
 
     #[test]

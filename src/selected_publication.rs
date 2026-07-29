@@ -4287,30 +4287,56 @@ mod tests {
         snapshot.packages.insert(
             "TslGame".into(),
             SdkPackage {
-                classes: vec![SdkAggregate {
-                    kind: AggregateKind::Class,
-                    metaclass: "Class".into(),
-                    package: "TslGame".into(),
-                    name: "*2a398b1137".into(),
-                    cpp_name: "U_2a398b1137".into(),
-                    super_cpp_name: Some("UAnimInstance".into()),
-                    super_size: 0x3a8,
-                    size: 0x418,
-                    alignment: 8,
-                    properties: vec![SdkProperty {
-                        name: "GravityScale".into(),
-                        property_class: "FloatProperty".into(),
-                        cpp_type: "float".into(),
-                        offset: 0x3bc,
-                        element_size: 4,
-                        array_dim: 1,
-                        size: 4,
-                        flags: 0,
-                        bool_mask: None,
-                        normalized_type: NormalizedType::default(),
-                    }],
-                    functions: vec![],
-                }],
+                classes: vec![
+                    SdkAggregate {
+                        kind: AggregateKind::Class,
+                        metaclass: "Class".into(),
+                        package: "TslGame".into(),
+                        name: "*2a398b1137".into(),
+                        cpp_name: "U_2a398b1137".into(),
+                        super_cpp_name: Some("UAnimInstance".into()),
+                        super_size: 0x3a8,
+                        size: 0x418,
+                        alignment: 8,
+                        properties: vec![SdkProperty {
+                            name: "GravityScale".into(),
+                            property_class: "FloatProperty".into(),
+                            cpp_type: "float".into(),
+                            offset: 0x3bc,
+                            element_size: 4,
+                            array_dim: 1,
+                            size: 4,
+                            flags: 0,
+                            bool_mask: None,
+                            normalized_type: NormalizedType::default(),
+                        }],
+                        functions: vec![],
+                    },
+                    SdkAggregate {
+                        kind: AggregateKind::Class,
+                        metaclass: "Class".into(),
+                        package: "TslGame".into(),
+                        name: "TslWeapon_Trajectory".into(),
+                        cpp_name: "ATslWeapon_Trajectory".into(),
+                        super_cpp_name: Some("ATslWeapon_Gun".into()),
+                        super_size: 0x1180,
+                        size: 0x1500,
+                        alignment: 8,
+                        properties: vec![SdkProperty {
+                            name: "*d4547d23ac".into(),
+                            property_class: "FloatProperty".into(),
+                            cpp_type: "float".into(),
+                            offset: 0x117c,
+                            element_size: 4,
+                            array_dim: 1,
+                            size: 4,
+                            flags: 0,
+                            bool_mask: None,
+                            normalized_type: NormalizedType::default(),
+                        }],
+                        functions: vec![],
+                    },
+                ],
                 ..SdkPackage::default()
             },
         );
@@ -4466,14 +4492,31 @@ mod tests {
                     }],
                 },
             }))
+            .chain(std::iter::once(ReflectionSelection {
+                name: "TRAJECTORY_GRAVITY_Z".into(),
+                selector: ReflectionSelector::ExactPath {
+                    path: vec![SdkSelector {
+                        package: "TslGame".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "TslWeapon_Trajectory".into(),
+                        property: "*d4547d23ac".into(),
+                    }],
+                },
+            }))
             .collect();
         manifest.external_consumer_coverage =
             Some(ExternalConsumerCoverageContract::external_address_table_v2());
         complete_layout(&mut manifest);
+        manifest.layout.add_group("Weapons".into()).unwrap();
+        manifest
+            .layout
+            .assign_to_group("TRAJECTORY_GRAVITY_Z", "Weapons")
+            .unwrap();
         manifest.layout.add_group("Suspicious".into()).unwrap();
-        for item in ["GRAVITY_SCALE", "TRAJECTORY_GRAVITY_Z"] {
-            manifest.layout.assign_to_group(item, "Suspicious").unwrap();
-        }
+        manifest
+            .layout
+            .assign_to_group("GRAVITY_SCALE", "Suspicious")
+            .unwrap();
         validate_manifest_for_generation(&manifest).unwrap();
         snapshot.verify().unwrap();
         (snapshot, manifest)
@@ -5142,12 +5185,17 @@ mod tests {
                 ..
             })
         ));
-        assert!(
-            !catalog
+        assert!(matches!(
+            catalog
                 .items
                 .iter()
-                .any(|item| item.name() == "TRAJECTORY_GRAVITY_Z")
-        );
+                .find(|item| item.name() == "TRAJECTORY_GRAVITY_Z"),
+            Some(SelectedCatalogItem::Alias {
+                value: HexU64(0x117c),
+                authority: SelectedAliasAuthority::PropertyOffsetAlias { .. },
+                ..
+            })
+        ));
         assert_eq!(
             catalog
                 .layout
@@ -5155,32 +5203,16 @@ mod tests {
                 .iter()
                 .find(|group| group.name == "Suspicious")
                 .map(|group| group.items.as_slice()),
-            Some(
-                [
-                    "GRAVITY_SCALE".to_owned(),
-                    "TRAJECTORY_GRAVITY_Z".to_owned()
-                ]
-                .as_slice()
-            )
+            Some(["GRAVITY_SCALE".to_owned()].as_slice())
         );
-        let mut retargeted_candidate = catalog.clone();
-        let SelectedCatalogItem::Alias {
-            authority: SelectedAliasAuthority::PropertyOffsetAlias { path, .. },
-            ..
-        } = retargeted_candidate
-            .items
-            .iter_mut()
-            .find(|item| item.name() == "GRAVITY_SCALE")
-            .unwrap()
-        else {
-            unreachable!()
-        };
-        *path = vec![selector("World", "CurrentLevel")];
-        assert!(
-            validate_catalog(&retargeted_candidate)
-                .unwrap_err()
-                .to_string()
-                .contains("reviewed exact reflection path")
+        assert_eq!(
+            catalog
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == "Weapons")
+                .map(|group| group.items.as_slice()),
+            Some(["TRAJECTORY_GRAVITY_Z".to_owned()].as_slice())
         );
 
         let root = std::env::temp_dir().join(format!(
@@ -5236,7 +5268,7 @@ mod tests {
                 .iter()
                 .flat_map(|entry| &entry.required_discoveries)
                 .all(|entry| entry.discovery != RuntimeOffsetId::TrajectoryGravityZ),
-            "deferred TrajectoryGravityZ must not masquerade as an eager live capture"
+            "reflected TrajectoryGravityZ must not masquerade as an eager runtime capture"
         );
         assert!(
             !report
@@ -5298,7 +5330,7 @@ mod tests {
                     ExternalConsumerCoverageOutcome::Suspicious { .. }
                 ))
                 .count(),
-            1
+            0
         );
         assert!(
             coverage_report
@@ -5339,9 +5371,14 @@ mod tests {
             "pub const ACTOR_ROOT_COMPONENT_POSITION: NativeOffset = NativeOffset(0xD0)"
         ));
         assert!(rust.contains("pub const GRAVITY_SCALE: PropertyOffset = PropertyOffset(0x3BC)"));
+        assert!(
+            rust.contains(
+                "pub const TRAJECTORY_GRAVITY_Z: PropertyOffset = PropertyOffset(0x117C)"
+            )
+        );
         assert_eq!(rust.matches("pub const ACTOR_LIST_RECIPE:").count(), 1);
         assert_eq!(rust.matches("RuntimeDiscovery::ActorsArray").count(), 1);
-        for unresolved in ["BONE_ARRAY", "COMPONENT_VELOCITY", "TRAJECTORY_GRAVITY_Z"] {
+        for unresolved in ["BONE_ARRAY", "COMPONENT_VELOCITY"] {
             assert!(
                 !rust.contains(&format!("pub const {unresolved}:")),
                 "unresolved coverage entry {unresolved} must not receive a Rust placeholder"

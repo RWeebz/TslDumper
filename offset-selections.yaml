@@ -176,6 +176,14 @@ reflection:
           owner_kind: class
           owner: WeaponTrajectoryData
           property: "*d928d0001b"
+  - name: TRAJECTORY_GRAVITY_Z
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslWeapon_Trajectory
+          property: "*d4547d23ac"
   - name: MESH_3P_WEAPON
     selector:
       kind: exact_path
@@ -1024,10 +1032,9 @@ external_consumer_coverage:
       item: TRAJECTORY_CONFIG
       authority: g_objects_reflection
     - external_name: TRAJECTORY_GRAVITY_Z
-      kind: suspicious_candidate
-      candidate_item: GRAVITY_SCALE
-      discovery: trajectory_gravity_z
-      missing_authority: runtime_semantic_discovery
+      kind: canonical_item
+      item: TRAJECTORY_GRAVITY_Z
+      authority: g_objects_reflection
     - external_name: MESH_3P
       kind: compatibility
       mapping:
@@ -1168,6 +1175,7 @@ layout:
         - CURRENT_WEAPON_INDEX
         - WEAPON_TRAJECTORY_DATA
         - TRAJECTORY_CONFIG
+        - TRAJECTORY_GRAVITY_Z
         - BALLISTIC_CURVE
         - FLOAT_CURVES
         - KEYS
@@ -1252,7 +1260,6 @@ layout:
     - name: Suspicious
       items:
         - GRAVITY_SCALE
-        - TRAJECTORY_GRAVITY_Z
         - MAYBE_GAME_INSTANCE
     - name: Unassigned
       items: []

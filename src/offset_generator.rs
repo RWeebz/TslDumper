@@ -194,16 +194,6 @@ impl ExternalConsumerCoverageContract {
                 missing_authority: ExternalConsumerMissingAuthority::RuntimeSemanticDiscovery,
             },
         };
-        let suspicious =
-            |external_name: &str, candidate_item: &str, discovery| ExternalConsumerCoverageEntry {
-                external_name: external_name.into(),
-                mapping: Mapping::SuspiciousCandidate {
-                    candidate_item: candidate_item.into(),
-                    discovery,
-                    missing_authority: ExternalConsumerMissingAuthority::RuntimeSemanticDiscovery,
-                },
-            };
-
         Self {
             version: EXTERNAL_CONSUMER_COVERAGE_VERSION,
             entries: vec![
@@ -305,10 +295,10 @@ impl ExternalConsumerCoverageContract {
                     "TRAJECTORY_CONFIG",
                     Authority::GObjectsReflection,
                 ),
-                suspicious(
+                canonical(
                     "TRAJECTORY_GRAVITY_Z",
-                    "GRAVITY_SCALE",
-                    RuntimeOffsetId::TrajectoryGravityZ,
+                    "TRAJECTORY_GRAVITY_Z",
+                    Authority::GObjectsReflection,
                 ),
                 compatibility(
                     "MESH_3P",
@@ -744,9 +734,7 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
     for (index, entry) in manifest.reflection.iter().enumerate() {
         validate_alias(&entry.name)
             .with_context(|| format!("invalid alias for reflection entry {}", index + 1))?;
-        if RESERVED_AUTOMATIC_ALIASES.contains(&entry.name.as_str())
-            || matches!(entry.name.as_str(), "BONE_ARRAY" | "TRAJECTORY_GRAVITY_Z")
-        {
+        if RESERVED_AUTOMATIC_ALIASES.contains(&entry.name.as_str()) || entry.name == "BONE_ARRAY" {
             anyhow::bail!(
                 "reflection alias '{}' is reserved for automatic semantic discovery",
                 entry.name
@@ -2078,6 +2066,19 @@ mod tests {
     }
 
     #[test]
+    fn reflected_trajectory_gravity_can_replace_the_deferred_runtime_alias() {
+        let manifest = reviewed_manifest(SelectionManifest {
+            reflection: vec![selection(
+                "TRAJECTORY_GRAVITY_Z",
+                vec![step("Engine", AggregateKind::Class, "Actor", "Location")],
+            )],
+            ..SelectionManifest::default()
+        });
+
+        validate_manifest(&manifest).unwrap();
+    }
+
+    #[test]
     fn yaml_manifest_parser_rejects_ambiguous_yaml_features() {
         let encoded = serialize_manifest(&SelectionManifest::default()).unwrap();
         assert!(
@@ -2152,7 +2153,7 @@ mod tests {
                     ExternalConsumerCoverageMapping::SuspiciousCandidate { .. }
                 ))
                 .count(),
-            1
+            0
         );
         let trajectory = contract
             .entries
@@ -2161,11 +2162,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &trajectory.mapping,
-            ExternalConsumerCoverageMapping::SuspiciousCandidate {
-                candidate_item,
-                discovery: RuntimeOffsetId::TrajectoryGravityZ,
-                missing_authority: ExternalConsumerMissingAuthority::RuntimeSemanticDiscovery,
-            } if candidate_item == "GRAVITY_SCALE"
+            ExternalConsumerCoverageMapping::CanonicalItem {
+                item,
+                authority: ExternalConsumerAuthorityClass::GObjectsReflection,
+            } if item == "TRAJECTORY_GRAVITY_Z"
         ));
 
         let mut duplicate = contract.clone();
@@ -2209,27 +2209,6 @@ mod tests {
         let manifest = load_manifest(&manifest_path).unwrap();
         assert_eq!(manifest.external_consumer_coverage, Some(contract));
         validate_manifest_for_generation(&manifest).unwrap();
-
-        let mut retargeted = manifest;
-        let gravity_scale = retargeted
-            .reflection
-            .iter_mut()
-            .find(|selection| selection.name == "GRAVITY_SCALE")
-            .unwrap();
-        gravity_scale.selector = ReflectionSelector::ExactPath {
-            path: vec![SdkSelector {
-                package: "Engine".into(),
-                owner_kind: crate::sdk_snapshot::AggregateKind::Class,
-                owner: "CharacterMovementComponent".into(),
-                property: "GravityScale".into(),
-            }],
-        };
-        assert!(
-            validate_manifest_for_generation(&retargeted)
-                .unwrap_err()
-                .to_string()
-                .contains("reviewed exact reflection path")
-        );
     }
 
     #[test]
