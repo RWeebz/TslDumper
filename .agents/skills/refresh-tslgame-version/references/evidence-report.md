@@ -11,6 +11,16 @@ section; write `not applicable` or `blocked` with a reason when needed.
 - Static/live tools available and unavailable
 - User authorization and read-only live-inspection statement
 
+Record each acceptance milestone separately:
+
+| Milestone | Output/state path | Result | Blocker |
+| --- | --- | --- | --- |
+| Semantic SDK, dumps, and generated offsets | | | |
+| Reviewed build-pinned SDK | | | |
+| Whole-version refresh | | | |
+
+Do not infer the whole-version result from the semantic milestone.
+
 ## Build identity
 
 | Field | Value | Provenance |
@@ -23,6 +33,36 @@ section; write `not applicable` or `blocked` with a reason when needed.
 | Live module identity | | |
 
 Keep PID and load addresses labeled ephemeral.
+
+## MCP session and capability resolution
+
+| Adapter | Instance/process | Program/module | Exact tool/capability | Status |
+| --- | --- | --- | --- | --- |
+| Ghidra MCP | | | program identity/memory map | |
+| Ghidra MCP | | | byte read/search | |
+| Ghidra MCP | | | instructions/decompiler | |
+| Ghidra MCP | | | references | |
+| Cheat Engine MCP | | | process/module enumeration | |
+| Cheat Engine MCP | | | AOB/disassembly/read-only probes | |
+| Repository | | | decoder/validator/replay entry point | |
+
+State that the Ghidra tools were resolved after connecting to the selected
+instance. Record missing capabilities as blockers. State that no Cheat Engine
+write, allocation, injection, Auto Assembler, debugger, pause, code-execution,
+or Lua tool was used.
+
+## Capture sessions and elevation
+
+| Route/pass | Output | State file | Log | Administrator token | Exit/status |
+| --- | --- | --- | --- | --- | --- |
+| Pinned baseline | | | | | |
+| Semantic pass | | | | | |
+| Final pinned acceptance | | | | | |
+
+Record the exact `run_refresh_capture.ps1 -PlanOnly` argument array once per
+route. If state stopped at `awaiting_elevation`, record that no dumper process
+or output publication began. Do not count repeated UAC launch attempts as
+independent capture evidence.
 
 ## Baseline failures
 
@@ -57,11 +97,34 @@ decoded targets, canonical aliases, semantic probes, sample sizes, and the
 explicit acceptance/rejection reason. Reference the family-specific research
 note when the evidence is too large for this table.
 
+### Static recovery trace
+
+| Entry/family | Semantic anchor | Ghidra consumer/data flow | Rejection witness | Candidate window |
+| --- | --- | --- | --- | --- |
+| | | | | |
+
+### Live semantic probes
+
+| Candidate identity | CE reads performed | Bounds/sample | Invariants passed | Invariants failed | Decision |
+| --- | --- | --- | --- | --- | --- |
+| | | | | | |
+
 ## Non-AOB semantic closure
 
 Record the old envelope, observed new-build shape, accepted envelope/adapter,
 positive fixtures, negative fixtures, and ambiguity behavior for every changed
 bootstrap, reflection, name, runtime, or safety assumption.
+
+For GNames, include:
+
+| Field | Root-relative offset | Ghidra load/width | CE low dword | CE high dword | 4-byte decode | 8-byte decode | Decision |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| Element count | | | | | | | |
+| Chunk count | | | | | | | |
+
+Record `inner_storage_rva` and its resume operation separately as root-walk
+evidence. Cite the padding-poison replay that proves detached count reads do not
+depend on adjacent bytes.
 
 ## Build-pinned promotion
 
@@ -88,10 +151,13 @@ intentionally authority-specific, updated, or an unresolved conflict.
 | --- | --- | --- |
 | Formatting | `cargo fmt -- --check` | |
 | Focused tests | | |
-| Full tests | `cargo test` | |
+| Full tests | `cargo test --all-targets` | |
 | Static rescan | | |
 | Live read-only rescan | | |
 | Surface snapshot diff | | |
+| Temporary-probe cleanup | `rg -n "TEMP_REFRESH|operator research output|manual current-build.*research|DEBUG-.*refresh" src tests` | |
+| Semantic artifact set | capture state plus required files | |
+| Pinned artifact set | capture state plus required files | |
 | Graph update | `graphify update .` | |
 | Final diff/oracle audit | | |
 

@@ -1,4 +1,12 @@
 interface:
   display_name: "Refresh Pattern Catalog"
-  short_description: "Recover and verify TslGame AOB signatures"
-  default_prompt: "Use $refresh-pattern-catalog to recover and verify a stale Pattern Catalog entry for the attached TslGame build."
+  short_description: "Recover TslGame AOBs with static and live proof"
+  default_prompt: "Use $refresh-pattern-catalog to recover a stale TslGame locator through Ghidra MCP, read-only Cheat Engine MCP, typed decoding, and replay validation."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "ghidra_mcp"
+      description: "Static TslGame consumer analysis and signature scanning"
+    - type: "mcp"
+      value: "cheatengine_mcp"
+      description: "Read-only live signature scanning and semantic probes"

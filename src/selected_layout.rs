@@ -27,10 +27,53 @@ pub fn is_locked_item(item: &str) -> bool {
     CORE_ITEMS.contains(&item)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedOutputKind {
+    Const,
+    Function,
+}
+
+impl SelectedOutputKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Const => "const",
+            Self::Function => "fn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedOffsetItemSettings {
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+}
+
+impl Default for SelectedOffsetItemSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            output_name: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedOffsetLayout {
     pub groups: Vec<SelectedOffsetGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_settings: BTreeMap<String, SelectedOffsetItemSettings>,
 }
 
 impl Default for SelectedOffsetLayout {
@@ -50,6 +93,7 @@ impl Default for SelectedOffsetLayout {
                     items: Vec::new(),
                 },
             ],
+            item_settings: BTreeMap::new(),
         }
     }
 }
@@ -75,6 +119,123 @@ impl SelectedOffsetLayout {
             group.items.retain(|item| allowed.contains(item));
         }
         projected
+            .item_settings
+            .retain(|item, _| allowed.contains(item));
+        projected
+    }
+
+    pub fn enabled_projection(&self, allowed: &BTreeSet<String>) -> Self {
+        let enabled = allowed
+            .iter()
+            .filter(|item| self.is_enabled(item))
+            .cloned()
+            .collect();
+        self.project(&enabled)
+    }
+
+    pub fn item_keys(&self) -> BTreeSet<String> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.items.iter().cloned())
+            .collect()
+    }
+
+    pub fn output_kind(item: &str) -> SelectedOutputKind {
+        if matches!(item, DECRYPT_NAME_INDEX | DECRYPT_NAME_NUMBER) {
+            SelectedOutputKind::Function
+        } else {
+            SelectedOutputKind::Const
+        }
+    }
+
+    pub fn output_name<'a>(&'a self, item: &'a str) -> &'a str {
+        self.item_settings
+            .get(item)
+            .and_then(|settings| settings.output_name.as_deref())
+            .unwrap_or(item)
+    }
+
+    pub fn is_enabled(&self, item: &str) -> bool {
+        self.item_settings
+            .get(item)
+            .is_none_or(|settings| settings.enabled)
+    }
+
+    pub fn validate_output_name(item: &str, output_name: &str) -> anyhow::Result<()> {
+        match Self::output_kind(item) {
+            SelectedOutputKind::Const => validate_const_output_name(output_name),
+            SelectedOutputKind::Function => validate_function_output_name(output_name),
+        }?;
+        if GENERATED_SUPPORT_VALUE_NAMES.contains(&output_name) {
+            anyhow::bail!(
+                "output name '{output_name}' is reserved by generated catalog support code"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_output_name(&mut self, item: &str, output_name: String) -> anyhow::Result<bool> {
+        if is_locked_item(item) {
+            anyhow::bail!("locked Core item '{item}' cannot be renamed");
+        }
+        if !self.item_keys().contains(item) {
+            anyhow::bail!("Selected Offset Layout does not contain item '{item}'");
+        }
+        Self::validate_output_name(item, &output_name)?;
+        if self.output_name(item) == output_name {
+            return Ok(false);
+        }
+
+        let mut candidate = self.clone();
+        let settings = candidate.item_settings.entry(item.to_owned()).or_default();
+        settings.output_name = (output_name != item).then_some(output_name);
+        candidate.prune_default_settings();
+        candidate.validate_structure()?;
+        *self = candidate;
+        Ok(true)
+    }
+
+    pub fn set_enabled(
+        &mut self,
+        item: &str,
+        enabled: bool,
+        required: &BTreeSet<String>,
+    ) -> anyhow::Result<bool> {
+        if !self.item_keys().contains(item) {
+            anyhow::bail!("Selected Offset Layout does not contain item '{item}'");
+        }
+        if !enabled && required.contains(item) {
+            anyhow::bail!("required publication item '{item}' cannot be disabled");
+        }
+        if self.is_enabled(item) == enabled {
+            return Ok(false);
+        }
+
+        let mut candidate = self.clone();
+        candidate
+            .item_settings
+            .entry(item.to_owned())
+            .or_default()
+            .enabled = enabled;
+        candidate.prune_default_settings();
+        candidate.validate_structure()?;
+        *self = candidate;
+        Ok(true)
+    }
+
+    pub fn validate_required_enabled(&self, required: &BTreeSet<String>) -> anyhow::Result<()> {
+        let disabled = required
+            .iter()
+            .filter(|item| !self.is_enabled(item))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !disabled.is_empty() {
+            anyhow::bail!(
+                "required publication items cannot be disabled: {}",
+                disabled.join(", ")
+            );
+        }
+        Ok(())
     }
 
     fn validate_structure_for_save(&self) -> anyhow::Result<()> {
@@ -103,6 +264,33 @@ impl SelectedOffsetLayout {
             .is_none_or(|group| group.name != UNASSIGNED_GROUP)
         {
             anyhow::bail!("Selected Offset Layout must keep the reserved Unassigned group last");
+        }
+        let assigned = self.item_keys();
+        for (item, settings) in &self.item_settings {
+            if !assigned.contains(item) {
+                anyhow::bail!("Selected Offset Layout settings reference unknown item '{item}'");
+            }
+            if is_locked_item(item)
+                && (!settings.enabled
+                    || settings
+                        .output_name
+                        .as_deref()
+                        .is_some_and(|name| name != item))
+            {
+                anyhow::bail!("locked Core item '{item}' cannot change publication settings");
+            }
+            if let Some(output_name) = &settings.output_name {
+                Self::validate_output_name(item, output_name)?;
+            }
+        }
+        let mut output_names = BTreeMap::<&str, &str>::new();
+        for item in &assigned {
+            let output_name = self.output_name(item);
+            if let Some(previous) = output_names.insert(output_name, item) {
+                anyhow::bail!(
+                    "Selected Offset Layout output name '{output_name}' is shared by '{previous}' and '{item}'"
+                );
+            }
         }
         Ok(())
     }
@@ -166,6 +354,7 @@ impl SelectedOffsetLayout {
         for group in &mut self.groups {
             group.items.retain(|item| planned.contains(item));
         }
+        self.item_settings.retain(|item, _| planned.contains(item));
         let missing = planned.difference(&existing).cloned().collect::<Vec<_>>();
         let unassigned = self.ensure_unassigned_group();
         unassigned.items.extend(missing);
@@ -196,6 +385,7 @@ impl SelectedOffsetLayout {
             &mut self.groups[0]
         };
         core.items = CORE_ITEMS.into_iter().map(str::to_owned).collect();
+        self.item_settings.retain(|item, _| !is_locked_item(item));
         self.ensure_unassigned_group();
         if let Some(index) = self
             .groups
@@ -246,6 +436,10 @@ impl SelectedOffsetLayout {
             .find(|item| item.as_str() == old)
             .with_context(|| format!("Selected Offset Layout does not contain item '{old}'"))?;
         *item = new.into();
+        if let Some(settings) = candidate.item_settings.remove(old) {
+            candidate.item_settings.insert(new.into(), settings);
+        }
+        candidate.prune_default_settings();
         candidate.validate_structure()?;
         *self = candidate;
         Ok(())
@@ -258,6 +452,7 @@ impl SelectedOffsetLayout {
         for group in &mut self.groups {
             group.items.retain(|candidate| candidate != item);
         }
+        self.item_settings.remove(item);
         Ok(())
     }
 
@@ -511,7 +706,56 @@ impl SelectedOffsetLayout {
         });
         self.groups.last_mut().expect("group was just appended")
     }
+
+    fn prune_default_settings(&mut self) {
+        self.item_settings
+            .retain(|_, settings| settings != &SelectedOffsetItemSettings::default());
+    }
 }
+
+fn validate_const_output_name(name: &str) -> anyhow::Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        anyhow::bail!("const output name cannot be empty");
+    };
+    if !first.is_ascii_uppercase()
+        || !chars.all(|character| {
+            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+        })
+    {
+        anyhow::bail!("const output names must use SCREAMING_SNAKE_CASE");
+    }
+    Ok(())
+}
+
+fn validate_function_output_name(name: &str) -> anyhow::Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        anyhow::bail!("function output name cannot be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
+        || RUST_KEYWORDS.contains(&name)
+    {
+        anyhow::bail!("function output names must be non-keyword Rust identifiers");
+    }
+    Ok(())
+}
+
+const RUST_KEYWORDS: &[&str] = &[
+    "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
+    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "union", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+const GENERATED_SUPPORT_VALUE_NAMES: &[&str] = &[
+    "GNAMES_ENTRY_POINTER_DECODINGS",
+    "GNAMES_ROOT_OPERATIONS",
+    "NativeOffset",
+    "PropertyOffset",
+];
 
 fn validate_group_name(name: &str) -> anyhow::Result<()> {
     let trimmed = name.trim();
@@ -705,5 +949,97 @@ mod tests {
             .unwrap();
         layout.move_item_to_boundary(decoder, index, false).unwrap();
         assert_eq!(layout.groups[decoder].items.first().unwrap(), "GNAMES");
+    }
+
+    #[test]
+    fn per_item_publication_settings_keep_identity_separate_from_output() {
+        let mut layout = SelectedOffsetLayout::default();
+        layout.add_group("Optional".into()).unwrap();
+        layout.assign_to_group("ACTORS_ARRAY", "Optional").unwrap();
+
+        assert!(
+            layout
+                .set_output_name(DECRYPT_NAME_INDEX, "DecodeNameIndex".into())
+                .unwrap()
+        );
+        assert!(
+            layout
+                .set_output_name("ACTORS_ARRAY", "PLAYER_ACTORS".into())
+                .unwrap()
+        );
+        assert!(
+            layout
+                .set_enabled("ACTORS_ARRAY", false, &BTreeSet::new())
+                .unwrap()
+        );
+
+        assert_eq!(layout.output_name(DECRYPT_NAME_INDEX), "DecodeNameIndex");
+        assert_eq!(layout.output_name("ACTORS_ARRAY"), "PLAYER_ACTORS");
+        assert!(!layout.is_enabled("ACTORS_ARRAY"));
+        assert!(layout.item_keys().contains("ACTORS_ARRAY"));
+
+        let encoded = toml::to_string_pretty(&layout).unwrap();
+        let decoded: SelectedOffsetLayout = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, layout);
+
+        let projected = layout.enabled_projection(&layout.item_keys());
+        assert!(!projected.item_keys().contains("ACTORS_ARRAY"));
+        assert_eq!(projected.output_name(DECRYPT_NAME_INDEX), "DecodeNameIndex");
+    }
+
+    #[test]
+    fn output_settings_validate_kind_uniqueness_and_required_rows() {
+        let mut layout = SelectedOffsetLayout::default();
+        layout.add_group("Optional".into()).unwrap();
+        layout.assign_to_group("ACTORS_ARRAY", "Optional").unwrap();
+        layout
+            .assign_to_group("ACTOR_CONTAINER", "Optional")
+            .unwrap();
+
+        assert!(
+            layout
+                .set_output_name(DECRYPT_NAME_INDEX, "not-valid!".into())
+                .is_err()
+        );
+        assert!(
+            layout
+                .set_output_name(DECRYPT_NAME_INDEX, "PropertyOffset".into())
+                .unwrap_err()
+                .to_string()
+                .contains("reserved")
+        );
+        assert!(
+            layout
+                .set_output_name("ACTORS_ARRAY", "ActorsArray".into())
+                .is_err()
+        );
+        assert!(
+            layout
+                .set_output_name("ACTORS_ARRAY", "GNAMES_ROOT_OPERATIONS".into())
+                .unwrap_err()
+                .to_string()
+                .contains("reserved")
+        );
+        layout
+            .set_output_name("ACTORS_ARRAY", "PLAYER_ACTORS".into())
+            .unwrap();
+        assert!(
+            layout
+                .set_output_name("ACTOR_CONTAINER", "PLAYER_ACTORS".into())
+                .unwrap_err()
+                .to_string()
+                .contains("shared")
+        );
+
+        let required = [DECRYPT_NAME_INDEX.to_owned()].into_iter().collect();
+        assert!(
+            layout
+                .set_enabled(DECRYPT_NAME_INDEX, false, &required)
+                .unwrap_err()
+                .to_string()
+                .contains("required")
+        );
+        assert!(layout.is_enabled(DECRYPT_NAME_INDEX));
+        assert!(layout.set_output_name("GNAMES", "NAMES".into()).is_err());
     }
 }

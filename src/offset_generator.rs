@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 10;
+pub const SELECTION_SCHEMA_VERSION: u32 = 11;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
 pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 2;
@@ -126,6 +126,25 @@ impl SelectionManifest {
             output.extend(external_coverage_placeholder_items(coverage));
         }
         Ok(output)
+    }
+
+    pub fn required_output_symbols(&self) -> anyhow::Result<BTreeSet<String>> {
+        let request = self.runtime_request()?;
+        let mut required = CORE_ITEMS
+            .into_iter()
+            .chain([DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER])
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        required.extend(
+            request
+                .expanded_targets
+                .iter()
+                .map(|target| target.recipe_symbol().to_owned()),
+        );
+        if let Some(coverage) = &self.external_consumer_coverage {
+            required.extend(external_coverage_required_items(coverage));
+        }
+        Ok(required)
     }
 
     pub fn reconcile_layout(&mut self) -> anyhow::Result<()> {
@@ -686,17 +705,17 @@ pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
         .and_then(|value| u32::try_from(value).ok());
     if schema_version == Some(4) {
         anyhow::bail!(
-            "selection manifest schema 4 predates Runtime Publication Selection, the locked Combined Selected Offset Layout, and External Consumer Coverage; rebuild and save a schema-10 manifest instead of silently inserting publication intent"
+            "selection manifest schema 4 predates Runtime Publication Selection, the locked Combined Selected Offset Layout, and External Consumer Coverage; rebuild and save a schema-11 manifest instead of silently inserting publication intent"
         );
     }
     if schema_version == Some(5) {
         anyhow::bail!(
-            "selection manifest schema 5 predates locked Core layout items, Runtime Publication Selection, and External Consumer Coverage; create a schema-10 manifest"
+            "selection manifest schema 5 predates locked Core layout items, Runtime Publication Selection, and External Consumer Coverage; create a schema-11 manifest"
         );
     }
-    if matches!(schema_version, Some(7 | 8)) {
+    if matches!(schema_version, Some(7 | 8 | 10)) {
         anyhow::bail!(
-            "selection manifest schema {} requires explicit interactive migration to schema 10 so dependency-closed recipes and External Consumer Coverage are reviewed",
+            "selection manifest schema {} requires explicit interactive migration to schema 11 so dependency-closed recipes, External Consumer Coverage, and per-row publication settings are reviewed",
             schema_version.expect("matched schema")
         );
     }
@@ -719,7 +738,7 @@ pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestRe
         .ok()
         .and_then(|value| value.get("schema_version")?.as_integer())
         .and_then(|value| u32::try_from(value).ok());
-    if matches!(schema_version, Some(7 | 8)) {
+    if matches!(schema_version, Some(7 | 8 | 10)) {
         let mut manifest: SelectionManifest = toml::from_str(&contents).with_context(|| {
             format!(
                 "parse schema-{} selection manifest {}",
@@ -728,7 +747,9 @@ pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestRe
             )
         })?;
         manifest.schema_version = SELECTION_SCHEMA_VERSION;
-        manifest.layout.insert_locked_core_items();
+        if matches!(schema_version, Some(7 | 8)) {
+            manifest.layout.insert_locked_core_items();
+        }
         manifest.reconcile_layout()?;
         validate_manifest(&manifest)?;
         return Ok(ManifestReviewLoad {
@@ -738,7 +759,7 @@ pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestRe
     }
     if matches!(schema_version, Some(5 | 6)) {
         anyhow::bail!(
-            "selection manifest schema {} cannot represent Runtime Publication Selection, locked Core identities, and External Consumer Coverage; create a schema-10 manifest",
+            "selection manifest schema {} cannot represent Runtime Publication Selection, locked Core identities, and External Consumer Coverage; create a schema-11 manifest",
             schema_version.expect("matched schema")
         );
     }
@@ -834,9 +855,11 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
             }
         }
     }
+    let planned = manifest.planned_output_symbols()?;
+    manifest.layout.validate_plan_for_save(&planned)?;
     manifest
         .layout
-        .validate_plan_for_save(&manifest.planned_output_symbols()?)?;
+        .validate_required_enabled(&manifest.required_output_symbols()?)?;
     Ok(())
 }
 
@@ -1428,7 +1451,7 @@ fn add_runtime_constant(
         return Ok(());
     }
     let (name, value) = match (record.id, value) {
-        (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => {
+        (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::StorageRva { rva }) => {
             ("UWORLD", GeneratedValue::U64(u64::from(*rva)))
         }
         (RuntimeOffsetId::GameInstance, RuntimeDiscoveryValue::MemberOffset { offset }) => {
@@ -1822,9 +1845,11 @@ pub fn generate_artifacts(
 ) -> anyhow::Result<PathBuf> {
     let catalog = resolve_catalog(index, manifest)?;
     let rust = render_rust(&catalog)?;
+    let rust = crate::generated_format::format_rust(rust.as_bytes())
+        .context("format generated Rust offsets")?;
     let provenance = render_provenance_json(&catalog)?;
     let provenance_path = provenance_path_for(output_path);
-    write_artifact_pair(output_path, rust.as_bytes(), &provenance_path, &provenance)?;
+    write_artifact_pair(output_path, &rust, &provenance_path, &provenance)?;
     Ok(provenance_path)
 }
 
@@ -1969,6 +1994,7 @@ mod tests {
             provenance,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -2055,7 +2081,7 @@ mod tests {
 
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 10);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 11);
         for legacy in [
             "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
             "last_generated_sdk={game_version='old'}",
@@ -2071,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_ten_manifest_round_trips_closed_targets_layout_and_compatibility() {
+    fn schema_eleven_manifest_round_trips_closed_targets_layout_and_compatibility() {
         let manifest = reviewed_manifest(SelectionManifest {
             runtime_targets: [
                 crate::runtime_selection::RuntimeDiscoveryTargetId::LocalPawn,
@@ -2097,6 +2123,22 @@ mod tests {
 
         let unknown = encoded.replace("local_pawn", "future_unknown_target");
         assert!(toml::from_str::<SelectionManifest>(&unknown).is_err());
+    }
+
+    #[test]
+    fn schema_eleven_rejects_disabled_required_publication_rows() {
+        let mut manifest = SelectionManifest::default();
+        manifest.layout.item_settings.insert(
+            DECRYPT_NAME_INDEX.into(),
+            crate::selected_layout::SelectedOffsetItemSettings {
+                enabled: false,
+                output_name: None,
+            },
+        );
+
+        let error = validate_manifest(&manifest).unwrap_err().to_string();
+        assert!(error.contains("required publication items"), "{error}");
+        assert!(error.contains(DECRYPT_NAME_INDEX), "{error}");
     }
 
     #[test]
@@ -2205,7 +2247,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_ten_save_only_round_trips_layout_review_errors() {
+    fn schema_eleven_save_only_round_trips_layout_review_errors() {
         let root = std::env::temp_dir().join(format!(
             "offset_manifest_review_{}_{}",
             std::process::id(),
@@ -2292,13 +2334,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("schema 5"), "{error}");
-        assert!(error.contains("schema-10"), "{error}");
+        assert!(error.contains("schema-11"), "{error}");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn schema_seven_and_eight_manifests_migrate_only_through_explicit_review() {
-        for legacy_schema in [7, 8] {
+    fn schema_seven_eight_and_ten_manifests_migrate_only_through_explicit_review() {
+        for legacy_schema in [7, 8, 10] {
             let root = std::env::temp_dir().join(format!(
                 "offset_manifest_schema{legacy_schema}_{}_{}",
                 std::process::id(),
@@ -2316,10 +2358,12 @@ mod tests {
                     .collect(),
                 ..SelectionManifest::default()
             });
-            legacy
-                .layout
-                .groups
-                .retain(|group| group.name != crate::selected_layout::CORE_GROUP);
+            if matches!(legacy_schema, 7 | 8) {
+                legacy
+                    .layout
+                    .groups
+                    .retain(|group| group.name != crate::selected_layout::CORE_GROUP);
+            }
             std::fs::write(&path, toml::to_string_pretty(&legacy).unwrap()).unwrap();
 
             assert!(load_manifest(&path).is_err());
@@ -2641,6 +2685,39 @@ mod tests {
         assert_eq!(values["ACTORS_ARRAY_COUNT"], 8);
         assert_eq!(values["ACTORS_ARRAY_CAPACITY"], 12);
         assert_ne!(values["ACTORS_ARRAY"], 0xA0);
+    }
+
+    #[test]
+    fn generated_offsets_are_rustfmt_clean_and_provenance_json_is_pretty() {
+        let root = std::env::temp_dir().join(format!(
+            "offset_generator_format_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let output = root.join("offsets.rs");
+        let snapshot = fixture();
+        let manifest = SelectionManifest::default();
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+
+        let provenance_path = generate_artifacts(&snapshot, &manifest, &output).unwrap();
+        let rust = std::fs::read(&output).unwrap();
+        assert_eq!(
+            crate::generated_format::format_rust(&rust).unwrap(),
+            rust,
+            "published Rust must already be rustfmt-clean"
+        );
+
+        let provenance = std::fs::read(&provenance_path).unwrap();
+        assert_eq!(provenance, render_provenance_json(&catalog).unwrap());
+        assert!(
+            String::from_utf8_lossy(&provenance).contains("\n  \"schema_version\""),
+            "published provenance must use pretty JSON indentation"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

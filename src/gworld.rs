@@ -4,8 +4,8 @@ use crate::bootstrap::WritableSection;
 use crate::decrypt::PointerDecrypt;
 use crate::objects::ObjectSnapshot;
 use crate::sdk_snapshot::{
-    DiscoveryDebugCandidate, DiscoveryDebugPointerStep, DiscoveryReference, RuntimeOffsetId,
-    RuntimePointerRecipe,
+    DiscoveryDebugCandidate, DiscoveryDebugPointerStep, DiscoveryReference, LiveAddress,
+    RuntimeOffsetId, RuntimePointerRecipe, StorageRva,
 };
 use anyhow::Context;
 #[cfg(test)]
@@ -16,8 +16,8 @@ const ENGINE_WORLD_CLASS: &str = "/Script/Engine.World";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GWorldDiscovery {
-    pub rva: u32,
-    pub world_address: u64,
+    pub storage_rva: StorageRva,
+    pub world_address: LiveAddress,
     pub world_object_count: u32,
     pub candidates_examined: u32,
     pub pattern_match_count: u32,
@@ -217,8 +217,8 @@ pub fn discover(
     let (&(rva, pointer_recipe), &world_address) =
         candidates.first_key_value().expect("one candidate");
     Ok(GWorldDiscovery {
-        rva,
-        world_address,
+        storage_rva: StorageRva::new(rva),
+        world_address: LiveAddress::new(world_address),
         world_object_count: worlds.len().try_into().unwrap_or(u32::MAX),
         candidates_examined,
         pattern_match_count,
@@ -392,8 +392,8 @@ pub(crate) fn discover_from_catalog(
         candidate.rejection_predicates.clear();
     }
     Ok(GWorldDiscovery {
-        rva,
-        world_address,
+        storage_rva: StorageRva::new(rva),
+        world_address: LiveAddress::new(world_address),
         world_object_count: worlds.len().try_into().unwrap_or(u32::MAX),
         candidates_examined: targets.len().try_into().unwrap_or(u32::MAX),
         pattern_match_count: raw_sites,
@@ -486,8 +486,8 @@ mod tests {
         assert_eq!(
             discover(&objects(), &IdentityDecrypt, &[section], None).unwrap(),
             GWorldDiscovery {
-                rva: 0x5018,
-                world_address: 0x4000,
+                storage_rva: StorageRva::new(0x5018),
+                world_address: LiveAddress::new(0x4000),
                 world_object_count: 1,
                 candidates_examined: 8,
                 pattern_match_count: 0,
@@ -550,7 +550,7 @@ mod tests {
         };
 
         let result = discover(&objects(), &IdentityDecrypt, &[section], Some(&module)).unwrap();
-        assert_eq!(result.rva, target_rva);
+        assert_eq!(result.storage_rva.get(), target_rva);
         assert_eq!(result.pattern_match_count, 2);
         assert_eq!(result.decoded_pattern_target_count, 1);
     }
@@ -630,7 +630,7 @@ mod tests {
             &catalog,
         )
         .unwrap();
-        assert_eq!(discovery.rva, target_rva);
+        assert_eq!(discovery.storage_rva.get(), target_rva);
         assert_eq!(
             discovery.pointer_recipe,
             RuntimePointerRecipe::CurrentInvocationXe
@@ -803,8 +803,8 @@ mod tests {
             discover_from_catalog(&memory, module_base, &objects(), &XorDecrypt, &[], &catalog)
                 .unwrap();
 
-        assert_eq!(discovery.rva, target_rva);
-        assert_eq!(discovery.world_address, 0x4000);
+        assert_eq!(discovery.storage_rva.get(), target_rva);
+        assert_eq!(discovery.world_address.get(), 0x4000);
         assert_eq!(
             discovery.pointer_recipe,
             RuntimePointerRecipe::CurrentInvocationXe

@@ -15,7 +15,7 @@ use crate::offset_generator::{
     validate_manifest_for_generation,
 };
 use crate::runtime_publication::{
-    AuthorityEvidence, GNamesRootRecipe, GObjectsRegistryRecipe, HexU32, HexU64,
+    AuthorityEvidence, AuthorityKind, GNamesRootRecipe, GObjectsRegistryRecipe, HexU32, HexU64,
     OFFSETS_PROVENANCE_SCHEMA_VERSION, OffsetsProvenance, PointerDecoding, Published,
     PublishedBuildIdentity, RootOperation,
 };
@@ -23,20 +23,22 @@ use crate::runtime_selection::{
     RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId, RuntimeTargetBlocker,
 };
 use crate::sdk_snapshot::{
-    BoundaryKind, BuildIdentity, CaptureId, DiscoveryStatus, ReviewedBuildPinnedAuthority,
-    RuntimeArrayOwner, RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathLocation,
-    RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe, RuntimeTargetRecipe,
-    RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector, SdkSnapshot,
-    SemanticAnchor, ValidationEvidence,
+    BoundaryKind, BuildIdentity, CaptureId, CoordinateKind, DiscoveryStatus,
+    ReviewedBuildPinnedAuthority, RuntimeArrayOwner, RuntimeDiscoveryValue, RuntimeOffsetId,
+    RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
+    RuntimeTargetRecipe, RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector,
+    SdkSnapshot, SemanticAnchor, ValidationEvidence,
 };
-use crate::selected_layout::{CORE_ITEMS, SelectedOffsetLayout};
+use crate::selected_layout::{
+    CORE_ITEMS, DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, SelectedOffsetLayout,
+};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 11;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 13;
 pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +97,8 @@ pub struct CombinedCoreSupportingSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoreSupportingProjection {
+    pub coordinate: CoordinateKind,
+    pub authority: AuthorityKind,
     pub value: HexU32,
     pub derived_from: String,
     pub role: String,
@@ -116,6 +120,8 @@ pub enum SelectedCatalogItem {
     Alias {
         name: String,
         value: HexU64,
+        coordinate: CoordinateKind,
+        offset_kind: SelectedOffsetKind,
         authority: SelectedAliasAuthority,
     },
     Recipe {
@@ -132,6 +138,13 @@ pub enum SelectedCatalogItem {
     Decoder {
         function: GeneratedDecoderFunction,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedOffsetKind {
+    PropertyOffset,
+    NativeOffset,
 }
 
 impl SelectedCatalogItem {
@@ -197,6 +210,7 @@ pub enum SelectedPropertyAliasSource {
 )]
 pub enum PublishedPathLocation {
     ModuleRva(HexU32),
+    StorageRva(HexU32),
     MemberOffset(HexU32),
 }
 
@@ -206,6 +220,7 @@ pub struct PublishedPathEdge {
     pub source: RuntimePathRole,
     pub destination: RuntimePathRole,
     pub location: PublishedPathLocation,
+    #[serde(rename = "pointer_decoding")]
     pub pointer_recipe: RuntimePointerRecipe,
     pub transition: RuntimeTransitionKind,
 }
@@ -218,7 +233,9 @@ pub struct PublishedArrayGeometry {
     pub data_member_offset: HexU32,
     pub count_member_offset: HexU32,
     pub capacity_member_offset: HexU32,
+    #[serde(rename = "data_decoding")]
     pub data_recipe: RuntimePointerRecipe,
+    #[serde(rename = "element_decoding")]
     pub element_recipe: RuntimePointerRecipe,
     pub element_index: Option<HexU32>,
     pub element_destination: RuntimePathRole,
@@ -281,6 +298,9 @@ impl From<&RuntimePathRecipe> for PublishedPathRecipe {
                     location: match edge.location {
                         RuntimePathLocation::ModuleRva(value) => {
                             PublishedPathLocation::ModuleRva(HexU32(value))
+                        }
+                        RuntimePathLocation::StorageRva(value) => {
+                            PublishedPathLocation::StorageRva(HexU32(value))
                         }
                         RuntimePathLocation::MemberOffset(value) => {
                             PublishedPathLocation::MemberOffset(HexU32(value))
@@ -556,6 +576,8 @@ pub fn generate_artifacts(
     let report_bytes =
         serde_json::to_vec_pretty(&report).context("serialize selected Discovery Report")?;
     let rust = render_rust(&catalog)?;
+    let rust = crate::generated_format::format_rust(&rust)
+        .context("format generated selected-offset Rust")?;
     let runtime_sdk = render_runtime_sdk(snapshot, &catalog)?;
     let provenance = serde_json::to_vec_pretty(&catalog)
         .context("serialize selected Offset Catalog provenance")?;
@@ -716,6 +738,9 @@ pub fn resolve_catalog(
     }
     let resolutions = classify_manifest(snapshot, manifest);
     for (selection, resolution) in manifest.reflection.iter().zip(resolutions) {
+        if !manifest.layout.is_enabled(&selection.name) {
+            continue;
+        }
         if !resolution.can_generate() {
             anyhow::bail!(
                 "selected Property Offset Alias {} is {}: {}",
@@ -739,6 +764,8 @@ pub fn resolve_catalog(
                         .current_offset
                         .context("resolved Property Offset Alias has no value")?,
                 ),
+                coordinate: CoordinateKind::MemberOffset,
+                offset_kind: SelectedOffsetKind::PropertyOffset,
                 authority: SelectedAliasAuthority::PropertyOffsetAlias {
                     source: SelectedPropertyAliasSource::GObjectsReflection,
                     path: path.clone(),
@@ -791,7 +818,10 @@ pub fn resolve_catalog(
         })
         .collect();
     let planned = manifest.planned_output_symbols()?;
-    let items = order_selected_items(&manifest.layout, &planned, items)?;
+    let layout = manifest.layout.enabled_projection(&planned);
+    let enabled = layout.item_keys();
+    items.retain(|name, _| enabled.contains(name));
+    let items = order_selected_items(&layout, &enabled, items)?;
     let catalog = SelectedOffsetCatalog {
         schema_version: SELECTED_PROVENANCE_SCHEMA_VERSION,
         artifact_kind: SelectedArtifactKind::CombinedSelectedOffsetCatalog,
@@ -800,7 +830,7 @@ pub fn resolve_catalog(
         capture_id: snapshot.provenance.capture_id.clone(),
         request,
         availability,
-        layout: manifest.layout.clone(),
+        layout,
         external_consumer_coverage: manifest.external_consumer_coverage.clone(),
         core: Some(core),
         core_supporting: Some(core_supporting),
@@ -838,6 +868,9 @@ fn resolve_pinned_catalog(
         );
     }
     for (selection, resolution) in manifest.reflection.iter().zip(&resolutions) {
+        if !manifest.layout.is_enabled(&selection.name) {
+            continue;
+        }
         if matches!(selection.selector, ReflectionSelector::SemanticAlias { .. }) {
             blockers.insert(format!(
                 "Property Offset selector {} requires Current-Invocation Semantic Authority / a live semantic-alias validator",
@@ -865,6 +898,9 @@ fn resolve_pinned_catalog(
 
     let mut items = BTreeMap::<String, SelectedCatalogItem>::new();
     for (selection, resolution) in manifest.reflection.iter().zip(resolutions) {
+        if !manifest.layout.is_enabled(&selection.name) {
+            continue;
+        }
         let ReflectionSelector::ExactPath { path } = &selection.selector else {
             unreachable!("semantic aliases were aggregated as pinned capability blockers")
         };
@@ -877,6 +913,8 @@ fn resolve_pinned_catalog(
                         .current_offset
                         .context("resolved pinned Property Offset has no value")?,
                 ),
+                coordinate: CoordinateKind::MemberOffset,
+                offset_kind: SelectedOffsetKind::PropertyOffset,
                 authority: SelectedAliasAuthority::ReviewedBuildPinned {
                     binding: binding.clone(),
                     capture_id: snapshot.provenance.capture_id.clone(),
@@ -891,7 +929,8 @@ fn resolve_pinned_catalog(
         )?;
     }
     let planned = items.keys().cloned().collect::<BTreeSet<_>>();
-    let layout = manifest.layout.project(&planned);
+    let layout = manifest.layout.enabled_projection(&planned);
+    let planned = layout.item_keys();
     let items = layout.order_items(
         &planned,
         items.into_values().collect(),
@@ -939,6 +978,8 @@ fn resolve_combined_core(
     };
     let core_supporting = CombinedCoreSupportingSection {
         gnames_inner_storage: CoreSupportingProjection {
+            coordinate: CoordinateKind::StorageRva,
+            authority: AuthorityKind::BootstrapSemantic,
             value: inner_storage,
             derived_from: "GNAMES".into(),
             role: "inner_storage".into(),
@@ -946,6 +987,8 @@ fn resolve_combined_core(
             provenance: core.gnames.provenance.clone(),
         },
         gobjects_array_storage: CoreSupportingProjection {
+            coordinate: CoordinateKind::StorageRva,
+            authority: AuthorityKind::BootstrapSemantic,
             value: core.gobjects.value.array_storage_rva,
             derived_from: "GOBJECTS".into(),
             role: "array_storage".into(),
@@ -953,6 +996,8 @@ fn resolve_combined_core(
             provenance: core.gobjects.provenance.clone(),
         },
         gobjects_count_storage: CoreSupportingProjection {
+            coordinate: CoordinateKind::StorageRva,
+            authority: AuthorityKind::BootstrapSemantic,
             value: core.gobjects.value.count_storage_rva,
             derived_from: "GOBJECTS".into(),
             role: "count_storage".into(),
@@ -1022,7 +1067,7 @@ fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyho
         .with_context(|| format!("{label} has no numeric schema_version"))?;
     if version != u64::from(expected) {
         anyhow::bail!(
-            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-17 SDK index and reviewed schema-10 manifest"
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-18 SDK index and reviewed schema-11 manifest"
         );
     }
     Ok(())
@@ -1431,6 +1476,8 @@ fn add_canonical_alias_from_property_alias(
 ) -> anyhow::Result<()> {
     let Some(SelectedCatalogItem::Alias {
         value,
+        coordinate,
+        offset_kind,
         authority: authority @ SelectedAliasAuthority::PropertyOffsetAlias { .. },
         ..
     }) = items.get(selected_name)
@@ -1438,12 +1485,16 @@ fn add_canonical_alias_from_property_alias(
         return Ok(());
     };
     let value = *value;
+    let coordinate = *coordinate;
+    let offset_kind = *offset_kind;
     let authority = authority.clone();
     insert_item(
         items,
         SelectedCatalogItem::Alias {
             name: canonical_name.into(),
             value,
+            coordinate,
+            offset_kind,
             authority,
         },
     )
@@ -1521,6 +1572,8 @@ fn insert_property_alias(
         SelectedCatalogItem::Alias {
             name: name.into(),
             value: HexU64(u64::from(resolved.property.offset)),
+            coordinate: CoordinateKind::MemberOffset,
+            offset_kind: SelectedOffsetKind::PropertyOffset,
             authority: SelectedAliasAuthority::PropertyOffsetAlias {
                 source: SelectedPropertyAliasSource::GObjectsReflection,
                 path: vec![selector.clone()],
@@ -1546,7 +1599,7 @@ fn accepted_member_offset(
             .then_some(edge.location)
             .and_then(|location| match location {
                 RuntimePathLocation::MemberOffset(offset) => Some(offset),
-                RuntimePathLocation::ModuleRva(_) => None,
+                RuntimePathLocation::ModuleRva(_) | RuntimePathLocation::StorageRva(_) => None,
             })
     })
 }
@@ -1663,6 +1716,8 @@ fn add_runtime_edge_alias(
         SelectedCatalogItem::Alias {
             name: name.into(),
             value: HexU64(u64::from(value)),
+            coordinate: CoordinateKind::MemberOffset,
+            offset_kind: SelectedOffsetKind::NativeOffset,
             authority: SelectedAliasAuthority::RuntimeOffsetAlias {
                 target,
                 discovery,
@@ -1716,6 +1771,8 @@ fn add_runtime_composition_alias(
         SelectedCatalogItem::Alias {
             name: name.into(),
             value: HexU64(value),
+            coordinate: CoordinateKind::MemberOffset,
+            offset_kind: SelectedOffsetKind::NativeOffset,
             authority: SelectedAliasAuthority::RuntimeOffsetCompositionAlias {
                 target,
                 discovery,
@@ -1781,6 +1838,8 @@ fn add_actor_list_aliases(
             SelectedCatalogItem::Alias {
                 name: name.into(),
                 value: HexU64(u64::from(value)),
+                coordinate: CoordinateKind::MemberOffset,
+                offset_kind: SelectedOffsetKind::NativeOffset,
                 authority: SelectedAliasAuthority::RuntimeOffsetAlias {
                     target: authority_target,
                     discovery: RuntimeOffsetId::ActorsArray,
@@ -1893,36 +1952,71 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             Some(binding)
         }
     };
-    let mut planned = catalog
+    let item_names = catalog
         .items
         .iter()
         .map(|item| item.name().to_owned())
         .collect::<BTreeSet<_>>();
+    let assigned = catalog.layout.item_keys();
+    let mut allowed = item_names.clone();
+    let mut required = BTreeSet::new();
     if pinned_binding.is_none() {
-        planned.extend(CORE_ITEMS.into_iter().map(str::to_owned));
+        allowed.extend(CORE_ITEMS.into_iter().map(str::to_owned));
+        required.extend(CORE_ITEMS.into_iter().map(str::to_owned));
+        required.extend(
+            [DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER]
+                .into_iter()
+                .map(str::to_owned),
+        );
         for target in &catalog.request.expanded_targets {
-            planned.extend(
+            allowed.extend(
                 target
                     .canonical_aliases()
                     .iter()
                     .map(|name| (*name).to_owned()),
             );
         }
-        planned.extend(
-            catalog
-                .request
-                .expanded_targets
-                .iter()
-                .map(|target| target.recipe_symbol().to_owned()),
-        );
+        let recipes = catalog
+            .request
+            .expanded_targets
+            .iter()
+            .map(|target| target.recipe_symbol().to_owned())
+            .collect::<BTreeSet<_>>();
+        allowed.extend(recipes.iter().cloned());
+        required.extend(recipes);
         if catalog.request.compatibility.local_player_alias {
-            planned.insert("LOCAL_PLAYER".to_owned());
+            allowed.insert("LOCAL_PLAYER".to_owned());
         }
         if let Some(coverage) = &catalog.external_consumer_coverage {
-            planned.extend(external_coverage_placeholder_items(coverage));
+            allowed.extend(external_coverage_placeholder_items(coverage));
+            required.extend(external_coverage_required_items(coverage));
         }
     }
-    catalog.layout.validate_plan(&planned)?;
+    let unknown = assigned.difference(&allowed).cloned().collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "selected catalog layout contains unknown item identities: {}",
+            unknown.join(", ")
+        );
+    }
+    let missing_items = item_names
+        .difference(&assigned)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !missing_items.is_empty() {
+        anyhow::bail!(
+            "selected catalog layout is missing emitted item identities: {}",
+            missing_items.join(", ")
+        );
+    }
+    let missing_required = required.difference(&assigned).cloned().collect::<Vec<_>>();
+    if !missing_required.is_empty() {
+        anyhow::bail!(
+            "selected catalog layout is missing required publication items: {}",
+            missing_required.join(", ")
+        );
+    }
+    catalog.layout.validate_plan(&assigned)?;
     let item_names = catalog
         .items
         .iter()
@@ -1965,6 +2059,30 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     for item in &catalog.items {
         if !names.insert(item.name()) {
             anyhow::bail!("selected catalog contains duplicate item {}", item.name());
+        }
+        if let SelectedCatalogItem::Alias {
+            coordinate,
+            offset_kind,
+            authority,
+            ..
+        } = item
+        {
+            let expected_kind = match authority {
+                SelectedAliasAuthority::PropertyOffsetAlias { .. }
+                | SelectedAliasAuthority::ReviewedBuildPinned { .. } => {
+                    SelectedOffsetKind::PropertyOffset
+                }
+                SelectedAliasAuthority::RuntimeOffsetAlias { .. }
+                | SelectedAliasAuthority::RuntimeOffsetCompositionAlias { .. } => {
+                    SelectedOffsetKind::NativeOffset
+                }
+            };
+            if *coordinate != CoordinateKind::MemberOffset || *offset_kind != expected_kind {
+                anyhow::bail!(
+                    "selected alias {} does not explicitly preserve its Member Offset coordinate and Property/Native authority classification",
+                    item.name()
+                );
+            }
         }
         match item {
             SelectedCatalogItem::Recipe {
@@ -2023,6 +2141,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                         component_offsets,
                         deprecated,
                     },
+                ..
             } => {
                 if pinned_binding.is_some() {
                     anyhow::bail!(
@@ -2068,6 +2187,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                         path,
                         component_offsets,
                     },
+                ..
             } => {
                 let root_binding = pinned_binding.context(
                     "semantic selected catalog contains reviewed-build-pinned provenance",
@@ -2155,6 +2275,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                     discovery,
                     edge_index,
                 },
+            ..
         } = item
         else {
             continue;
@@ -2220,6 +2341,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                     discovery,
                     edge_indices,
                 },
+            ..
         } = item
         else {
             continue;
@@ -2757,6 +2879,8 @@ fn validate_supporting_projection(
     provenance: &AuthorityEvidence,
 ) -> anyhow::Result<()> {
     if projection.value != value
+        || projection.coordinate != CoordinateKind::StorageRva
+        || projection.authority != AuthorityKind::BootstrapSemantic
         || projection.derived_from != derived_from
         || projection.role != role
         || projection.resume_operation != resume_operation
@@ -2786,6 +2910,11 @@ fn validate_published_path(
                 if edge.source != RuntimePathRole::Module || rva.0 >= image_size.0 =>
             {
                 anyhow::bail!("selected recipe path {id:?} contains an invalid module RVA");
+            }
+            PublishedPathLocation::StorageRva(rva)
+                if edge.source != RuntimePathRole::Module || rva.0 >= image_size.0 =>
+            {
+                anyhow::bail!("selected recipe path {id:?} contains an invalid Storage RVA");
             }
             PublishedPathLocation::MemberOffset(_) if edge.source == RuntimePathRole::Module => {
                 anyhow::bail!(
@@ -2939,11 +3068,33 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
         "// Generated selected offsets. Do not edit.\n\
          #![allow(dead_code)]\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum CoordinateKind { ModuleRva, StorageRva, MemberOffset }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum AuthorityKind { BootstrapSemantic, RuntimeSemantic }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct StorageRva { pub value: u32, pub authority: AuthorityKind }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct RegistryCardinality { pub value: u32, pub authority: AuthorityKind }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct PropertyOffset(pub u64);\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct NativeOffset(pub u64);\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum RegistryRole { GNames, GObjects }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum NameRegistryLayout { ChunkedNameEntryArray, FNamePool }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum ObjectRegistryInstance { GUObjectArray }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum ObjectRegistryLayout { FUObjectArray }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub enum ObjectRegistryItemLayout { FUObjectItem }\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PointerDecoding { Raw, Xe { key: Option<u32>, secondary: bool } }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum RootOperation { Decode(PointerDecoding), Dereference }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub struct GNamesRootRecipe { pub storage_rva: u32, pub operations: &'static [RootOperation], pub inner_storage_rva: Option<u32>, pub inner_resume_operation: usize, pub chunks_member_offset: u32, pub element_count_member_offset: u32, pub chunk_count_member_offset: u32, pub count_width: u32, pub chunks_pointer: PointerDecoding, pub element_count: PointerDecoding, pub chunk_count: PointerDecoding, pub entry_pointer_decodings: &'static [PointerDecoding], pub entry_header: PointerDecoding }\n\
+         pub struct GNamesRootRecipe { pub authority: AuthorityKind, pub registry_role: RegistryRole, pub registry_layout: NameRegistryLayout, pub storage_coordinate: CoordinateKind, pub storage_rva: u32, pub operations: &'static [RootOperation], pub inner_storage_rva: Option<u32>, pub inner_resume_operation: usize, pub chunks_member_offset: u32, pub element_count_member_offset: u32, pub chunk_count_member_offset: u32, pub count_width: u32, pub chunks_pointer: PointerDecoding, pub element_count: PointerDecoding, pub chunk_count: PointerDecoding, pub entry_pointer_decodings: &'static [PointerDecoding], pub entry_header: PointerDecoding }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum RelativeDirection { Before, Same, After }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -2953,23 +3104,23 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct GObjectsSlotIdentity { pub member_offset: u32, pub width: SlotIdentityWidth }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub struct GObjectsItemLayout { pub stride: u32, pub object_pointer_offset: u32, pub object_pointer: PointerDecoding, pub slot_identity: Option<GObjectsSlotIdentity> }\n\
+         pub struct GObjectsItemLayout { pub concrete_layout: ObjectRegistryItemLayout, pub member_coordinate: CoordinateKind, pub stride: u32, pub object_pointer_offset: u32, pub object_pointer: PointerDecoding, pub slot_identity: Option<GObjectsSlotIdentity> }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub struct GObjectsRegistryRecipe { pub array_storage_rva: u32, pub count_storage_rva: u32, pub count_relation: StorageRelation, pub array_pointer: PointerDecoding, pub item_layout: GObjectsItemLayout }\n\
+         pub struct GObjectsRegistryRecipe { pub authority: AuthorityKind, pub registry_role: RegistryRole, pub registry_instance: ObjectRegistryInstance, pub registry_layout: ObjectRegistryLayout, pub storage_coordinate: CoordinateKind, pub array_storage_rva: u32, pub count_storage_rva: u32, pub count_relation: StorageRelation, pub array_pointer: PointerDecoding, pub item_layout: GObjectsItemLayout }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PointerRecipe { Raw, Xe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PathRole { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum PathLocation { ModuleRva(u32), MemberOffset(u32) }\n\
+         pub enum PathLocation { ModuleRva(u32), StorageRva(u32), MemberOffset(u32) }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum Transition { ModuleStorage, UObject, NativeContainer, Inline, Pointer, Array }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub struct PathEdge { pub source: PathRole, pub destination: PathRole, pub location: PathLocation, pub pointer: PointerRecipe, pub transition: Transition }\n\
+         pub struct PathEdge { pub source: PathRole, pub destination: PathRole, pub location: PathLocation, pub pointer_decoding: PointerRecipe, pub transition: Transition }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum ArrayOwner { UObject, NativeContainer, Inline }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub struct ArrayGeometry { pub owner: ArrayOwner, pub field_offset: u32, pub data_member_offset: u32, pub count_member_offset: u32, pub capacity_member_offset: u32, pub data_pointer: PointerRecipe, pub element_pointer: PointerRecipe, pub element_index: Option<u32>, pub element_destination: PathRole }\n\
+         pub struct ArrayGeometry { pub owner: ArrayOwner, pub field_offset: u32, pub data_member_offset: u32, pub count_member_offset: u32, pub capacity_member_offset: u32, pub data_decoding: PointerRecipe, pub element_decoding: PointerRecipe, pub element_index: Option<u32>, pub element_destination: PathRole }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct PathRecipe { pub edges: &'static [PathEdge], pub array: Option<ArrayGeometry> }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -3034,24 +3185,30 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                 // report entries without receiving an authority-bearing symbol.
                 continue;
             };
+            let output_name = catalog.layout.output_name(name);
             match item {
                 SelectedCatalogItem::Alias {
-                    name,
                     value,
+                    offset_kind,
                     authority,
+                    ..
                 } => {
+                    let (rust_type, constructor) = match offset_kind {
+                        SelectedOffsetKind::PropertyOffset => ("PropertyOffset", "PropertyOffset"),
+                        SelectedOffsetKind::NativeOffset => ("NativeOffset", "NativeOffset"),
+                    };
                     writeln!(
                         output,
-                        "pub const {name}: u64 = 0x{:X}; // {}",
+                        "pub const {output_name}: {rust_type} = {constructor}(0x{:X}); // {}",
                         value.0,
                         alias_source_comment(authority)
                     )?;
                 }
                 SelectedCatalogItem::Recipe {
-                    name,
                     target,
                     dependencies,
                     recipe,
+                    ..
                 } => {
                     let paths = published_discovery_paths(recipe);
                     let rendered = paths
@@ -3085,17 +3242,17 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                     )?;
                     writeln!(
                         output,
-                        "pub const {name}: TargetRecipe = TargetRecipe {{ target: RuntimeTarget::{target:?}, dependencies: &[{dependencies}], paths: &[{rendered}], alternative_order: &[{order}] }};"
+                        "pub const {output_name}: TargetRecipe = TargetRecipe {{ target: RuntimeTarget::{target:?}, dependencies: &[{dependencies}], paths: &[{rendered}], alternative_order: &[{order}] }};"
                     )?;
                 }
                 SelectedCatalogItem::Projection {
-                    name,
                     value,
                     source: SelectedProjectionSource::UObjectNameIndex { decoder, role: _ },
+                    ..
                 } => {
                     writeln!(
                         output,
-                        "pub const {name}: u32 = 0x{:X}; // Bootstrap semantic discovery: UObjectLayout name-index input for {decoder}",
+                        "pub const {output_name}: u32 = 0x{:X}; // Bootstrap semantic discovery: UObjectLayout name-index input for {decoder}",
                         value.0
                     )?;
                 }
@@ -3106,7 +3263,7 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                         function.provenance.id, function.input_role, function.input_offset
                     )?;
                     writeln!(output, "#[allow(non_snake_case)]")?;
-                    writeln!(output, "pub fn {}(raw: u32) -> u32 {{", function.name)?;
+                    writeln!(output, "pub fn {output_name}(raw: u32) -> u32 {{")?;
                     writeln!(
                         output,
                         "    let value = raw ^ 0x{:08X};",
@@ -3155,7 +3312,7 @@ fn validate_rust_provenance_bijection(
     let mut expected = catalog
         .items
         .iter()
-        .map(SelectedCatalogItem::name)
+        .map(|item| catalog.layout.output_name(item.name()))
         .collect::<BTreeSet<_>>();
     if catalog.core.is_some() {
         expected.extend(CORE_ITEMS);
@@ -3179,13 +3336,13 @@ fn render_combined_core_item(
     match name {
         "XENUINE_DECRYPT" => writeln!(
             output,
-            "pub const XENUINE_DECRYPT: u32 = 0x{:X};",
-            core.xenuine_decrypt.value.0
+            "pub const XENUINE_DECRYPT: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+            core.xenuine_decrypt.value.0, core.xenuine_decrypt.authority
         )?,
         "UWORLD" => writeln!(
             output,
-            "pub const UWORLD: u32 = 0x{:X};",
-            core.uworld.value.0
+            "pub const UWORLD: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+            core.uworld.value.0, core.uworld.authority
         )?,
         "GNAMES" => {
             let recipe = &core.gnames.value;
@@ -3197,7 +3354,11 @@ fn render_combined_core_item(
                 .context("validated GNAMES recipe lost its resume operation")?;
             writeln!(
                 output,
-                "pub const GNAMES: GNamesRootRecipe = GNamesRootRecipe {{ storage_rva: 0x{:X}, operations: GNAMES_ROOT_OPERATIONS, inner_storage_rva: Some(0x{:X}), inner_resume_operation: {}, chunks_member_offset: 0x{:X}, element_count_member_offset: 0x{:X}, chunk_count_member_offset: 0x{:X}, count_width: 0x{:X}, chunks_pointer: {}, element_count: {}, chunk_count: {}, entry_pointer_decodings: GNAMES_ENTRY_POINTER_DECODINGS, entry_header: {} }};",
+                "pub const GNAMES: GNamesRootRecipe = GNamesRootRecipe {{ authority: AuthorityKind::{:?}, registry_role: RegistryRole::{:?}, registry_layout: NameRegistryLayout::{:?}, storage_coordinate: CoordinateKind::{:?}, storage_rva: 0x{:X}, operations: GNAMES_ROOT_OPERATIONS, inner_storage_rva: Some(0x{:X}), inner_resume_operation: {}, chunks_member_offset: 0x{:X}, element_count_member_offset: 0x{:X}, chunk_count_member_offset: 0x{:X}, count_width: 0x{:X}, chunks_pointer: {}, element_count: {}, chunk_count: {}, entry_pointer_decodings: GNAMES_ENTRY_POINTER_DECODINGS, entry_header: {} }};",
+                core.gnames.authority,
+                recipe.registry_role,
+                recipe.registry_layout,
+                recipe.storage_coordinate,
                 recipe.storage_rva.0,
                 inner.0,
                 resume,
@@ -3213,13 +3374,13 @@ fn render_combined_core_item(
         }
         "GNAMES_INNER_STORAGE" => writeln!(
             output,
-            "pub const GNAMES_INNER_STORAGE: u32 = 0x{:X};",
-            supporting.gnames_inner_storage.value.0
+            "pub const GNAMES_INNER_STORAGE: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+            supporting.gnames_inner_storage.value.0, supporting.gnames_inner_storage.authority
         )?,
         "CHUNK_SIZE" => writeln!(
             output,
-            "pub const CHUNK_SIZE: u32 = 0x{:X};",
-            core.chunk_size.value.0
+            "pub const CHUNK_SIZE: RegistryCardinality = RegistryCardinality {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+            core.chunk_size.value.0, core.chunk_size.authority
         )?,
         "GOBJECTS" => {
             let recipe = &core.gobjects.value;
@@ -3234,12 +3395,19 @@ fn render_combined_core_item(
             );
             writeln!(
                 output,
-                "pub const GOBJECTS: GObjectsRegistryRecipe = GObjectsRegistryRecipe {{ array_storage_rva: 0x{:X}, count_storage_rva: 0x{:X}, count_relation: StorageRelation {{ direction: RelativeDirection::{:?}, distance: 0x{:X} }}, array_pointer: {}, item_layout: GObjectsItemLayout {{ stride: 0x{:X}, object_pointer_offset: 0x{:X}, object_pointer: {}, slot_identity: {} }} }};",
+                "pub const GOBJECTS: GObjectsRegistryRecipe = GObjectsRegistryRecipe {{ authority: AuthorityKind::{:?}, registry_role: RegistryRole::{:?}, registry_instance: ObjectRegistryInstance::{:?}, registry_layout: ObjectRegistryLayout::{:?}, storage_coordinate: CoordinateKind::{:?}, array_storage_rva: 0x{:X}, count_storage_rva: 0x{:X}, count_relation: StorageRelation {{ direction: RelativeDirection::{:?}, distance: 0x{:X} }}, array_pointer: {}, item_layout: GObjectsItemLayout {{ concrete_layout: ObjectRegistryItemLayout::{:?}, member_coordinate: CoordinateKind::{:?}, stride: 0x{:X}, object_pointer_offset: 0x{:X}, object_pointer: {}, slot_identity: {} }} }};",
+                core.gobjects.authority,
+                recipe.registry_role,
+                recipe.registry_instance,
+                recipe.registry_layout,
+                recipe.storage_coordinate,
                 recipe.array_storage_rva.0,
                 recipe.count_storage_rva.0,
                 recipe.count_relation.direction,
                 recipe.count_relation.distance.0,
                 render_core_pointer(recipe.array_pointer),
+                recipe.item_layout.concrete_layout,
+                recipe.item_layout.member_coordinate,
                 recipe.item_layout.stride.0,
                 recipe.item_layout.object_pointer_offset.0,
                 render_core_pointer(recipe.item_layout.object_pointer),
@@ -3248,13 +3416,13 @@ fn render_combined_core_item(
         }
         "GOBJECTS_ARRAY_STORAGE" => writeln!(
             output,
-            "pub const GOBJECTS_ARRAY_STORAGE: u32 = 0x{:X};",
-            supporting.gobjects_array_storage.value.0
+            "pub const GOBJECTS_ARRAY_STORAGE: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+            supporting.gobjects_array_storage.value.0, supporting.gobjects_array_storage.authority
         )?,
         "GOBJECTS_COUNT_STORAGE" => writeln!(
             output,
-            "pub const GOBJECTS_COUNT_STORAGE: u32 = 0x{:X};",
-            supporting.gobjects_count_storage.value.0
+            "pub const GOBJECTS_COUNT_STORAGE: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+            supporting.gobjects_count_storage.value.0, supporting.gobjects_count_storage.authority
         )?,
         _ => anyhow::bail!("unknown locked combined Core item {name}"),
     }
@@ -3313,8 +3481,9 @@ pub fn render_runtime_sdk(
         else {
             continue;
         };
+        let output_name = catalog.layout.output_name(name);
         for (discovery, path) in published_discovery_paths(recipe) {
-            render_cpp_path_recipe(&mut output, name, discovery, path)?;
+            render_cpp_path_recipe(&mut output, output_name, discovery, path)?;
         }
     }
 
@@ -3524,6 +3693,7 @@ fn render_cpp_path_recipe(
     for edge in &path.edges {
         let (location_kind, location) = match edge.location {
             PublishedPathLocation::ModuleRva(value) => ("ModuleRva", value),
+            PublishedPathLocation::StorageRva(value) => ("StorageRva", value),
             PublishedPathLocation::MemberOffset(value) => ("MemberOffset", value),
         };
         writeln!(
@@ -3734,12 +3904,15 @@ fn render_path(path: &PublishedPathRecipe) -> String {
                 PublishedPathLocation::ModuleRva(value) => {
                     format!("PathLocation::ModuleRva(0x{:X})", value.0)
                 }
+                PublishedPathLocation::StorageRva(value) => {
+                    format!("PathLocation::StorageRva(0x{:X})", value.0)
+                }
                 PublishedPathLocation::MemberOffset(value) => {
                     format!("PathLocation::MemberOffset(0x{:X})", value.0)
                 }
             };
             format!(
-                "PathEdge {{ source: PathRole::{:?}, destination: PathRole::{:?}, location: {location}, pointer: PointerRecipe::{}, transition: Transition::{:?} }}",
+                "PathEdge {{ source: PathRole::{:?}, destination: PathRole::{:?}, location: {location}, pointer_decoding: PointerRecipe::{}, transition: Transition::{:?} }}",
                 edge.source,
                 edge.destination,
                 pointer_name(edge.pointer_recipe),
@@ -3760,7 +3933,7 @@ fn render_array(array: &PublishedArrayGeometry) -> String {
         .element_index
         .map_or_else(|| "None".into(), |index| format!("Some(0x{:X})", index.0));
     format!(
-        "Some(ArrayGeometry {{ owner: ArrayOwner::{:?}, field_offset: 0x{:X}, data_member_offset: 0x{:X}, count_member_offset: 0x{:X}, capacity_member_offset: 0x{:X}, data_pointer: PointerRecipe::{}, element_pointer: PointerRecipe::{}, element_index: {element_index}, element_destination: PathRole::{:?} }})",
+        "Some(ArrayGeometry {{ owner: ArrayOwner::{:?}, field_offset: 0x{:X}, data_member_offset: 0x{:X}, count_member_offset: 0x{:X}, capacity_member_offset: 0x{:X}, data_decoding: PointerRecipe::{}, element_decoding: PointerRecipe::{}, element_index: {element_index}, element_destination: PathRole::{:?} }})",
         array.owner,
         array.field_offset.0,
         array.data_member_offset.0,
@@ -3951,6 +4124,7 @@ mod tests {
             provenance,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -4537,7 +4711,7 @@ mod tests {
         snapshot.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        snapshot.provenance.build.game_version = "build-pinned-6A59CC87".into();
+        snapshot.provenance.build.game_version = "build-pinned-6A6366E0".into();
         snapshot.provenance.build.module.timestamp = binding.module.timestamp;
         snapshot.provenance.build.module.image_size = binding.module.image_size;
         snapshot.bootstrap_discoveries.clear();
@@ -4628,7 +4802,9 @@ mod tests {
         }
         assert!(rust.contains("inner_resume_operation: 2"));
         assert!(rust.contains("slot_identity: None"));
-        assert!(rust.contains("pub const ACTOR_CONTAINER: u64"));
+        assert!(rust.contains("pub const CURRENT_LEVEL: PropertyOffset = PropertyOffset(0x30)"));
+        assert!(rust.contains("pub const ACTOR_CONTAINER: NativeOffset"));
+        assert!(rust.contains("pub const UWORLD: StorageRva = StorageRva { value: 0x4000"));
         assert!(rust.contains("pub const ACTOR_LIST_RECIPE: TargetRecipe"));
         assert!(rust.contains("pub fn DecryptNameIndex(raw: u32) -> u32"));
         assert!(rust.contains("pub fn DecryptNameNumber(raw: u32) -> u32"));
@@ -4648,6 +4824,89 @@ mod tests {
         assert!(runtime_sdk.contains("offsetof(ActorArrayHeader, Capacity) == 0xC"));
         compile_cpp_header(&runtime_sdk);
         compile_rust_catalog(&rust);
+    }
+
+    #[test]
+    fn row_settings_rename_both_output_kinds_and_omit_disabled_constants() {
+        let (snapshot, mut manifest) = fixture();
+        manifest
+            .layout
+            .set_output_name(DECRYPT_NAME_INDEX, "DecodeNameIndex".into())
+            .unwrap();
+        manifest
+            .layout
+            .set_output_name("ACTOR_LIST_RECIPE", "PLAYER_ACTORS_RECIPE".into())
+            .unwrap();
+        let required = manifest.required_output_symbols().unwrap();
+        manifest
+            .layout
+            .set_enabled("ACTORS_ARRAY", false, &required)
+            .unwrap();
+
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        assert!(
+            catalog
+                .items
+                .iter()
+                .any(|item| item.name() == "ACTOR_LIST_RECIPE")
+        );
+        assert!(
+            !catalog
+                .items
+                .iter()
+                .any(|item| item.name() == "ACTORS_ARRAY")
+        );
+        assert!(!catalog.layout.item_keys().contains("ACTORS_ARRAY"));
+        assert_eq!(
+            catalog.layout.output_name("ACTOR_LIST_RECIPE"),
+            "PLAYER_ACTORS_RECIPE"
+        );
+
+        let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
+        assert!(rust.contains("pub fn DecodeNameIndex(raw: u32) -> u32"));
+        assert!(!rust.contains("pub fn DecryptNameIndex(raw: u32) -> u32"));
+        assert!(rust.contains("pub const PLAYER_ACTORS_RECIPE: TargetRecipe"));
+        assert!(!rust.contains("pub const ACTOR_LIST_RECIPE:"));
+        assert!(!rust.contains("pub const ACTORS_ARRAY:"));
+        compile_rust_catalog(&rust);
+
+        let provenance = serde_json::to_string_pretty(&catalog).unwrap();
+        assert!(provenance.contains("\"output_name\": \"DecodeNameIndex\""));
+        assert!(provenance.contains("\"output_name\": \"PLAYER_ACTORS_RECIPE\""));
+        assert!(!provenance.contains("\"ACTORS_ARRAY\""));
+    }
+
+    #[test]
+    fn disabled_unresolved_reflection_row_does_not_block_generation() {
+        let (snapshot, mut manifest) = fixture();
+        manifest.reflection.push(ReflectionSelection {
+            name: "OPTIONAL_MISSING".into(),
+            selector: ReflectionSelector::ExactPath {
+                path: vec![SdkSelector {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "World".into(),
+                    property: "NotCaptured".into(),
+                }],
+            },
+        });
+        complete_layout(&mut manifest);
+        let required = manifest.required_output_symbols().unwrap();
+        manifest
+            .layout
+            .set_enabled("OPTIONAL_MISSING", false, &required)
+            .unwrap();
+
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        assert!(
+            !catalog
+                .items
+                .iter()
+                .any(|item| item.name() == "OPTIONAL_MISSING")
+        );
+        assert!(!catalog.layout.item_keys().contains("OPTIONAL_MISSING"));
+        let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
+        assert!(!rust.contains("OPTIONAL_MISSING"));
     }
 
     #[test]
@@ -4705,13 +4964,13 @@ mod tests {
 
         let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
         assert!(rust.contains(
-            "PathRole::World, destination: PathRole::Level, location: PathLocation::MemberOffset(0x30), pointer: PointerRecipe::Raw"
+            "PathRole::World, destination: PathRole::Level, location: PathLocation::MemberOffset(0x30), pointer_decoding: PointerRecipe::Raw"
         ));
         assert!(rust.contains(
-            "PathRole::Level, destination: PathRole::NativeActorContainer, location: PathLocation::MemberOffset(0x80), pointer: PointerRecipe::Xe"
+            "PathRole::Level, destination: PathRole::NativeActorContainer, location: PathLocation::MemberOffset(0x80), pointer_decoding: PointerRecipe::Xe"
         ));
-        assert!(rust.contains("data_pointer: PointerRecipe::Xe"));
-        assert!(rust.contains("element_pointer: PointerRecipe::Raw"));
+        assert!(rust.contains("data_decoding: PointerRecipe::Xe"));
+        assert!(rust.contains("element_decoding: PointerRecipe::Raw"));
 
         let header = String::from_utf8(render_runtime_sdk(&snapshot, &catalog).unwrap()).unwrap();
         assert!(header.contains(
@@ -4804,15 +5063,52 @@ mod tests {
                 .iter()
                 .any(|item| item.name() == "LOCAL_PLAYER")
         );
+        assert!(matches!(
+            catalog
+                .items
+                .iter()
+                .find(|item| item.name() == "CURRENT_LEVEL"),
+            Some(SelectedCatalogItem::Alias {
+                coordinate: CoordinateKind::MemberOffset,
+                offset_kind: SelectedOffsetKind::PropertyOffset,
+                authority: SelectedAliasAuthority::PropertyOffsetAlias { .. },
+                ..
+            })
+        ));
         for name in ["GAME_INSTANCE", "LOCAL_PLAYERS", "PLAYER_CONTROLLER"] {
             assert!(matches!(
                 catalog.items.iter().find(|item| item.name() == name),
                 Some(SelectedCatalogItem::Alias {
+                    coordinate: CoordinateKind::MemberOffset,
+                    offset_kind: SelectedOffsetKind::NativeOffset,
                     authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
                     ..
                 })
             ));
         }
+        let mut wrong_property_kind = catalog.clone();
+        let SelectedCatalogItem::Alias { offset_kind, .. } = wrong_property_kind
+            .items
+            .iter_mut()
+            .find(|item| item.name() == "CURRENT_LEVEL")
+            .unwrap()
+        else {
+            panic!("CURRENT_LEVEL must be a Property Offset Alias");
+        };
+        *offset_kind = SelectedOffsetKind::NativeOffset;
+        assert!(validate_catalog(&wrong_property_kind).is_err());
+
+        let mut wrong_runtime_coordinate = catalog.clone();
+        let SelectedCatalogItem::Alias { coordinate, .. } = wrong_runtime_coordinate
+            .items
+            .iter_mut()
+            .find(|item| item.name() == "GAME_INSTANCE")
+            .unwrap()
+        else {
+            panic!("GAME_INSTANCE must be a Runtime Offset Alias");
+        };
+        *coordinate = CoordinateKind::ModuleRva;
+        assert!(validate_catalog(&wrong_runtime_coordinate).is_err());
         assert!(matches!(
             catalog
                 .items
@@ -5038,9 +5334,11 @@ mod tests {
         let rust = std::fs::read_to_string(&rust_path).unwrap();
         compile_rust_catalog(&rust);
         assert!(rust.contains("pub const OBJECT_ID: u32 = 0x10"));
-        assert!(rust.contains("pub const COMPONENT_TO_WORLD: u64 = 0xC0"));
-        assert!(rust.contains("pub const ACTOR_ROOT_COMPONENT_POSITION: u64 = 0xD0"));
-        assert!(rust.contains("pub const GRAVITY_SCALE: u64 = 0x3BC"));
+        assert!(rust.contains("pub const COMPONENT_TO_WORLD: NativeOffset = NativeOffset(0xC0)"));
+        assert!(rust.contains(
+            "pub const ACTOR_ROOT_COMPONENT_POSITION: NativeOffset = NativeOffset(0xD0)"
+        ));
+        assert!(rust.contains("pub const GRAVITY_SCALE: PropertyOffset = PropertyOffset(0x3BC)"));
         assert_eq!(rust.matches("pub const ACTOR_LIST_RECIPE:").count(), 1);
         assert_eq!(rust.matches("RuntimeDiscovery::ActorsArray").count(), 1);
         for unresolved in ["BONE_ARRAY", "COMPONENT_VELOCITY", "TRAJECTORY_GRAVITY_Z"] {
@@ -5189,6 +5487,7 @@ mod tests {
                     component_offsets,
                     ..
                 },
+                ..
             } if name == "WORLD_LEVEL"
                 && capture_id == &snapshot.provenance.capture_id
                 && path.len() == 1
@@ -5249,7 +5548,7 @@ mod tests {
         assert!(report.publication_selection.is_empty());
         assert!(report.target_outcomes.is_empty());
         let rust = std::fs::read_to_string(&rust_path).unwrap();
-        assert!(rust.contains("pub const WORLD_LEVEL: u64 = 0x30;"));
+        assert!(rust.contains("pub const WORLD_LEVEL: PropertyOffset = PropertyOffset(0x30);"));
         assert!(rust.contains("Reviewed build-pinned SDK authority"));
         assert!(!rust.contains("pub fn DecryptName"));
         let runtime_sdk = std::fs::read_to_string(runtime_sdk_path_for(&rust_path)).unwrap();
@@ -5637,6 +5936,7 @@ mod tests {
                     name,
                     value,
                     authority,
+                    ..
                 } if matches!(name.as_str(), "LOCAL_PLAYER" | "LOCAL_PLAYERS") => {
                     Some((name.as_str(), (*value, authority)))
                 }
@@ -5754,6 +6054,7 @@ mod tests {
                     name,
                     value,
                     authority,
+                    ..
                 } if matches!(name.as_str(), "ACKNOWLEDGED_PAWN" | "LOCAL_PAWN") => {
                     Some((name.as_str(), (*value, authority)))
                 }
@@ -5978,6 +6279,7 @@ mod tests {
                     name,
                     value,
                     authority,
+                    ..
                 } if matches!(
                     name.as_str(),
                     "COMPONENT_TO_WORLD" | "ACTOR_ROOT_COMPONENT_POSITION"
@@ -6022,8 +6324,10 @@ mod tests {
         assert_eq!(recipe_paths(recipe).len(), 2);
 
         let rust = String::from_utf8(render_rust(&catalog).unwrap()).unwrap();
-        assert!(rust.contains("pub const COMPONENT_TO_WORLD: u64 = 0xC0;"));
-        assert!(rust.contains("pub const ACTOR_ROOT_COMPONENT_POSITION: u64 = 0xD0;"));
+        assert!(rust.contains("pub const COMPONENT_TO_WORLD: NativeOffset = NativeOffset(0xC0);"));
+        assert!(rust.contains(
+            "pub const ACTOR_ROOT_COMPONENT_POSITION: NativeOffset = NativeOffset(0xD0);"
+        ));
         assert!(rust.contains("pub const COMPONENT_TRANSFORM_RECIPE: TargetRecipe"));
 
         let mut tampered = catalog;
@@ -6088,6 +6392,50 @@ mod tests {
         assert!(generate_artifacts(&snapshot, &manifest, &rust_path).is_err());
         assert_eq!(std::fs::read(&rust_path).unwrap(), b"old selected rust\n");
         assert!(provenance_path.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selected_bundle_is_rustfmt_clean_and_uses_pretty_json() {
+        let (snapshot, manifest) = fixture();
+        let root = std::env::temp_dir().join(format!(
+            "selected_bundle_format_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rust_path = root.join("selected-offsets.rs");
+        let expected_catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+
+        let (provenance_path, report_path) =
+            generate_artifacts(&snapshot, &manifest, &rust_path).unwrap();
+        let rust = std::fs::read(&rust_path).unwrap();
+        assert_eq!(
+            crate::generated_format::format_rust(&rust).unwrap(),
+            rust,
+            "published selected-offset Rust must already be rustfmt-clean"
+        );
+
+        let provenance = std::fs::read(&provenance_path).unwrap();
+        assert_eq!(
+            provenance,
+            serde_json::to_vec_pretty(&expected_catalog).unwrap()
+        );
+        assert!(
+            String::from_utf8_lossy(&provenance).contains("\n  \"schema_version\""),
+            "selected provenance must use pretty JSON indentation"
+        );
+
+        let report = load_discovery_report(&report_path).unwrap();
+        let report_bytes = std::fs::read(&report_path).unwrap();
+        assert_eq!(report_bytes, serde_json::to_vec_pretty(&report).unwrap());
+        assert!(
+            String::from_utf8_lossy(&report_bytes).contains("\n  \"schema_version\""),
+            "selected discovery report must use pretty JSON indentation"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

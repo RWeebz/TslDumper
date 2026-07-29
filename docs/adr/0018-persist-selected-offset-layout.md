@@ -6,7 +6,8 @@ status: accepted
 
 > Superseded in part by ADR 0026: Core and Core Supporting identities now
 > participate in the same physical combined layout. ADR 0027 advances the
-> manifest to schema 9 for External Consumer Coverage intent.
+> manifest to schema 9 for External Consumer Coverage intent. ADR 0029
+> separates stable layout identity from emitted output name and enabled state.
 
 The caller-selected generator currently renders one globally name-sorted item
 list, while consumer files such as an `address.rs` are arranged by explicit

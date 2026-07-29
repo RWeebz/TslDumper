@@ -6,18 +6,19 @@
 //! core symbols plus the schema-stable optional enrichment tree.
 
 use crate::sdk_snapshot::{
-    BootstrapDiscoveryId, BootstrapDiscoveryRecord, CandidateAccounting, DiscoveryDebugCandidate,
-    DiscoveryDependency, DiscoveryOutcome, DiscoveryReference, DiscoveryStatus,
-    RuntimeDiscoveryRecord, RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathEdge,
-    RuntimePathLocation, RuntimePathRole, RuntimePointerRecipe, RuntimeTransitionKind, SdkSnapshot,
-    SemanticAnchor, ValidationEvidence,
+    BootstrapDiscoveryId, BootstrapDiscoveryRecord, CandidateAccounting, CoordinateKind,
+    DiscoveryDebugCandidate, DiscoveryDependency, DiscoveryOutcome, DiscoveryReference,
+    DiscoveryStatus, NameRegistryLayout, ObjectRegistryInstance, ObjectRegistryItemLayout,
+    ObjectRegistryLayout, RegistryRole, RuntimeDiscoveryRecord, RuntimeDiscoveryValue,
+    RuntimeOffsetId, RuntimePathEdge, RuntimePathLocation, RuntimePathRole, RuntimePointerRecipe,
+    RuntimeTransitionKind, SdkSnapshot, SemanticAnchor, ValidationEvidence,
 };
 use anyhow::Context;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 5;
+pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 6;
 pub const DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -157,8 +158,22 @@ pub struct XeCallableFamilyEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Published<T> {
+    pub representation: DetachedRepresentation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate: Option<CoordinateKind>,
+    pub authority: AuthorityKind,
     pub value: T,
     pub provenance: AuthorityEvidence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetachedRepresentation {
+    StorageRva,
+    GNamesRootRecipe,
+    RegistryCardinality,
+    GObjectsRegistryRecipe,
+    RuntimePathRecipe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +197,9 @@ pub enum RootOperation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GNamesRootRecipe {
+    pub registry_role: RegistryRole,
+    pub registry_layout: NameRegistryLayout,
+    pub storage_coordinate: CoordinateKind,
     pub storage_rva: HexU32,
     pub operations: Vec<RootOperation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +220,10 @@ pub struct GNamesRootRecipe {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GObjectsRegistryRecipe {
+    pub registry_role: RegistryRole,
+    pub registry_instance: ObjectRegistryInstance,
+    pub registry_layout: ObjectRegistryLayout,
+    pub storage_coordinate: CoordinateKind,
     pub array_storage_rva: HexU32,
     pub count_storage_rva: HexU32,
     pub count_relation: StorageRelation,
@@ -219,6 +241,8 @@ pub struct GObjectsSlotIdentityRecipe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GObjectsItemLayoutRecipe {
+    pub concrete_layout: ObjectRegistryItemLayout,
+    pub member_coordinate: CoordinateKind,
     pub stride: HexU32,
     pub object_pointer_offset: HexU32,
     pub object_pointer: PointerDecoding,
@@ -264,6 +288,7 @@ pub enum PublishedPathRole {
 )]
 pub enum PublishedPathLocation {
     ModuleRva(HexU32),
+    StorageRva(HexU32),
     MemberOffset(HexU32),
 }
 
@@ -282,6 +307,7 @@ pub struct PublishedPathEdge {
     pub source: PublishedPathRole,
     pub destination: PublishedPathRole,
     pub location: PublishedPathLocation,
+    #[serde(rename = "pointer_decoding")]
     pub pointer: PointerDecoding,
     pub transition: PublishedTransitionKind,
 }
@@ -293,7 +319,9 @@ pub struct PublishedArrayGeometry {
     pub data_member_offset: HexU32,
     pub count_member_offset: HexU32,
     pub capacity_member_offset: HexU32,
+    #[serde(rename = "data_decoding")]
     pub data_pointer: PointerDecoding,
+    #[serde(rename = "element_decoding")]
     pub element_pointer: PointerDecoding,
 }
 
@@ -521,7 +549,7 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
         _ => unreachable!("bootstrap lookup returned the requested variant"),
     };
     let gworld_rva = match require_unique(&gworld.outcome, "UWORLD")? {
-        RuntimeDiscoveryValue::ModuleRva { rva } => *rva,
+        RuntimeDiscoveryValue::StorageRva { rva } => *rva,
         _ => anyhow::bail!("UWORLD discovery has the wrong closed value type"),
     };
 
@@ -529,6 +557,9 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
     let gobjects_recipe = gobjects_recipe(gobjects_value, snapshot)?;
     let runtime_enrichment = resolve_runtime_enrichment(snapshot)?;
     let runtime_provenance = runtime_enrichment.as_ref().map(|value| Published {
+        representation: DetachedRepresentation::RuntimePathRecipe,
+        coordinate: None,
+        authority: AuthorityKind::RuntimeSemantic,
         value: value.clone(),
         provenance: AuthorityEvidence {
             records: [
@@ -554,6 +585,9 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
         build,
         capture_id: snapshot.provenance.capture_id.as_str().to_owned(),
         xenuine_decrypt: Published {
+            representation: DetachedRepresentation::StorageRva,
+            coordinate: Some(CoordinateKind::StorageRva),
+            authority: AuthorityKind::BootstrapSemantic,
             value: HexU32(decrypt_value.routine_storage_rva),
             provenance: AuthorityEvidence {
                 records: vec![decrypt_evidence],
@@ -583,6 +617,9 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
             },
         },
         uworld: Published {
+            representation: DetachedRepresentation::StorageRva,
+            coordinate: Some(CoordinateKind::StorageRva),
+            authority: AuthorityKind::RuntimeSemantic,
             value: HexU32(gworld_rva),
             provenance: AuthorityEvidence {
                 records: vec![runtime_evidence(gworld)],
@@ -590,6 +627,9 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
             },
         },
         gnames: Published {
+            representation: DetachedRepresentation::GNamesRootRecipe,
+            coordinate: None,
+            authority: AuthorityKind::BootstrapSemantic,
             value: gnames_recipe.clone(),
             provenance: AuthorityEvidence {
                 records: vec![gnames_evidence.clone()],
@@ -597,6 +637,9 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
             },
         },
         chunk_size: Published {
+            representation: DetachedRepresentation::RegistryCardinality,
+            coordinate: None,
+            authority: AuthorityKind::BootstrapSemantic,
             value: HexU32(gnames_value.chunk_size),
             provenance: AuthorityEvidence {
                 records: vec![gnames_evidence],
@@ -604,6 +647,9 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
             },
         },
         gobjects: Published {
+            representation: DetachedRepresentation::GObjectsRegistryRecipe,
+            coordinate: None,
+            authority: AuthorityKind::BootstrapSemantic,
             value: gobjects_recipe.clone(),
             provenance: AuthorityEvidence {
                 records: vec![gobjects_evidence],
@@ -658,7 +704,7 @@ fn require_unique<'a, T>(outcome: &'a DiscoveryOutcome<T>, label: &str) -> anyho
 fn gnames_recipe(value: &crate::sdk_snapshot::GNamesValue) -> anyhow::Result<GNamesRootRecipe> {
     if !value.root_steps.is_empty() {
         anyhow::bail!(
-            "GNAMES uses an unpublishable custom root transform; schema 5 accepts only explicit Raw/Xe operations"
+            "GNAMES uses an unpublishable custom root transform; schema 6 accepts only explicit Raw/Xe operations"
         );
     }
     let mut operations = Vec::new();
@@ -735,6 +781,9 @@ fn gnames_recipe(value: &crate::sdk_snapshot::GNamesValue) -> anyhow::Result<GNa
         },
     );
     Ok(GNamesRootRecipe {
+        registry_role: value.registry_role,
+        registry_layout: value.registry_layout,
+        storage_coordinate: value.storage_coordinate,
         storage_rva: HexU32(value.storage_rva),
         operations,
         inner_storage_rva: value.inner_storage_rva.map(HexU32),
@@ -768,6 +817,10 @@ fn gobjects_recipe(
         },
     };
     Ok(GObjectsRegistryRecipe {
+        registry_role: value.registry_role,
+        registry_instance: value.registry_instance,
+        registry_layout: value.registry_layout,
+        storage_coordinate: value.storage_coordinate,
         array_storage_rva: HexU32(value.array_storage_rva),
         count_storage_rva: HexU32(count_storage as u32),
         count_relation: StorageRelation {
@@ -782,6 +835,8 @@ fn gobjects_recipe(
         },
         array_pointer: pointer(value.array_pointer),
         item_layout: GObjectsItemLayoutRecipe {
+            concrete_layout: value.item_layout.concrete_layout,
+            member_coordinate: value.item_layout.member_coordinate,
             stride: HexU32(value.item_layout.stride),
             object_pointer_offset: HexU32(value.item_layout.object_pointer_offset),
             object_pointer: pointer(value.item_layout.object_pointer),
@@ -954,6 +1009,7 @@ fn publish_edge(
     let destination = destination.map_or_else(|| published_role(edge.destination), Ok)?;
     let location = match edge.location {
         RuntimePathLocation::ModuleRva(value) => PublishedPathLocation::ModuleRva(HexU32(value)),
+        RuntimePathLocation::StorageRva(value) => PublishedPathLocation::StorageRva(HexU32(value)),
         RuntimePathLocation::MemberOffset(value) => {
             PublishedPathLocation::MemberOffset(HexU32(value))
         }
@@ -1095,6 +1151,41 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
     if document.build.image_size.0 == 0 {
         anyhow::bail!("offsets provenance build image size cannot be zero");
     }
+    validate_published_contract(
+        "XENUINE_DECRYPT",
+        &document.xenuine_decrypt,
+        DetachedRepresentation::StorageRva,
+        Some(CoordinateKind::StorageRva),
+        AuthorityKind::BootstrapSemantic,
+    )?;
+    validate_published_contract(
+        "UWORLD",
+        &document.uworld,
+        DetachedRepresentation::StorageRva,
+        Some(CoordinateKind::StorageRva),
+        AuthorityKind::RuntimeSemantic,
+    )?;
+    validate_published_contract(
+        "GNAMES",
+        &document.gnames,
+        DetachedRepresentation::GNamesRootRecipe,
+        None,
+        AuthorityKind::BootstrapSemantic,
+    )?;
+    validate_published_contract(
+        "CHUNK_SIZE",
+        &document.chunk_size,
+        DetachedRepresentation::RegistryCardinality,
+        None,
+        AuthorityKind::BootstrapSemantic,
+    )?;
+    validate_published_contract(
+        "GOBJECTS",
+        &document.gobjects,
+        DetachedRepresentation::GObjectsRegistryRecipe,
+        None,
+        AuthorityKind::BootstrapSemantic,
+    )?;
     for (name, evidence) in [
         ("XENUINE_DECRYPT", &document.xenuine_decrypt.provenance),
         ("UWORLD", &document.uworld.provenance),
@@ -1121,6 +1212,19 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
         document.gnames.value.storage_rva,
         document.build.image_size,
     )?;
+    if document.gnames.value.registry_layout == NameRegistryLayout::FNamePool {
+        anyhow::bail!(
+            "GNAMES uses unsupported Name Registry Layout FNamePool without proved pool grammar"
+        );
+    }
+    if document.gnames.value.registry_role != RegistryRole::GNames
+        || document.gnames.value.registry_layout != NameRegistryLayout::ChunkedNameEntryArray
+        || document.gnames.value.storage_coordinate != CoordinateKind::StorageRva
+    {
+        anyhow::bail!(
+            "GNAMES must retain the GNames role, Chunked Name Entry Array layout, and Storage RVA coordinate"
+        );
+    }
     if document.gnames.value.inner_storage_rva.is_some()
         != document.gnames.value.inner_resume_operation.is_some()
     {
@@ -1153,6 +1257,18 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
         document.gobjects.value.count_storage_rva,
         document.build.image_size,
     )?;
+    if document.gobjects.value.registry_role != RegistryRole::GObjects
+        || document.gobjects.value.registry_instance != ObjectRegistryInstance::GUObjectArray
+        || document.gobjects.value.registry_layout != ObjectRegistryLayout::FUObjectArray
+        || document.gobjects.value.storage_coordinate != CoordinateKind::StorageRva
+        || document.gobjects.value.item_layout.concrete_layout
+            != ObjectRegistryItemLayout::FUObjectItem
+        || document.gobjects.value.item_layout.member_coordinate != CoordinateKind::MemberOffset
+    {
+        anyhow::bail!(
+            "GOBJECTS must keep the GObjects role, GUObjectArray instance, FUObjectArray layout, FUObjectItem layout, and storage/member coordinates distinct"
+        );
+    }
     if family.routine_storage_aliases.first().copied() != Some(document.xenuine_decrypt.value)
         || family.executable_extent.0 == 0
     {
@@ -1203,10 +1319,19 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
         }
     }
     if let Some(enrichment) = &document.runtime_enrichment {
+        validate_published_contract(
+            "RUNTIME_ENRICHMENT",
+            enrichment,
+            DetachedRepresentation::RuntimePathRecipe,
+            None,
+            AuthorityKind::RuntimeSemantic,
+        )?;
         validate_authority("RUNTIME_ENRICHMENT", &enrichment.provenance)?;
-        let PublishedPathLocation::ModuleRva(enrichment_uworld) = enrichment.value.uworld.location
+        let PublishedPathLocation::StorageRva(enrichment_uworld) = enrichment.value.uworld.location
         else {
-            anyhow::bail!("Runtime Enrichment UWorld must begin at a module RVA");
+            anyhow::bail!(
+                "Runtime Enrichment UWorld must begin at the matching GWorld Storage RVA"
+            );
         };
         if enrichment_uworld != document.uworld.value {
             anyhow::bail!(
@@ -1389,8 +1514,8 @@ fn validate_runtime_enrichment(value: &RuntimeEnrichment) -> anyhow::Result<()> 
         PublishedTransitionKind::ModuleStorage,
         true,
     )?;
-    if !matches!(value.uworld.location, PublishedPathLocation::ModuleRva(_)) {
-        anyhow::bail!("Runtime Enrichment UWorld must begin at a module RVA");
+    if !matches!(value.uworld.location, PublishedPathLocation::StorageRva(_)) {
+        anyhow::bail!("Runtime Enrichment UWorld must begin at a GWorld Storage RVA");
     }
     if !matches!(value.uworld.pointer, PointerDecoding::Xe { .. }) {
         anyhow::bail!("Runtime Enrichment UWorld storage must use Xe decoding");
@@ -1482,7 +1607,7 @@ fn validate_path_edge(
     }
     let location_matches = matches!(
         (module_location, edge.location),
-        (true, PublishedPathLocation::ModuleRva(_))
+        (true, PublishedPathLocation::StorageRva(_))
             | (false, PublishedPathLocation::MemberOffset(_))
     );
     if !location_matches {
@@ -1548,6 +1673,29 @@ fn validate_authority(name: &str, evidence: &AuthorityEvidence) -> anyhow::Resul
     Ok(())
 }
 
+fn validate_published_contract<T>(
+    name: &str,
+    published: &Published<T>,
+    representation: DetachedRepresentation,
+    coordinate: Option<CoordinateKind>,
+    authority: AuthorityKind,
+) -> anyhow::Result<()> {
+    if published.representation != representation
+        || published.coordinate != coordinate
+        || published.authority != authority
+        || published
+            .provenance
+            .records
+            .iter()
+            .any(|record| record.authority != authority)
+    {
+        anyhow::bail!(
+            "{name} has a representation, coordinate kind, or authority that contradicts its typed Core Offset Catalog role"
+        );
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn load_provenance(path: &Path) -> anyhow::Result<OffsetsProvenance> {
     let bytes = std::fs::read(path)
@@ -1557,9 +1705,9 @@ pub fn load_provenance(path: &Path) -> anyhow::Result<OffsetsProvenance> {
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
         .context("offsets provenance lacks a decimal schema_version")?;
-    if schema == 4 {
+    if schema <= 5 {
         anyhow::bail!(
-            "offsets-provenance schema 4 is a legacy scalar catalog; run a new semantic capture and schema-5 typed generation"
+            "offsets-provenance schema {schema} cannot express explicit registry layouts, coordinate kinds, representation kinds, and top-level authority; run a new semantic capture and schema-6 typed generation"
         );
     }
     if schema != u64::from(OFFSETS_PROVENANCE_SCHEMA_VERSION) {
@@ -1573,7 +1721,7 @@ pub fn load_provenance(path: &Path) -> anyhow::Result<OffsetsProvenance> {
 
 pub fn render_provenance(catalog: &CoreCatalog) -> anyhow::Result<Vec<u8>> {
     validate_provenance(&catalog.provenance)?;
-    serde_json::to_vec_pretty(&catalog.provenance).context("serialize schema-5 offsets provenance")
+    serde_json::to_vec_pretty(&catalog.provenance).context("serialize schema-6 offsets provenance")
 }
 
 pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
@@ -1587,6 +1735,45 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
+        "pub enum CoordinateKind {{ ModuleRva, StorageRva, MemberOffset }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub enum AuthorityKind {{ BootstrapSemantic, RuntimeSemantic }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub struct StorageRva {{ pub value: u32, pub authority: AuthorityKind }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub struct RegistryCardinality {{ pub value: u32, pub authority: AuthorityKind }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(output, "pub enum RegistryRole {{ GNames, GObjects }}")?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub enum NameRegistryLayout {{ ChunkedNameEntryArray, FNamePool }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub enum ObjectRegistryInstance {{ GUObjectArray }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(output, "pub enum ObjectRegistryLayout {{ FUObjectArray }}")?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub enum ObjectRegistryItemLayout {{ FUObjectItem }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
         "pub enum PointerDecoding {{ Raw, Xe {{ key: Option<u32>, secondary: bool }} }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
@@ -1597,7 +1784,7 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub struct GNamesRootRecipe {{ pub storage_rva: u32, pub operations: &'static [RootOperation], pub inner_storage_rva: Option<u32>, pub inner_resume_operation: Option<usize>, pub chunks_member_offset: u32, pub element_count_member_offset: u32, pub chunk_count_member_offset: u32, pub count_width: u32, pub chunks_pointer: PointerDecoding, pub element_count: PointerDecoding, pub chunk_count: PointerDecoding, pub entry_pointer_decodings: &'static [PointerDecoding], pub entry_header: PointerDecoding }}"
+        "pub struct GNamesRootRecipe {{ pub authority: AuthorityKind, pub registry_role: RegistryRole, pub registry_layout: NameRegistryLayout, pub storage_coordinate: CoordinateKind, pub storage_rva: u32, pub operations: &'static [RootOperation], pub inner_storage_rva: Option<u32>, pub inner_resume_operation: Option<usize>, pub chunks_member_offset: u32, pub element_count_member_offset: u32, pub chunk_count_member_offset: u32, pub count_width: u32, pub chunks_pointer: PointerDecoding, pub element_count: PointerDecoding, pub chunk_count: PointerDecoding, pub entry_pointer_decodings: &'static [PointerDecoding], pub entry_header: PointerDecoding }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
@@ -1610,14 +1797,21 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
         "pub struct StorageRelation {{ pub direction: RelativeDirection, pub distance: u32 }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(output, "pub enum SlotIdentityWidth {{ U32, U64 }}")?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub struct GObjectsItemLayout {{ pub stride: u32, pub object_pointer_offset: u32, pub object_pointer: PointerDecoding }}"
+        "pub struct GObjectsSlotIdentity {{ pub member_offset: u32, pub width: SlotIdentityWidth }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub struct GObjectsRegistryRecipe {{ pub array_storage_rva: u32, pub count_storage_rva: u32, pub count_relation: StorageRelation, pub array_pointer: PointerDecoding, pub item_layout: GObjectsItemLayout }}"
+        "pub struct GObjectsItemLayout {{ pub concrete_layout: ObjectRegistryItemLayout, pub member_coordinate: CoordinateKind, pub stride: u32, pub object_pointer_offset: u32, pub object_pointer: PointerDecoding, pub slot_identity: Option<GObjectsSlotIdentity> }}"
+    )?;
+    writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(
+        output,
+        "pub struct GObjectsRegistryRecipe {{ pub authority: AuthorityKind, pub registry_role: RegistryRole, pub registry_instance: ObjectRegistryInstance, pub registry_layout: ObjectRegistryLayout, pub storage_coordinate: CoordinateKind, pub array_storage_rva: u32, pub count_storage_rva: u32, pub count_relation: StorageRelation, pub array_pointer: PointerDecoding, pub item_layout: GObjectsItemLayout }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
@@ -1627,7 +1821,7 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub enum PathLocation {{ ModuleRva(u32), MemberOffset(u32) }}"
+        "pub enum PathLocation {{ ModuleRva(u32), StorageRva(u32), MemberOffset(u32) }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
@@ -1637,12 +1831,12 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub struct PathEdge {{ pub source: PathRole, pub destination: PathRole, pub location: PathLocation, pub pointer: PointerDecoding, pub transition: TransitionKind }}"
+        "pub struct PathEdge {{ pub source: PathRole, pub destination: PathRole, pub location: PathLocation, pub pointer_decoding: PointerDecoding, pub transition: TransitionKind }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
         output,
-        "pub struct ArrayGeometry {{ pub field_offset: u32, pub data_member_offset: u32, pub count_member_offset: u32, pub capacity_member_offset: u32, pub data_pointer: PointerDecoding, pub element_pointer: PointerDecoding }}"
+        "pub struct ArrayGeometry {{ pub field_offset: u32, pub data_member_offset: u32, pub count_member_offset: u32, pub capacity_member_offset: u32, pub data_decoding: PointerDecoding, pub element_decoding: PointerDecoding }}"
     )?;
     writeln!(output, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
     writeln!(
@@ -1667,10 +1861,14 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output)?;
     writeln!(
         output,
-        "pub const XENUINE_DECRYPT: u32 = 0x{:X};",
-        catalog.xenuine_decrypt
+        "pub const XENUINE_DECRYPT: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+        catalog.xenuine_decrypt, catalog.provenance.xenuine_decrypt.authority
     )?;
-    writeln!(output, "pub const UWORLD: u32 = 0x{:X};", catalog.uworld)?;
+    writeln!(
+        output,
+        "pub const UWORLD: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+        catalog.uworld, catalog.provenance.uworld.authority
+    )?;
     write!(output, "const GNAMES_OPERATIONS: &[RootOperation] = &[")?;
     for operation in &catalog.gnames.operations {
         match operation {
@@ -1691,7 +1889,11 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     writeln!(output, "];")?;
     writeln!(
         output,
-        "pub const GNAMES: GNamesRootRecipe = GNamesRootRecipe {{ storage_rva: 0x{:X}, operations: GNAMES_OPERATIONS, inner_storage_rva: {}, inner_resume_operation: {}, chunks_member_offset: 0x{:X}, element_count_member_offset: 0x{:X}, chunk_count_member_offset: 0x{:X}, count_width: 0x{:X}, chunks_pointer: {}, element_count: {}, chunk_count: {}, entry_pointer_decodings: GNAMES_ENTRY_POINTER_DECODINGS, entry_header: {} }};",
+        "pub const GNAMES: GNamesRootRecipe = GNamesRootRecipe {{ authority: AuthorityKind::{:?}, registry_role: RegistryRole::{:?}, registry_layout: NameRegistryLayout::{:?}, storage_coordinate: CoordinateKind::{:?}, storage_rva: 0x{:X}, operations: GNAMES_OPERATIONS, inner_storage_rva: {}, inner_resume_operation: {}, chunks_member_offset: 0x{:X}, element_count_member_offset: 0x{:X}, chunk_count_member_offset: 0x{:X}, count_width: 0x{:X}, chunks_pointer: {}, element_count: {}, chunk_count: {}, entry_pointer_decodings: GNAMES_ENTRY_POINTER_DECODINGS, entry_header: {} }};",
+        catalog.provenance.gnames.authority,
+        catalog.gnames.registry_role,
+        catalog.gnames.registry_layout,
+        catalog.gnames.storage_coordinate,
         catalog.gnames.storage_rva.0,
         catalog
             .gnames
@@ -1712,20 +1914,34 @@ pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
     )?;
     writeln!(
         output,
-        "pub const CHUNK_SIZE: u32 = 0x{:X};",
-        catalog.chunk_size
+        "pub const CHUNK_SIZE: RegistryCardinality = RegistryCardinality {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
+        catalog.chunk_size, catalog.provenance.chunk_size.authority
     )?;
     writeln!(
         output,
-        "pub const GOBJECTS: GObjectsRegistryRecipe = GObjectsRegistryRecipe {{ array_storage_rva: 0x{:X}, count_storage_rva: 0x{:X}, count_relation: StorageRelation {{ direction: RelativeDirection::{:?}, distance: 0x{:X} }}, array_pointer: {}, item_layout: GObjectsItemLayout {{ stride: 0x{:X}, object_pointer_offset: 0x{:X}, object_pointer: {} }} }};",
+        "pub const GOBJECTS: GObjectsRegistryRecipe = GObjectsRegistryRecipe {{ authority: AuthorityKind::{:?}, registry_role: RegistryRole::{:?}, registry_instance: ObjectRegistryInstance::{:?}, registry_layout: ObjectRegistryLayout::{:?}, storage_coordinate: CoordinateKind::{:?}, array_storage_rva: 0x{:X}, count_storage_rva: 0x{:X}, count_relation: StorageRelation {{ direction: RelativeDirection::{:?}, distance: 0x{:X} }}, array_pointer: {}, item_layout: GObjectsItemLayout {{ concrete_layout: ObjectRegistryItemLayout::{:?}, member_coordinate: CoordinateKind::{:?}, stride: 0x{:X}, object_pointer_offset: 0x{:X}, object_pointer: {}, slot_identity: {} }} }};",
+        catalog.provenance.gobjects.authority,
+        catalog.gobjects.registry_role,
+        catalog.gobjects.registry_instance,
+        catalog.gobjects.registry_layout,
+        catalog.gobjects.storage_coordinate,
         catalog.gobjects.array_storage_rva.0,
         catalog.gobjects.count_storage_rva.0,
         catalog.gobjects.count_relation.direction,
         catalog.gobjects.count_relation.distance.0,
         rust_pointer(catalog.gobjects.array_pointer),
+        catalog.gobjects.item_layout.concrete_layout,
+        catalog.gobjects.item_layout.member_coordinate,
         catalog.gobjects.item_layout.stride.0,
         catalog.gobjects.item_layout.object_pointer_offset.0,
-        rust_pointer(catalog.gobjects.item_layout.object_pointer)
+        rust_pointer(catalog.gobjects.item_layout.object_pointer),
+        catalog.gobjects.item_layout.slot_identity.map_or_else(
+            || "None".into(),
+            |identity| format!(
+                "Some(GObjectsSlotIdentity {{ member_offset: 0x{:X}, width: SlotIdentityWidth::{:?} }})",
+                identity.member_offset.0, identity.width
+            )
+        )
     )?;
     match &catalog.runtime_enrichment {
         Some(enrichment) => writeln!(
@@ -1761,12 +1977,15 @@ fn rust_edge(edge: &PublishedPathEdge) -> String {
         PublishedPathLocation::ModuleRva(value) => {
             format!("PathLocation::ModuleRva(0x{:X})", value.0)
         }
+        PublishedPathLocation::StorageRva(value) => {
+            format!("PathLocation::StorageRva(0x{:X})", value.0)
+        }
         PublishedPathLocation::MemberOffset(value) => {
             format!("PathLocation::MemberOffset(0x{:X})", value.0)
         }
     };
     format!(
-        "PathEdge {{ source: PathRole::{:?}, destination: PathRole::{:?}, location: {location}, pointer: {}, transition: TransitionKind::{:?} }}",
+        "PathEdge {{ source: PathRole::{:?}, destination: PathRole::{:?}, location: {location}, pointer_decoding: {}, transition: TransitionKind::{:?} }}",
         edge.source,
         edge.destination,
         rust_pointer(edge.pointer),
@@ -1776,7 +1995,7 @@ fn rust_edge(edge: &PublishedPathEdge) -> String {
 
 fn rust_array(array: &PublishedArrayGeometry) -> String {
     format!(
-        "ArrayGeometry {{ field_offset: 0x{:X}, data_member_offset: 0x{:X}, count_member_offset: 0x{:X}, capacity_member_offset: 0x{:X}, data_pointer: {}, element_pointer: {} }}",
+        "ArrayGeometry {{ field_offset: 0x{:X}, data_member_offset: 0x{:X}, count_member_offset: 0x{:X}, capacity_member_offset: 0x{:X}, data_decoding: {}, element_decoding: {} }}",
         array.field_offset.0,
         array.data_member_offset.0,
         array.count_member_offset.0,
@@ -2311,6 +2530,7 @@ mod tests {
             provenance,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::new(),
             bootstrap_discoveries,
             runtime_discoveries,
@@ -2331,7 +2551,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_fixture_publishes_fixed_schema_five_catalog_and_compilable_rust() {
+    fn complete_fixture_publishes_fixed_schema_six_catalog_and_compilable_rust() {
         let snapshot = fixture();
         let catalog = resolve_catalog(&snapshot).unwrap();
         let enrichment = catalog
@@ -2348,7 +2568,7 @@ mod tests {
         let round_trip: OffsetsProvenance = serde_json::from_slice(&json).unwrap();
         assert_eq!(round_trip, catalog.provenance);
         let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        assert_eq!(document["schema_version"], 5);
+        assert_eq!(document["schema_version"], 6);
         assert!(document["schema_version"].is_number());
         for symbol in [
             "XENUINE_DECRYPT",
@@ -2384,7 +2604,7 @@ mod tests {
         std::fs::write(
             &source,
             format!(
-                "{rust}\nfn main() {{ assert_eq!(UWORLD, 0x4000); assert!(RUNTIME_ENRICHMENT.is_some()); let _ = GNAMES.operations; let _ = GOBJECTS.count_storage_rva; }}\n"
+                "{rust}\nfn main() {{ assert_eq!(UWORLD.value, 0x4000); assert_eq!(UWORLD.authority, AuthorityKind::RuntimeSemantic); assert!(RUNTIME_ENRICHMENT.is_some()); let _ = GNAMES.operations; let _ = GOBJECTS.count_storage_rva; }}\n"
             ),
         )
         .unwrap();
@@ -2459,13 +2679,54 @@ mod tests {
         let path = root.join("offsets-provenance.json");
         std::fs::write(&path, br#"{"schema_version":4,"constants":[]}"#).unwrap();
         let error = load_provenance(&path).expect_err("schema 4 must fail closed");
-        assert!(format!("{error:#}").contains("legacy scalar catalog"));
+        assert!(format!("{error:#}").contains("schema-6"));
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn schema_five_loader_rejects_malformed_storage_alias_recipe_and_enrichment_shapes() {
+    fn schema_six_loader_rejects_malformed_storage_alias_recipe_and_enrichment_shapes() {
         let catalog = resolve_catalog(&fixture()).unwrap();
+
+        let mut malformed = catalog.provenance.clone();
+        malformed.uworld.coordinate = Some(CoordinateKind::MemberOffset);
+        assert!(validate_provenance(&malformed).is_err());
+
+        let mut malformed = catalog.provenance.clone();
+        malformed.gnames.representation = DetachedRepresentation::StorageRva;
+        assert!(validate_provenance(&malformed).is_err());
+
+        let mut malformed = catalog.provenance.clone();
+        malformed.gobjects.representation = DetachedRepresentation::StorageRva;
+        assert!(validate_provenance(&malformed).is_err());
+
+        let mut malformed = catalog.provenance.clone();
+        malformed.gnames.value.registry_layout = NameRegistryLayout::FNamePool;
+        let error = validate_provenance(&malformed).unwrap_err().to_string();
+        assert!(
+            error.contains("unsupported Name Registry Layout FNamePool"),
+            "{error}"
+        );
+
+        let document = serde_json::to_value(&catalog.provenance).unwrap();
+        for symbol in ["GNAMES", "GOBJECTS"] {
+            let mut scalar_recipe = document.clone();
+            scalar_recipe[symbol]["value"] = serde_json::json!("0x2000");
+            assert!(serde_json::from_value::<OffsetsProvenance>(scalar_recipe).is_err());
+        }
+
+        let mut missing_pointer_decoding = document.clone();
+        missing_pointer_decoding["GNAMES"]["value"]
+            .as_object_mut()
+            .unwrap()
+            .remove("chunks_pointer");
+        assert!(serde_json::from_value::<OffsetsProvenance>(missing_pointer_decoding).is_err());
+
+        let mut injected_live_address = document;
+        injected_live_address["UWORLD"]
+            .as_object_mut()
+            .unwrap()
+            .insert("live_address".into(), serde_json::json!("0x7FF600004000"));
+        assert!(serde_json::from_value::<OffsetsProvenance>(injected_live_address).is_err());
 
         let mut malformed = catalog.provenance.clone();
         malformed.xenuine_decrypt.value = malformed.build.image_size;
@@ -2571,7 +2832,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_five_uses_exact_top_level_symbols_and_canonical_hex_for_memory_values() {
+    fn schema_six_uses_exact_top_level_symbols_and_canonical_hex_for_memory_values() {
         fn assert_canonical_hex(value: &serde_json::Value) {
             match value {
                 serde_json::Value::Array(values) => {

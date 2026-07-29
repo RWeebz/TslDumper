@@ -20,7 +20,7 @@ cargo build --release --bin dumper
 ## Dump the SDK and selected offsets
 
 This is the normal interactive workflow. It uses the reviewed Pattern Catalog
-and a reviewed schema-9 `offset-selections.toml` manifest. Existing schema-7/8
+and a reviewed schema-11 `offset-selections.toml` manifest. Existing schema-7/8/10
 manifests open in the TUI for explicit migration review; older schemas require
 a new reviewed manifest.
 
@@ -46,6 +46,9 @@ Useful TUI keys (the focused pane has independent vertical and horizontal viewpo
   Left/Right pan horizontally.
 - `Ctrl+u`/`Ctrl+d` move by half a page, and `gg`/`G` jump to the first/last row.
 - `Enter` expands or opens the selected item.
+- Layout rows show `[x]`/`[ ]` and their generated `fn` or `const` form; `e`
+  edits the emitted name and `x` toggles optional output. Required Core,
+  decoder, dependency-recipe, and External Consumer Coverage rows stay enabled.
 - `m` moves an item to another Layout Group.
 - `Space` grabs an item or group for reordering; `Enter` commits and `Escape`
   cancels.
@@ -89,6 +92,13 @@ The additional outputs are `offsets.rs`, `offsets-provenance.json`, and
 `core_complete: true` and `runtime_enrichment_complete: true` when complete
 Runtime Enrichment is required.
 
+In that catalog, `UWORLD` is the GWorld Storage RVA, `GNAMES` is the complete
+GNames Root Recipe for the proved Chunked Name Entry Array layout, and
+`GOBJECTS` is the complete GObjects Registry Recipe for the proved
+GUObjectArray/FUObjectArray/FUObjectItem tuple. Pointer Decoding and the GWorld
+Pointer Transition remain separate typed evidence. Invocation-local Live
+Addresses are never written to detached authority artifacts.
+
 Add `--debug-discovery` for per-candidate diagnostics. To intentionally reuse a
 nonempty output directory, add `--force-output`; only Dumper-managed artifacts
 are replaced.
@@ -96,7 +106,7 @@ are replaced.
 ## Dump the build-pinned SDK
 
 This route produces the raw and canonical C++ SDKs, Canonical Name Overlay,
-schema-17 pinned SDK index, and text dumps without semantic discovery or runtime
+schema-18 pinned SDK index, and text dumps without semantic discovery or runtime
 offset generation. It fails unless the complete target identity matches the
 reviewed build pinned in the source.
 
@@ -134,7 +144,9 @@ mixed manifest publishes nothing.
 
 ## Generate selected offsets from an existing capture
 
-The SDK index must use schema 17 (schema 16 is the only readable prior schema).
+The SDK index must use schema 18. Earlier schemas cannot express the required
+registry roles/layouts, coordinate kinds, bounded-probe scope, and complete-walk
+accounting and are rejected rather than promoted.
 A semantic index must contain complete eager outcomes for all supported runtime
 targets; `offset-selections.toml` chooses only which outcomes to publish. A pinned index instead
 requires its capture-bound sibling Canonical Name Overlay and supports only

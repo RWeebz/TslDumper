@@ -4,14 +4,31 @@ Use this routing reference after selecting one target family. Read the listed
 research notes completely; they are evidence records, while `docs/CONTEXT.md`
 and ADR 0010 remain normative policy.
 
-| Family | Catalog target | Closed decoder | Primary research notes |
+Resolve the exact current decoder variant from `pattern-catalog.yaml` and
+`PatternDecoderKind` before research. The decoder-owner column is deliberately
+variant-neutral so this checklist does not silently become authority after a
+build update.
+
+| Family | Catalog target | Closed decoder owner | Primary research notes |
 | --- | --- | --- | --- |
-| XeDecrypt | `xe_decrypt` | `xe_decrypt_storage_v1` | `docs/research/tslgame-production-aob-research.md` |
-| GNames | `g_names` | `gnames_unreal_names_accessor_v1` | `docs/research/tslgame-production-aob-research.md`, `docs/research/tslgame-name-index-generator-evidence.md` |
-| GObjects | `g_objects` | `g_objects_storage_v1` | `docs/research/tslgame-current-index-and-world-path-research.md`, `docs/research/first-milestone-live-acceptance.md` |
-| UObjectLayout | `u_object_layout` | `u_object_layout_v1` | `docs/research/tslgame-current-index-and-world-path-research.md`, `docs/research/tslgame-reflection-name-decoder-research.md` |
-| ReflectionLayout | `reflection_layout` | `reflection_layout_v1` | `docs/research/tslgame-reflection-name-decoder-research.md`, `docs/research/first-milestone-reflection-and-runtime-acceptance.md` |
-| GWorld | `g_world` | `g_world_direct_store_v1` | `docs/research/tslgame-production-gworld-aob-research.md`, `docs/research/tslgame-current-index-and-world-path-research.md` |
+| XeDecrypt | `xe_decrypt` | `PatternDecoderKind::XeDecryptStorage*` | `docs/research/tslgame-production-aob-research.md`, latest build-refresh evidence |
+| GNames | `g_names` | `PatternDecoderKind::GNamesUnrealNamesAccessor*` | `docs/research/tslgame-production-aob-research.md`, `docs/research/tslgame-name-index-generator-evidence.md`, latest build-refresh evidence |
+| GObjects | `g_objects` | `PatternDecoderKind::GObjectsStorage*` | `docs/research/tslgame-current-index-and-world-path-research.md`, `docs/research/first-milestone-live-acceptance.md`, latest build-refresh evidence |
+| UObjectLayout | `u_object_layout` | `PatternDecoderKind::UObjectLayout*` | `docs/research/tslgame-current-index-and-world-path-research.md`, `docs/research/tslgame-reflection-name-decoder-research.md`, latest build-refresh evidence |
+| ReflectionLayout | `reflection_layout` | `PatternDecoderKind::ReflectionLayout*` | `docs/research/tslgame-reflection-name-decoder-research.md`, `docs/research/first-milestone-reflection-and-runtime-acceptance.md`, latest build-refresh evidence |
+| GWorld | `g_world` | `PatternDecoderKind::GWorldDirectStore*` | `docs/research/tslgame-production-gworld-aob-research.md`, `docs/research/tslgame-current-index-and-world-path-research.md`, latest build-refresh evidence |
+
+Find the latest build-refresh note with:
+
+```text
+Get-ChildItem docs/research/tslgame-build-refresh-*.md |
+  Sort-Object LastWriteTime -Descending |
+  Select-Object -First 1
+```
+
+Historical decoder variants and catalog entries may remain for frozen replay.
+Record whether each is zero-match, unchanged-but-revalidated, or intentionally
+historical; do not delete it merely because a newer variant is current.
 
 ## Semantic closure by family
 
@@ -29,12 +46,24 @@ and ADR 0010 remain normative policy.
 
 - Decode the storage/root recipe and ordered decrypt/dereference steps from
   classified accessors or consumers.
+- Trace the element-count and chunk-count consumers separately and record their
+  instruction operand sizes. Root accessors that only recover the chunk pointer
+  do not prove count width.
+- Read eight bytes at each live count field and record the low and high dwords.
+  A zero high dword is a padding hypothesis, not proof of a 64-bit field. When
+  4-byte and 8-byte probes decode the same geometry, retain the narrowest
+  sufficient semantic read; require static operand-width evidence before
+  build-pinned promotion.
 - Require canonical roots, non-overlapping fields, positive bounded counts, and
   exact chunk-count/element-count geometry.
+- Keep count-field width independent from `inner_storage_rva` and
+  `inner_resume_operation`; those describe the earlier root traversal.
 - Sample entries across bounded chunks and require valid headers, payloads, and
   independent Unreal name anchors including `None`.
 - Canonicalize duplicate consumer sites only when the complete retained recipe
   and semantic pool identity agree.
+- Add a padding-poison replay: valid low dword counts, nonzero adjacent dwords,
+  and a successful complete GNames walk through the 4-byte recipe.
 
 ### GObjects
 

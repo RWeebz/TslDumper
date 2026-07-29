@@ -566,7 +566,7 @@ where
                     decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
-                    discovered_gworld.world_address,
+                    discovered_gworld.world_address.get(),
                 )
             });
         if let Some(discovery) = &actor_array {
@@ -586,7 +586,7 @@ where
                     decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
-                    discovered_gworld.world_address,
+                    discovered_gworld.world_address.get(),
                     primary,
                     self.handoff.request.runtime_sampling,
                 );
@@ -614,7 +614,7 @@ where
                     decrypt,
                     &self.handoff.objects,
                     &self.snapshot,
-                    discovered_gworld.world_address,
+                    discovered_gworld.world_address.get(),
                 )
             });
         if let Some(discovery) = &ownership {
@@ -1154,7 +1154,9 @@ fn gworld_record(
     RuntimeDiscoveryRecord {
         id: RuntimeOffsetId::GWorld,
         outcome: DiscoveryOutcome::Unique {
-            value: RuntimeDiscoveryValue::ModuleRva { rva: discovery.rva },
+            value: RuntimeDiscoveryValue::StorageRva {
+                rva: discovery.storage_rva.get(),
+            },
         },
         build: provenance.build.clone(),
         capture_id: provenance.capture_id.clone(),
@@ -1184,7 +1186,7 @@ fn gworld_record(
             edges: vec![RuntimePathEdge {
                 source: RuntimePathRole::Module,
                 destination: RuntimePathRole::World,
-                location: RuntimePathLocation::ModuleRva(discovery.rva),
+                location: RuntimePathLocation::StorageRva(discovery.storage_rva.get()),
                 pointer_recipe: discovery.pointer_recipe,
                 transition: RuntimeTransitionKind::ModuleStorage,
             }],
@@ -2689,6 +2691,31 @@ mod tests {
         }));
         assert_eq!(result.summary.names_reported, 64);
         assert_eq!(result.summary.objects_reported, 39);
+        assert_eq!(result.capture.snapshot.registry_walks.len(), 2);
+        assert_eq!(
+            result.capture.snapshot.registry_walks[0],
+            crate::sdk_snapshot::RegistryWalkRecord {
+                role: crate::sdk_snapshot::RegistryRole::GNames,
+                completeness: crate::sdk_snapshot::RegistryTraversalCompleteness::CompleteWalk,
+                accounting: crate::sdk_snapshot::RegistryWalkAccounting {
+                    reported: result.summary.names_reported.try_into().unwrap(),
+                    accounted: result.summary.names_reported.try_into().unwrap(),
+                    accepted: result.summary.names_accepted.try_into().unwrap(),
+                },
+            }
+        );
+        assert_eq!(
+            result.capture.snapshot.registry_walks[1],
+            crate::sdk_snapshot::RegistryWalkRecord {
+                role: crate::sdk_snapshot::RegistryRole::GObjects,
+                completeness: crate::sdk_snapshot::RegistryTraversalCompleteness::CompleteWalk,
+                accounting: crate::sdk_snapshot::RegistryWalkAccounting {
+                    reported: result.summary.objects_reported.try_into().unwrap(),
+                    accounted: result.summary.objects_reported.try_into().unwrap(),
+                    accepted: result.summary.objects_accepted.try_into().unwrap(),
+                },
+            }
+        );
         assert!(replay.memory.registry_reads.load(Ordering::Relaxed) > 0);
         assert_eq!(result.summary.reflection_omissions, 0);
         let engine = result
@@ -2770,8 +2797,17 @@ mod tests {
             )
             .unwrap();
         crate::managed_publication::promote_sdk(stage, &destination, false).unwrap();
-        let detached =
-            crate::sdk_snapshot::SdkSnapshot::load(&destination.join("sdk-index.json")).unwrap();
+        let detached_index = destination.join("sdk-index.json");
+        let detached_json = std::fs::read_to_string(&detached_index).unwrap();
+        assert!(detached_json.contains("\"registry_layout\": \"chunked_name_entry_array\""));
+        assert!(detached_json.contains("\"completeness\": \"complete_walk\""));
+        assert!(!detached_json.contains("world_address"));
+        assert!(!detached_json.contains("live_address"));
+        let detached = crate::sdk_snapshot::SdkSnapshot::load(&detached_index).unwrap();
+        assert_eq!(
+            detached.registry_walks,
+            result.capture.snapshot.registry_walks
+        );
         replay.memory.registry_reads.store(0, Ordering::Relaxed);
         let snapshot = LiveRuntimeCapture::new(
             &replay.memory,
@@ -2802,6 +2838,78 @@ mod tests {
             "primary semantic replay must close complete Runtime Enrichment"
         );
         assert_eq!(
+            fixed_catalog.provenance.uworld.representation,
+            crate::runtime_publication::DetachedRepresentation::StorageRva
+        );
+        assert_eq!(
+            fixed_catalog.provenance.uworld.coordinate,
+            Some(crate::sdk_snapshot::CoordinateKind::StorageRva)
+        );
+        assert_eq!(
+            fixed_catalog.provenance.uworld.authority,
+            crate::runtime_publication::AuthorityKind::RuntimeSemantic
+        );
+        assert_eq!(
+            fixed_catalog.provenance.gnames.value.registry_role,
+            crate::sdk_snapshot::RegistryRole::GNames
+        );
+        assert_eq!(
+            fixed_catalog.provenance.gnames.value.registry_layout,
+            crate::sdk_snapshot::NameRegistryLayout::ChunkedNameEntryArray
+        );
+        assert_eq!(
+            fixed_catalog.provenance.gobjects.value.registry_role,
+            crate::sdk_snapshot::RegistryRole::GObjects
+        );
+        assert_eq!(
+            fixed_catalog.provenance.gobjects.value.registry_instance,
+            crate::sdk_snapshot::ObjectRegistryInstance::GUObjectArray
+        );
+        assert_eq!(
+            fixed_catalog.provenance.gobjects.value.registry_layout,
+            crate::sdk_snapshot::ObjectRegistryLayout::FUObjectArray
+        );
+        assert_eq!(
+            fixed_catalog
+                .provenance
+                .gobjects
+                .value
+                .item_layout
+                .concrete_layout,
+            crate::sdk_snapshot::ObjectRegistryItemLayout::FUObjectItem
+        );
+        let gworld = snapshot
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == crate::sdk_snapshot::RuntimeOffsetId::GWorld)
+            .expect("accepted GWorld Storage discovery");
+        let crate::sdk_snapshot::DiscoveryOutcome::Unique {
+            value: crate::sdk_snapshot::RuntimeDiscoveryValue::StorageRva { rva },
+        } = &gworld.outcome
+        else {
+            panic!("GWorld must publish one Storage RVA");
+        };
+        assert_eq!(fixed_catalog.provenance.uworld.value.0, *rva);
+        assert!(matches!(
+            fixed_catalog
+                .runtime_enrichment
+                .as_ref()
+                .unwrap()
+                .uworld
+                .location,
+            crate::runtime_publication::PublishedPathLocation::StorageRva(value)
+                if value.0 == *rva
+        ));
+        assert_eq!(
+            fixed_catalog
+                .runtime_enrichment
+                .as_ref()
+                .unwrap()
+                .uworld
+                .transition,
+            crate::runtime_publication::PublishedTransitionKind::ModuleStorage
+        );
+        assert_eq!(
             fixed_catalog
                 .provenance
                 .xenuine_decrypt
@@ -2828,6 +2936,31 @@ mod tests {
         ] {
             assert!(destination.join(relative).exists(), "missing {relative}");
         }
+        let enriched_index = std::fs::read_to_string(destination.join("sdk-index.json")).unwrap();
+        assert!(enriched_index.contains("\"pointer_decoding\""));
+        assert!(!enriched_index.contains("world_address"));
+        assert!(!enriched_index.contains("live_address"));
+        let core_rust = std::fs::read_to_string(destination.join("offsets.rs")).unwrap();
+        for symbol in [
+            "XENUINE_DECRYPT",
+            "UWORLD",
+            "GNAMES",
+            "CHUNK_SIZE",
+            "GOBJECTS",
+        ] {
+            assert_eq!(
+                core_rust.matches(&format!("pub const {symbol}:")).count(),
+                1,
+                "generated Core catalog must contain exactly one {symbol}"
+            );
+        }
+        assert!(core_rust.contains("registry_layout: NameRegistryLayout::ChunkedNameEntryArray"));
+        assert!(core_rust.contains("registry_instance: ObjectRegistryInstance::GUObjectArray"));
+        assert!(core_rust.contains("concrete_layout: ObjectRegistryItemLayout::FUObjectItem"));
+        assert!(core_rust.contains("pub const UWORLD: StorageRva = StorageRva { value:"));
+        assert!(core_rust.contains("authority: AuthorityKind::RuntimeSemantic"));
+        assert!(core_rust.contains("authority: AuthorityKind::BootstrapSemantic"));
+        assert!(core_rust.contains("PathLocation::StorageRva"));
 
         let generated = crate::offset_generator::resolve_catalog(
             &snapshot,

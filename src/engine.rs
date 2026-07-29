@@ -207,7 +207,7 @@ pub enum PropertyOffsetEncoding {
     AddressSelectedMixV1,
     /// A bounded current-invocation `UProperty::SetupOffset` instruction
     /// program supplies the selector, scattered storage bytes, and inverse
-    /// transform while the attached SDK snapshot is captured.
+    /// transform while the attached SDK Snapshot is captured.
     AddressSelectedCodeV1,
 }
 

@@ -482,6 +482,71 @@ fn split_register_word_programs(
             instructions.push(instruction);
         }
 
+        // The current InternalIndex consumer copies the encrypted member
+        // before applying the key. One branch is rotated while the untouched
+        // source register is shifted and masked, then both branches merge.
+        // Keeping the register-copy in the grammar avoids treating nearby
+        // immediates as a synthetic decoder program.
+        for window in instructions.windows(7) {
+            let Some((rotate_register, seed)) = binary_registers(&window[0], Mnemonic::Mov) else {
+                continue;
+            };
+            let Some((xor_target, xor_key)) = register_immediate(&window[1], Mnemonic::Xor) else {
+                continue;
+            };
+            let Some((left_target, shift_left)) = register_immediate(&window[2], Mnemonic::Shl)
+            else {
+                continue;
+            };
+            let Some((rotate_target, rotate_right)) = register_immediate(&window[3], Mnemonic::Ror)
+            else {
+                continue;
+            };
+            let Some((mask_target, left_mask)) = register_immediate(&window[4], Mnemonic::And)
+            else {
+                continue;
+            };
+            let Some((merge_target, merge_source)) = binary_registers(&window[5], Mnemonic::Xor)
+            else {
+                continue;
+            };
+            let Some((final_target, final_xor)) = register_immediate(&window[6], Mnemonic::Xor)
+            else {
+                continue;
+            };
+            if rotate_register != seed
+                && is_gpr32(rotate_register)
+                && is_gpr32(seed)
+                && xor_target == rotate_register
+                && left_target == seed
+                && rotate_target == rotate_register
+                && mask_target == seed
+                && merge_target == rotate_register
+                && merge_source == seed
+                && final_target == rotate_register
+                && rotate_right < 32
+                && shift_left < 32
+            {
+                // The shifted branch still contains `raw`, while BitMix32
+                // canonically applies `xor_key` before every branch:
+                //
+                //   shift(raw) = shift(raw ^ key) ^ shift(key)
+                //
+                // Fold that constant branch delta into the terminal XOR so
+                // the recovered program preserves the observed data flow.
+                let final_xor = final_xor ^ (xor_key.wrapping_shl(shift_left) & left_mask);
+                programs.insert(crate::engine::BitMix32 {
+                    xor_key,
+                    rotate_right,
+                    shift_left,
+                    left_mask,
+                    shift_right: 0,
+                    right_mask: 0,
+                    final_xor,
+                });
+            }
+        }
+
         for index in 0..instructions.len() {
             let Some((seed, xor_key)) = instructions
                 .get(index)
@@ -1011,7 +1076,8 @@ fn immediate_u64(instruction: &iced_x86::Instruction) -> Option<u64> {
         OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 => {
             Some(u64::from(instruction.immediate8()))
         }
-        OpKind::Immediate32 | OpKind::Immediate32to64 => Some(u64::from(instruction.immediate32())),
+        OpKind::Immediate32 => Some(u64::from(instruction.immediate32())),
+        OpKind::Immediate32to64 => Some(instruction.immediate32to64() as u64),
         OpKind::Immediate64 => Some(instruction.immediate64()),
         _ => None,
     }
@@ -1231,6 +1297,118 @@ fn split_register_pointer_programs(
             }
         }
 
+        // The current Outer consumer hoists the fold mask and terminal XOR
+        // constants ahead of the loop, then recombines a rotated arm with a
+        // right-mask/left-shift arm:
+        //
+        //   mov rotate, seed
+        //   ror rotate, n
+        //   mov right, seed
+        //   shr right, m
+        //   and right, hoisted_mask
+        //   shl seed, k
+        //   or  right, seed
+        //   xor rotate, right
+        //   xor rotate, hoisted_final
+        //
+        // Follow the hoisted registers through nearby constant MOVs rather
+        // than making their physical register choices part of the catalog.
+        for index in 0..instructions.len().saturating_sub(8) {
+            let Some((rotate_register, seed)) =
+                binary_registers(&instructions[index], Mnemonic::Mov)
+            else {
+                continue;
+            };
+            let Some((rotate_target, rotate_right)) =
+                register_immediate_u64(&instructions[index + 1], Mnemonic::Ror)
+            else {
+                continue;
+            };
+            let Some((right_register, right_source)) =
+                binary_registers(&instructions[index + 2], Mnemonic::Mov)
+            else {
+                continue;
+            };
+            let Some((right_target, shift_right)) =
+                register_immediate_u64(&instructions[index + 3], Mnemonic::Shr)
+            else {
+                continue;
+            };
+            let and_instruction = &instructions[index + 4];
+            let right_mask = (and_instruction.mnemonic() == Mnemonic::And
+                && and_instruction.op_kind(0) == iced_x86::OpKind::Register)
+                .then(|| {
+                    immediate_u64(and_instruction).or_else(|| {
+                        (and_instruction.op_kind(1) == iced_x86::OpKind::Register)
+                            .then(|| {
+                                register_constant_before(
+                                    &instructions,
+                                    index + 4,
+                                    and_instruction.op_register(1),
+                                )
+                            })
+                            .flatten()
+                    })
+                })
+                .flatten();
+            let Some(right_mask) = right_mask else {
+                continue;
+            };
+            let Some((left_target, shift_left)) =
+                register_immediate_u64(&instructions[index + 5], Mnemonic::Shl)
+            else {
+                continue;
+            };
+            let Some((fold_target, fold_source)) =
+                binary_registers(&instructions[index + 6], Mnemonic::Or)
+            else {
+                continue;
+            };
+            let Some((merge_target, merge_source)) =
+                binary_registers(&instructions[index + 7], Mnemonic::Xor)
+            else {
+                continue;
+            };
+            let Some((final_target, final_xor)) = xor_register_constant(&instructions, index + 8)
+            else {
+                continue;
+            };
+            if !is_gpr64(rotate_register)
+                || !is_gpr64(seed)
+                || rotate_register == seed
+                || rotate_target != rotate_register
+                || right_source != seed
+                || right_target != right_register
+                || and_instruction.op_register(0) != right_register
+                || left_target != seed
+                || fold_target != right_register
+                || fold_source != seed
+                || merge_target != rotate_register
+                || merge_source != right_register
+                || final_target != rotate_register
+                || rotate_right == 0
+                || rotate_right >= 64
+                || shift_left == 0
+                || shift_left >= 64
+                || shift_right == 0
+                || shift_right >= 64
+            {
+                continue;
+            }
+            let Some(xor_key) = preceding_xor_key(&instructions, index, seed) else {
+                continue;
+            };
+            programs.insert(crate::engine::BitMix64 {
+                xor_key,
+                rotate_right: rotate_right as u32,
+                shift_left: shift_left as u32,
+                left_mask: u64::MAX,
+                shift_right: shift_right as u32,
+                right_mask,
+                final_xor,
+            });
+        }
+
         // Synthesized rotate followed by an XOR fold (Outer). The rotate may
         // spell its one-bit left arm as `add seed, seed`.
         for index in 0..instructions.len().saturating_sub(4) {
@@ -1306,6 +1484,87 @@ fn split_register_pointer_programs(
                 }
                 break;
             }
+        }
+
+        // Current masked-left/rotate recombination. The optimizer preserves
+        // the XORed seed in one register, masks and shifts that register for
+        // the left arm, and rotates an earlier copy for the other arm:
+        //
+        //   mov final, imm64
+        //   mov rotate, seed
+        //   and seed, imm32to64
+        //   shl seed, n
+        //   xor seed, final
+        //   ror rotate, m
+        //   xor rotate, seed
+        //
+        // The mask applies before the shift, whereas BitMix64 stores the mask
+        // applied after it, so normalize it with the same wrapping shift.
+        for index in 0..instructions.len().saturating_sub(6) {
+            let Some((final_register, final_xor)) =
+                register_immediate_u64(&instructions[index], Mnemonic::Mov)
+            else {
+                continue;
+            };
+            let Some((rotate_register, seed)) =
+                binary_registers(&instructions[index + 1], Mnemonic::Mov)
+            else {
+                continue;
+            };
+            let Some((mask_target, seed_mask)) =
+                register_immediate_u64(&instructions[index + 2], Mnemonic::And)
+            else {
+                continue;
+            };
+            let Some((left_target, shift_left)) =
+                register_immediate_u64(&instructions[index + 3], Mnemonic::Shl)
+            else {
+                continue;
+            };
+            let Some((final_target, final_source)) =
+                binary_registers(&instructions[index + 4], Mnemonic::Xor)
+            else {
+                continue;
+            };
+            let Some((rotate_target, rotate_right)) =
+                register_immediate_u64(&instructions[index + 5], Mnemonic::Ror)
+            else {
+                continue;
+            };
+            let Some((output, merge_source)) =
+                binary_registers(&instructions[index + 6], Mnemonic::Xor)
+            else {
+                continue;
+            };
+            if !is_gpr64(seed)
+                || !is_gpr64(rotate_register)
+                || rotate_register == seed
+                || mask_target != seed
+                || left_target != seed
+                || final_target != seed
+                || final_source != final_register
+                || rotate_target != rotate_register
+                || output != rotate_register
+                || merge_source != seed
+                || shift_left == 0
+                || shift_left >= 64
+                || rotate_right == 0
+                || rotate_right >= 64
+            {
+                continue;
+            }
+            let Some(xor_key) = preceding_xor_key(&instructions, index + 1, seed) else {
+                continue;
+            };
+            programs.insert(crate::engine::BitMix64 {
+                xor_key,
+                rotate_right: rotate_right as u32,
+                shift_left: shift_left as u32,
+                left_mask: seed_mask.wrapping_shl(shift_left as u32),
+                shift_right: 0,
+                right_mask: 0,
+                final_xor,
+            });
         }
     }
     let mut programs = programs.into_iter().collect::<Vec<_>>();
@@ -2611,15 +2870,15 @@ fn select_gnames_recipe(
         canonical_layouts
             .entry(identity)
             .and_modify(|existing: &mut SemanticGNamesLayout| {
-                if layout.count_width > existing.count_width {
+                if layout.count_width < existing.count_width {
                     *existing = layout.clone();
                 }
             })
             .or_insert(layout);
     }
-    // Both widths reached this boundary only after decoding the same bounded
-    // counts and proving the same exact chunk geometry. Preserve the widest
-    // successful read as the canonical representation of that one behavior.
+    // A successful qword read does not prove that its high dword belongs to the
+    // count; it may only be zero padding. When both reads decode the same counts
+    // and prove the same geometry, retain the narrowest sufficient read.
     let layouts = canonical_layouts.into_values().collect::<Vec<_>>();
     let [layout]: [SemanticGNamesLayout; 1] = layouts
         .try_into()
@@ -2935,10 +3194,17 @@ pub(crate) struct SemanticUObjectTuple {
 impl SemanticUObjectTuple {
     fn gobjects_value(&self) -> crate::sdk_snapshot::GObjectsValue {
         crate::sdk_snapshot::GObjectsValue {
+            registry_role: crate::sdk_snapshot::RegistryRole::GObjects,
+            registry_instance: crate::sdk_snapshot::ObjectRegistryInstance::GUObjectArray,
+            registry_layout: crate::sdk_snapshot::ObjectRegistryLayout::FUObjectArray,
+            validation_scope: crate::sdk_snapshot::RegistryValidationScope::Probe,
+            storage_coordinate: crate::sdk_snapshot::CoordinateKind::StorageRva,
             array_storage_rva: self.gobjects.array_storage_rva,
             count_delta: self.gobjects.count_delta,
             array_pointer: self.gobjects.array_pointer.into(),
             item_layout: crate::sdk_snapshot::GObjectsItemLayoutValue {
+                concrete_layout: crate::sdk_snapshot::ObjectRegistryItemLayout::FUObjectItem,
+                member_coordinate: crate::sdk_snapshot::CoordinateKind::MemberOffset,
                 stride: self.item_layout.stride as u32,
                 object_pointer_offset: self.item_layout.object_pointer_offset as u32,
                 object_pointer: self.item_layout.object_pointer.into(),
@@ -2966,6 +3232,7 @@ impl SemanticUObjectTuple {
             self.layout.uobject_decrypt.name_high
         };
         crate::sdk_snapshot::UObjectLayoutValue {
+            member_coordinate: crate::sdk_snapshot::CoordinateKind::MemberOffset,
             object_size: self.layout.uobject_size as u32,
             internal_index_offset: self.layout.uobject_internal_index as u32,
             class_offset: self.layout.uobject_class as u32,
@@ -3064,7 +3331,7 @@ impl SemanticUObjectTuple {
                     .cloned()
                     .chain([
                         SemanticAnchor::SlotIndexAgreement,
-                        SemanticAnchor::NamePoolAnchors {
+                        SemanticAnchor::NameRegistryAnchors {
                             names: name_anchors,
                         },
                         SemanticAnchor::MetaclassClosure,
@@ -4082,6 +4349,7 @@ impl DiscoveredBootstrap {
 
 fn decrypt_value(recipe: &DiscoveredDecrypt) -> crate::sdk_snapshot::DecryptValue {
     crate::sdk_snapshot::DecryptValue {
+        storage_coordinate: crate::sdk_snapshot::CoordinateKind::StorageRva,
         routine_storage_rva: recipe.routine_storage_rva,
         routine_storage_aliases: recipe.routine_storage_aliases.clone(),
         keyed_storage_rva: recipe.keyed_storage_rva,
@@ -4095,6 +4363,10 @@ fn decrypt_value(recipe: &DiscoveredDecrypt) -> crate::sdk_snapshot::DecryptValu
 
 fn gnames_value(recipe: &DiscoveredGNames) -> anyhow::Result<crate::sdk_snapshot::GNamesValue> {
     Ok(crate::sdk_snapshot::GNamesValue {
+        registry_role: crate::sdk_snapshot::RegistryRole::GNames,
+        registry_layout: crate::sdk_snapshot::NameRegistryLayout::ChunkedNameEntryArray,
+        validation_scope: crate::sdk_snapshot::RegistryValidationScope::Probe,
+        storage_coordinate: crate::sdk_snapshot::CoordinateKind::StorageRva,
         storage_rva: recipe.storage_rva,
         pointer_read_offset: u32::try_from(recipe.chunks_offset)
             .context("GNames chunks offset exceeds detached schema width")?,
@@ -4208,7 +4480,7 @@ pub(crate) fn discover_pre_gnames_bootstrap_from_catalog<M: crate::memory::Memor
         dependencies: Vec::new(),
     });
     let mut gnames_anchors = gnames_catalog.anchors;
-    gnames_anchors.push(SemanticAnchor::NamePoolAnchors {
+    gnames_anchors.push(SemanticAnchor::NameRegistryAnchors {
         names: name_anchors.into_iter().collect(),
     });
     let gnames_record = BootstrapDiscoveryRecord::GNames(GNamesEvidence {
@@ -4347,6 +4619,7 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
     let decrypt_record = BootstrapDiscoveryRecord::Decrypt(crate::sdk_snapshot::DecryptEvidence {
         outcome: crate::sdk_snapshot::DiscoveryOutcome::Unique {
             value: crate::sdk_snapshot::DecryptValue {
+                storage_coordinate: crate::sdk_snapshot::CoordinateKind::StorageRva,
                 routine_storage_rva: decrypt.routine_storage_rva,
                 routine_storage_aliases: decrypt.routine_storage_aliases.clone(),
                 keyed_storage_rva: decrypt.keyed_storage_rva,
@@ -4380,6 +4653,10 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
     let gnames_record = BootstrapDiscoveryRecord::GNames(crate::sdk_snapshot::GNamesEvidence {
         outcome: crate::sdk_snapshot::DiscoveryOutcome::Unique {
             value: crate::sdk_snapshot::GNamesValue {
+                registry_role: crate::sdk_snapshot::RegistryRole::GNames,
+                registry_layout: crate::sdk_snapshot::NameRegistryLayout::ChunkedNameEntryArray,
+                validation_scope: crate::sdk_snapshot::RegistryValidationScope::Probe,
+                storage_coordinate: crate::sdk_snapshot::CoordinateKind::StorageRva,
                 storage_rva: gnames.storage_rva,
                 inner_storage_rva: gnames.inner_storage_rva,
                 inner_resume_operation: gnames.inner_resume_operation,
@@ -4409,7 +4686,7 @@ pub fn discover_pre_gnames_bootstrap<M: crate::memory::MemoryReader>(
             viable: 1,
             accepted: 1,
         },
-        anchors: vec![crate::sdk_snapshot::SemanticAnchor::NamePoolAnchors {
+        anchors: vec![crate::sdk_snapshot::SemanticAnchor::NameRegistryAnchors {
             names: gnames_anchors.into_iter().collect(),
         }],
         validations: vec![
@@ -4797,6 +5074,11 @@ mod tests {
             0xF2, 0xCE, 0x59, 0x80, 0x2D, 0x8B, 0x49, 0x24, 0x81, 0xF1, 0x50, 0xD7, 0xA6, 0xF1,
             0x8B, 0xC1, 0xC1, 0xC8, 0x0C, 0xC1, 0xE1, 0x04, 0x41, 0x23, 0xC8, 0x33, 0xC1, 0x35,
             0x3D, 0x5E, 0x92, 0x48,
+            // New-build InternalIndex: mov ebx,eax; xor ebx,key;
+            // shl eax,6; ror ebx,10; and eax,mask; xor ebx,eax;
+            // xor ebx,final.
+            0x8B, 0xD8, 0x81, 0xF3, 0xF0, 0x6E, 0x2E, 0x9E, 0xC1, 0xE0, 0x06, 0xC1, 0xCB, 0x0A,
+            0x25, 0x00, 0x00, 0xFF, 0xFF, 0x33, 0xD8, 0x81, 0xF3, 0x94, 0x55, 0x1D, 0xEF,
         ];
         let module = CapturedModule {
             identity: ModuleIdentity {
@@ -4840,6 +5122,27 @@ mod tests {
             right_mask: 0,
             final_xor: 0x2D80_59CE,
         }));
+        assert!(programs.contains(&crate::engine::BitMix32 {
+            xor_key: 0x9E2E_6EF0,
+            rotate_right: 10,
+            shift_left: 6,
+            left_mask: 0xFFFF_0000,
+            shift_right: 0,
+            right_mask: 0,
+            final_xor: 0x6486_5594,
+        }));
+        assert_eq!(
+            programs
+                .iter()
+                .find(|program| {
+                    program.xor_key == 0x9E2E_6EF0
+                        && program.rotate_right == 10
+                        && program.shift_left == 6
+                })
+                .unwrap()
+                .decrypt(0xD778_3E34),
+            0
+        );
     }
 
     #[test]
@@ -4897,6 +5200,104 @@ mod tests {
             right_mask: 0x0000_0001_0000_0000,
             final_xor: 0xFF4B_14C5_8EAF_5E37,
         }));
+    }
+
+    #[test]
+    fn current_masked_left_pointer_program_is_recovered_from_data_flow() {
+        let mut bytes = vec![0x48, 0x8B, 0x4F, 0x20, 0x48, 0xBA];
+        bytes.extend_from_slice(&0x40E4_BAC5_87B7_10D9u64.to_le_bytes());
+        bytes.extend_from_slice(&[0x48, 0x33, 0xCA, 0x49, 0xB8]);
+        bytes.extend_from_slice(&0xE6BB_2E51_2777_3FACu64.to_le_bytes());
+        bytes.extend_from_slice(&[
+            0x48, 0x8B, 0xD1, // mov rdx, rcx
+            0x48, 0x81, 0xE1, 0x00, 0x00, 0xF0, 0xFF, // and rcx, -0x100000
+            0x48, 0xC1, 0xE1, 0x0C, // shl rcx, 12
+            0x49, 0x33, 0xC8, // xor rcx, r8
+            0x48, 0xC1, 0xCA, 0x14, // ror rdx, 20
+            0x48, 0x33, 0xD1, // xor rdx, rcx
+        ]);
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x2000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0x1000,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let programs = decoded_pointer_programs(&module);
+
+        assert!(
+            programs.contains(&crate::engine::BitMix64 {
+                xor_key: 0x40E4_BAC5_87B7_10D9,
+                rotate_right: 20,
+                shift_left: 12,
+                left_mask: 0xFFFF_FFFF_0000_0000,
+                shift_right: 0,
+                right_mask: 0,
+                final_xor: 0xE6BB_2E51_2777_3FAC,
+            }),
+            "decoded programs: {programs:#X?}"
+        );
+    }
+
+    #[test]
+    fn current_hoisted_outer_pointer_program_is_recovered_from_data_flow() {
+        let mut bytes = vec![0x49, 0xBE];
+        bytes.extend_from_slice(&0xF552_128C_ACBB_5E02u64.to_le_bytes());
+        bytes.extend_from_slice(&[0x49, 0xB9]);
+        bytes.extend_from_slice(&0x0000_0003_0000_0000u64.to_le_bytes());
+        bytes.extend_from_slice(&[0x49, 0xBA]);
+        bytes.extend_from_slice(&0xC324_0D98_615A_E6DEu64.to_le_bytes());
+        bytes.extend_from_slice(&[
+            0x48, 0x8B, 0x53, 0x10, // mov rdx,[rbx+10]
+            0x49, 0x33, 0xD6, // xor rdx,r14
+            0x48, 0x8B, 0xCA, // mov rcx,rdx
+            0x48, 0xC1, 0xC9, 0x3E, // ror rcx,62
+            0x48, 0x8B, 0xC2, // mov rax,rdx
+            0x48, 0xC1, 0xE8, 0x1E, // shr rax,30
+            0x49, 0x23, 0xC1, // and rax,r9
+            0x48, 0xC1, 0xE2, 0x22, // shl rdx,34
+            0x48, 0x0B, 0xC2, // or rax,rdx
+            0x48, 0x33, 0xC8, // xor rcx,rax
+            0x49, 0x33, 0xCA, // xor rcx,r10
+        ]);
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x2000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0x1000,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+        let expected = crate::engine::BitMix64 {
+            xor_key: 0xF552_128C_ACBB_5E02,
+            rotate_right: 62,
+            shift_left: 34,
+            left_mask: u64::MAX,
+            shift_right: 30,
+            right_mask: 0x0000_0003_0000_0000,
+            final_xor: 0xC324_0D98_615A_E6DE,
+        };
+
+        let programs = decoded_pointer_programs(&module);
+
+        assert!(
+            programs.contains(&expected),
+            "decoded programs: {programs:#X?}"
+        );
+        assert_eq!(
+            expected.decrypt(0x797F_A8C9_905F_E7B5),
+            0x0000_0252_92C8_0000
+        );
     }
 
     #[test]
@@ -5336,7 +5737,7 @@ mod tests {
     }
 
     #[test]
-    fn gnames_recipe_collapses_equivalent_count_width_aliases_to_the_widest_proven_read() {
+    fn gnames_recipe_uses_the_narrow_count_width_when_a_wider_read_only_adds_padding() {
         let root = SemanticGNamesCandidate {
             root: SemanticGNamesRoot {
                 root_recipe: SemanticGNamesRootRecipe {
@@ -5372,7 +5773,7 @@ mod tests {
         let (recipe, _) = select_gnames_recipe(vec![narrow, wide])
             .expect("behaviorally identical count-width aliases must not remain ambiguous");
 
-        assert_eq!(recipe.count_width, 8);
+        assert_eq!(recipe.count_width, 4);
     }
 
     #[test]

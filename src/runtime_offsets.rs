@@ -1675,7 +1675,7 @@ fn discover_level_native_tail_actor_array(
                 label: "UWorld::ActorLevel".into(),
                 member_offset: Some(match world_to_level.location {
                     RuntimePathLocation::MemberOffset(offset) => offset,
-                    RuntimePathLocation::ModuleRva(_) => 0,
+                    RuntimePathLocation::ModuleRva(_) | RuntimePathLocation::StorageRva(_) => 0,
                 }),
                 raw_values: vec![level_raw],
                 raw_decoded_values: vec![level_raw],
@@ -5749,6 +5749,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6207,6 +6208,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6682,6 +6684,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -6815,6 +6818,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -7030,6 +7034,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -7176,6 +7181,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -7480,6 +7486,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -8694,6 +8701,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -8766,6 +8774,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -8815,6 +8824,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -8875,6 +8885,7 @@ mod tests {
             provenance: SdkProvenance { build, capture_id },
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([(
                 "Engine".into(),
                 SdkPackage {
@@ -9126,6 +9137,7 @@ mod tests {
                 provenance: SdkProvenance { build, capture_id },
                 declaration_relationships: Vec::new(),
                 enum_references: Vec::new(),
+                registry_walks: SdkSnapshot::default().registry_walks,
                 packages: BTreeMap::from([(
                     "Engine".into(),
                     SdkPackage {

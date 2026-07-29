@@ -616,7 +616,7 @@ fn current_build_module(engine: &EngineDefinition) -> CapturedModule {
         target_instruction_end_offset,
     } = engine.gnames.locator.extraction
     else {
-        panic!("current GNames locator must follow the FNamePool consumer call");
+        panic!("current GNames locator must follow the Chunked Name Entry Array consumer call");
     };
     let call_displacement =
         helper_rva as i64 - (consumer_rva + call_instruction_end_offset as u32) as i64;

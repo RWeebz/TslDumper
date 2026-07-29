@@ -3,11 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Schema 17 retains the validated GNames intermediate checkpoint and the
-/// expanded complete eager Runtime Discovery Target outcome set. Schema 16 is
-/// readable for pinned exact-reflection workflows but cannot satisfy the new
-/// eager semantic-capture contract.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 17;
+/// Schema 18 makes registry roles/layouts, coordinate kinds, probe scope, and
+/// complete-walk accounting explicit. Earlier schemas cannot express those
+/// independent dimensions and are never promoted by inference.
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdkLoadStage {
@@ -94,6 +93,113 @@ pub struct CandidateAccounting {
     pub accepted: u32,
 }
 
+/// The base against which a detached numeric location is interpreted.
+///
+/// `StorageRva` is deliberately distinct from a general `ModuleRva`: it names
+/// a module-resident cell whose contents still require Pointer Decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateKind {
+    ModuleRva,
+    StorageRva,
+    MemberOffset,
+}
+
+/// A module-relative coordinate that names a storage cell, not its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageRva(u32);
+
+impl StorageRva {
+    pub fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// An invocation-local absolute pointer. This type intentionally has no Serde
+/// implementation so it cannot become detached authority accidentally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LiveAddress(u64);
+
+impl LiveAddress {
+    pub fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryRole {
+    #[serde(rename = "gnames")]
+    GNames,
+    #[serde(rename = "gobjects")]
+    GObjects,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameRegistryLayout {
+    ChunkedNameEntryArray,
+    /// Reserved for a future adapter that proves FNamePool block grammar.
+    /// It is a known layout name, not an alias for the current target.
+    FNamePool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectRegistryInstance {
+    #[serde(rename = "gu_object_array")]
+    GUObjectArray,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectRegistryLayout {
+    #[serde(rename = "fu_object_array")]
+    FUObjectArray,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectRegistryItemLayout {
+    #[serde(rename = "fu_object_item")]
+    FUObjectItem,
+}
+
+/// Bootstrap registry validation is a bounded probe and never substitutes for
+/// the later complete, accounted registry walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryValidationScope {
+    Probe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryTraversalCompleteness {
+    Probe,
+    CompleteWalk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryWalkAccounting {
+    pub reported: u32,
+    pub accounted: u32,
+    pub accepted: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryWalkRecord {
+    pub role: RegistryRole,
+    pub completeness: RegistryTraversalCompleteness,
+    pub accounting: RegistryWalkAccounting,
+}
+
 impl CandidateAccounting {
     pub(crate) fn validate(self, status: DiscoveryStatus, label: &str) -> anyhow::Result<()> {
         if self.viable > self.examined || self.accepted > self.viable {
@@ -141,7 +247,7 @@ pub enum SemanticAnchor {
         raw_match_count: u32,
         decoded_target_count: u32,
     },
-    NamePoolAnchors {
+    NameRegistryAnchors {
         names: Vec<String>,
     },
     SlotIndexAgreement,
@@ -308,6 +414,7 @@ impl<T> DiscoveryOutcome<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecryptValue {
+    pub storage_coordinate: CoordinateKind,
     pub routine_storage_rva: u32,
     #[serde(default)]
     pub routine_storage_aliases: Vec<u32>,
@@ -323,6 +430,10 @@ pub struct DecryptValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GNamesValue {
+    pub registry_role: RegistryRole,
+    pub registry_layout: NameRegistryLayout,
+    pub validation_scope: RegistryValidationScope,
+    pub storage_coordinate: CoordinateKind,
     pub storage_rva: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_storage_rva: Option<u32>,
@@ -347,6 +458,11 @@ pub struct GNamesValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GObjectsValue {
+    pub registry_role: RegistryRole,
+    pub registry_instance: ObjectRegistryInstance,
+    pub registry_layout: ObjectRegistryLayout,
+    pub validation_scope: RegistryValidationScope,
+    pub storage_coordinate: CoordinateKind,
     pub array_storage_rva: u32,
     pub count_delta: i32,
     pub array_pointer: PointerDecodingValue,
@@ -392,6 +508,8 @@ pub struct GObjectsSlotIdentityValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GObjectsItemLayoutValue {
+    pub concrete_layout: ObjectRegistryItemLayout,
+    pub member_coordinate: CoordinateKind,
     pub stride: u32,
     pub object_pointer_offset: u32,
     pub object_pointer: PointerDecodingValue,
@@ -501,6 +619,7 @@ impl From<WordDecoder64> for crate::engine::BitMix64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UObjectLayoutValue {
+    pub member_coordinate: CoordinateKind,
     pub object_size: u32,
     pub internal_index_offset: u32,
     pub class_offset: u32,
@@ -550,6 +669,7 @@ impl UObjectLayoutValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReflectionLayoutValue {
+    pub member_coordinate: CoordinateKind,
     /// The accepted representation for reflection declaration nodes.  This is
     /// evidence, not an engine-version assumption: native field nodes are
     /// deliberately not required to be present in the retained GObjects view.
@@ -662,7 +782,7 @@ pub enum BootstrapDiscoveryRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeDiscoveryValue {
-    ModuleRva {
+    StorageRva {
         rva: u32,
     },
     MemberOffset {
@@ -729,6 +849,7 @@ pub enum RuntimePathRole {
 )]
 pub enum RuntimePathLocation {
     ModuleRva(u32),
+    StorageRva(u32),
     MemberOffset(u32),
 }
 
@@ -766,7 +887,9 @@ pub struct RuntimeArrayGeometry {
     pub data_member_offset: u32,
     pub count_member_offset: u32,
     pub capacity_member_offset: u32,
+    #[serde(rename = "data_decoding")]
     pub data_recipe: RuntimePointerRecipe,
+    #[serde(rename = "element_decoding")]
     pub element_recipe: RuntimePointerRecipe,
 }
 
@@ -776,6 +899,7 @@ pub struct RuntimePathEdge {
     pub source: RuntimePathRole,
     pub destination: RuntimePathRole,
     pub location: RuntimePathLocation,
+    #[serde(rename = "pointer_decoding")]
     pub pointer_recipe: RuntimePointerRecipe,
     pub transition: RuntimeTransitionKind,
 }
@@ -1010,6 +1134,14 @@ impl RuntimePathRecipe {
                     }
                     validate_rva("runtime path", rva, build)?;
                 }
+                RuntimePathLocation::StorageRva(rva) => {
+                    if edge.source != RuntimePathRole::Module {
+                        anyhow::bail!(
+                            "runtime discovery {id:?} uses a storage RVA from a non-module source"
+                        );
+                    }
+                    validate_rva("runtime storage path", rva, build)?;
+                }
                 RuntimePathLocation::MemberOffset(_) if edge.source == RuntimePathRole::Module => {
                     anyhow::bail!(
                         "runtime discovery {id:?} uses a member offset directly from the module"
@@ -1034,7 +1166,7 @@ impl RuntimePathRecipe {
     ) -> anyhow::Result<()> {
         let member = |edge: &RuntimePathEdge| match edge.location {
             RuntimePathLocation::MemberOffset(offset) => Some(offset),
-            RuntimePathLocation::ModuleRva(_) => None,
+            RuntimePathLocation::ModuleRva(_) | RuntimePathLocation::StorageRva(_) => None,
         };
         let has_edge = |source, destination, offset, transition: Option<RuntimeTransitionKind>| {
             self.edges.iter().any(|edge| {
@@ -1045,11 +1177,11 @@ impl RuntimePathRecipe {
             })
         };
         match (id, value) {
-            (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => {
+            (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::StorageRva { rva }) => {
                 if !self.edges.iter().any(|edge| {
                     edge.source == RuntimePathRole::Module
                         && edge.destination == RuntimePathRole::World
-                        && edge.location == RuntimePathLocation::ModuleRva(*rva)
+                        && edge.location == RuntimePathLocation::StorageRva(*rva)
                         && edge.transition == RuntimeTransitionKind::ModuleStorage
                 }) {
                     anyhow::bail!("GWorld value does not agree with its module-storage path edge");
@@ -1353,15 +1485,15 @@ impl RuntimePathRecipe {
 
     #[cfg(test)]
     fn fixture_for(id: RuntimeOffsetId, value: &RuntimeDiscoveryValue) -> Self {
-        use RuntimePathLocation::{MemberOffset, ModuleRva};
+        use RuntimePathLocation::{MemberOffset, StorageRva};
         use RuntimePathRole::*;
         use RuntimeTransitionKind::*;
         let (edges, array) = match (id, value) {
-            (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => (
+            (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::StorageRva { rva }) => (
                 vec![RuntimePathEdge {
                     source: Module,
                     destination: World,
-                    location: ModuleRva(*rva),
+                    location: StorageRva(*rva),
                     pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
                     transition: ModuleStorage,
                 }],
@@ -1818,6 +1950,11 @@ impl BootstrapDiscoveryRecord {
                     &[],
                 )?;
                 if let Some(value) = record.outcome.value() {
+                    if value.storage_coordinate != CoordinateKind::StorageRva {
+                        anyhow::bail!(
+                            "decrypt discovery storage must use the Storage RVA coordinate kind"
+                        );
+                    }
                     validate_rva(
                         "decrypt routine storage",
                         value.routine_storage_rva,
@@ -1873,7 +2010,7 @@ impl BootstrapDiscoveryRecord {
                     &record.validations,
                     &record.dependencies,
                     &[
-                        |anchor| matches!(anchor, SemanticAnchor::NamePoolAnchors { names } if !names.is_empty()),
+                        |anchor| matches!(anchor, SemanticAnchor::NameRegistryAnchors { names } if !names.is_empty()),
                     ],
                     &[
                         ValidationPredicate::BoundedCount,
@@ -1882,6 +2019,20 @@ impl BootstrapDiscoveryRecord {
                     &[BootstrapDiscoveryId::Decrypt],
                 )?;
                 if let Some(value) = record.outcome.value() {
+                    if value.registry_layout == NameRegistryLayout::FNamePool {
+                        anyhow::bail!(
+                            "unsupported Name Registry Layout FNamePool: the current target proves only Chunked Name Entry Array grammar"
+                        );
+                    }
+                    if value.registry_role != RegistryRole::GNames
+                        || value.registry_layout != NameRegistryLayout::ChunkedNameEntryArray
+                        || value.validation_scope != RegistryValidationScope::Probe
+                        || value.storage_coordinate != CoordinateKind::StorageRva
+                    {
+                        anyhow::bail!(
+                            "GNames discovery must identify the GNames role, the proved Chunked Name Entry Array layout, bounded probe scope, and Storage RVA coordinates"
+                        );
+                    }
                     validate_rva("GNames storage", value.storage_rva, &record.build)?;
                     if value.inner_storage_rva.is_some() != value.inner_resume_operation.is_some() {
                         anyhow::bail!(
@@ -1947,6 +2098,19 @@ impl BootstrapDiscoveryRecord {
                     &[BootstrapDiscoveryId::Decrypt, BootstrapDiscoveryId::GNames],
                 )?;
                 if let Some(value) = record.outcome.value() {
+                    if value.registry_role != RegistryRole::GObjects
+                        || value.registry_instance != ObjectRegistryInstance::GUObjectArray
+                        || value.registry_layout != ObjectRegistryLayout::FUObjectArray
+                        || value.validation_scope != RegistryValidationScope::Probe
+                        || value.storage_coordinate != CoordinateKind::StorageRva
+                        || value.item_layout.concrete_layout
+                            != ObjectRegistryItemLayout::FUObjectItem
+                        || value.item_layout.member_coordinate != CoordinateKind::MemberOffset
+                    {
+                        anyhow::bail!(
+                            "GObjects discovery must keep the GObjects role, GUObjectArray instance, FUObjectArray container, FUObjectItem layout, bounded probe scope, and storage/member coordinates distinct"
+                        );
+                    }
                     validate_rva(
                         "GObjects array storage",
                         value.array_storage_rva,
@@ -1981,7 +2145,7 @@ impl BootstrapDiscoveryRecord {
                     &record.dependencies,
                     &[
                         |anchor| matches!(anchor, SemanticAnchor::SlotIndexAgreement),
-                        |anchor| matches!(anchor, SemanticAnchor::NamePoolAnchors { names } if !names.is_empty()),
+                        |anchor| matches!(anchor, SemanticAnchor::NameRegistryAnchors { names } if !names.is_empty()),
                         |anchor| matches!(anchor, SemanticAnchor::MetaclassClosure),
                         |anchor| matches!(anchor, SemanticAnchor::AcyclicOuterChain),
                     ],
@@ -1991,12 +2155,13 @@ impl BootstrapDiscoveryRecord {
                     ],
                     &[BootstrapDiscoveryId::GNames, BootstrapDiscoveryId::GObjects],
                 )?;
-                if record
-                    .outcome
-                    .value()
-                    .is_some_and(|value| value.object_size == 0)
-                {
-                    anyhow::bail!("UObject layout object size cannot be zero");
+                if let Some(value) = record.outcome.value() {
+                    if value.member_coordinate != CoordinateKind::MemberOffset {
+                        anyhow::bail!("UObject layout fields must use Member Offset coordinates");
+                    }
+                    if value.object_size == 0 {
+                        anyhow::bail!("UObject layout object size cannot be zero");
+                    }
                 }
             }
             Self::ReflectionLayout(record) => {
@@ -2020,6 +2185,13 @@ impl BootstrapDiscoveryRecord {
                         BootstrapDiscoveryId::UObjectLayout,
                     ],
                 )?;
+                if record
+                    .outcome
+                    .value()
+                    .is_some_and(|value| value.member_coordinate != CoordinateKind::MemberOffset)
+                {
+                    anyhow::bail!("reflection layout fields must use Member Offset coordinates");
+                }
             }
         }
         Ok(())
@@ -2201,7 +2373,7 @@ impl RuntimeDiscoveryRecord {
         }
         if let Some(value) = self.outcome.value() {
             match (self.id, value) {
-                (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::ModuleRva { rva }) => {
+                (RuntimeOffsetId::GWorld, RuntimeDiscoveryValue::StorageRva { rva }) => {
                     validate_rva("GWorld storage", *rva, &self.build)?;
                 }
                 (
@@ -2781,6 +2953,7 @@ pub struct SdkSnapshot {
     pub enum_references: Vec<SdkEnumReference>,
     #[serde(default)]
     pub bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
+    pub registry_walks: Vec<RegistryWalkRecord>,
     #[serde(default)]
     pub runtime_discoveries: Vec<RuntimeDiscoveryRecord>,
     #[serde(default)]
@@ -2806,11 +2979,67 @@ struct SdkSnapshotWire {
     #[serde(default)]
     bootstrap_discoveries: Vec<BootstrapDiscoveryRecord>,
     #[serde(default)]
+    registry_walks: Vec<RegistryWalkRecord>,
+    #[serde(default)]
     runtime_discoveries: Vec<RuntimeDiscoveryRecord>,
     #[serde(default)]
     runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest,
     #[serde(default)]
     runtime_target_outcomes: Vec<crate::runtime_selection::RuntimeTargetOutcomeRecord>,
+}
+
+fn registry_count(count: usize) -> u32 {
+    count.try_into().unwrap_or(u32::MAX)
+}
+
+fn empty_complete_registry_walks() -> Vec<RegistryWalkRecord> {
+    [RegistryRole::GNames, RegistryRole::GObjects]
+        .into_iter()
+        .map(|role| RegistryWalkRecord {
+            role,
+            completeness: RegistryTraversalCompleteness::CompleteWalk,
+            accounting: RegistryWalkAccounting {
+                reported: 0,
+                accounted: 0,
+                accepted: 0,
+            },
+        })
+        .collect()
+}
+
+fn complete_registry_walks(registries: &CapturedRegistries) -> Vec<RegistryWalkRecord> {
+    vec![
+        RegistryWalkRecord {
+            role: RegistryRole::GNames,
+            completeness: RegistryTraversalCompleteness::CompleteWalk,
+            accounting: RegistryWalkAccounting {
+                reported: registry_count(registries.names.len()),
+                accounted: registry_count(registries.names.len()),
+                accepted: registry_count(
+                    registries
+                        .names
+                        .iter()
+                        .filter(|entry| entry.status == crate::names::NameWalkStatus::Accepted)
+                        .count(),
+                ),
+            },
+        },
+        RegistryWalkRecord {
+            role: RegistryRole::GObjects,
+            completeness: RegistryTraversalCompleteness::CompleteWalk,
+            accounting: RegistryWalkAccounting {
+                reported: registry_count(registries.objects.len()),
+                accounted: registry_count(registries.objects.len()),
+                accepted: registry_count(
+                    registries
+                        .objects
+                        .iter()
+                        .filter(|entry| entry.status == crate::objects::ObjectWalkStatus::Accepted)
+                        .count(),
+                ),
+            },
+        },
+    ]
 }
 
 impl Default for SdkSnapshot {
@@ -2823,6 +3052,7 @@ impl Default for SdkSnapshot {
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             bootstrap_discoveries: Vec::new(),
+            registry_walks: empty_complete_registry_walks(),
             runtime_discoveries: Vec::new(),
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
@@ -2938,6 +3168,7 @@ impl SdkSnapshot {
         }
         input.registries.names.sort_by_key(|entry| entry.index);
         input.registries.objects.sort_by_key(|entry| entry.index);
+        let registry_walks = complete_registry_walks(&input.registries);
         let declaration_relationships = default_declaration_relationships(&input.packages);
         let mut snapshot = Self {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
@@ -2947,6 +3178,7 @@ impl SdkSnapshot {
             declaration_relationships,
             enum_references: Vec::new(),
             bootstrap_discoveries: input.bootstrap_discoveries,
+            registry_walks,
             runtime_discoveries: input.runtime_discoveries,
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
@@ -2979,7 +3211,7 @@ impl SdkSnapshot {
 
     #[cfg(test)]
     pub fn enum_reference_for(&self, source: &SdkPropertyIdentity) -> Option<SdkEnumReference> {
-        if matches!(self.schema_version, 16 | SDK_INDEX_SCHEMA_VERSION) {
+        if self.schema_version == SDK_INDEX_SCHEMA_VERSION {
             return self
                 .enum_references
                 .iter()
@@ -2990,7 +3222,7 @@ impl SdkSnapshot {
     }
 
     pub(crate) fn enum_references_for_navigation(&self) -> Vec<SdkEnumReference> {
-        if matches!(self.schema_version, 16 | SDK_INDEX_SCHEMA_VERSION) {
+        if self.schema_version == SDK_INDEX_SCHEMA_VERSION {
             self.enum_references.clone()
         } else {
             Vec::new()
@@ -3359,7 +3591,11 @@ impl SdkSnapshot {
             13 => anyhow::bail!(
                 "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target and cannot be promoted; recapture with the current Dumper before offline generation"
             ),
-            16 | SDK_INDEX_SCHEMA_VERSION => {}
+            14..=17 => anyhow::bail!(
+                "SDK index schema {} cannot express the required registry roles/layouts, coordinate kinds, bounded-probe scope, and complete-walk accounting; recapture with the current Dumper before offline generation",
+                wire.schema_version
+            ),
+            SDK_INDEX_SCHEMA_VERSION => {}
             schema => anyhow::bail!(
                 "unsupported SDK index schema {schema} (expected {SDK_INDEX_SCHEMA_VERSION})"
             ),
@@ -3383,6 +3619,7 @@ impl SdkSnapshot {
             declaration_relationships: wire.declaration_relationships,
             enum_references: wire.enum_references,
             bootstrap_discoveries: wire.bootstrap_discoveries,
+            registry_walks: wire.registry_walks,
             runtime_discoveries: wire.runtime_discoveries,
             runtime_request: wire.runtime_request,
             runtime_target_outcomes: wire.runtime_target_outcomes,
@@ -3415,7 +3652,13 @@ impl SdkSnapshot {
                 "SDK index schema 13 predates the typed ActorsForGC native-tail runtime target; it cannot be promoted and a new capture is required"
             );
         }
-        if self.schema_version != 16 && self.schema_version != SDK_INDEX_SCHEMA_VERSION {
+        if matches!(self.schema_version, 14..=17) {
+            anyhow::bail!(
+                "SDK index schema {} cannot express the required registry roles/layouts, coordinate kinds, bounded-probe scope, and complete-walk accounting; it cannot be promoted and a new capture is required",
+                self.schema_version
+            );
+        }
+        if self.schema_version != SDK_INDEX_SCHEMA_VERSION {
             anyhow::bail!(
                 "unsupported SDK index schema {} (expected {})",
                 self.schema_version,
@@ -3426,6 +3669,7 @@ impl SdkSnapshot {
         self.verify_enum_references()?;
         self.provenance.build.validate()?;
         self.provenance.capture_id.validate()?;
+        self.verify_registry_walks()?;
         match &self.authority_model {
             SdkAuthorityModel::CurrentInvocationSemantic => {}
             SdkAuthorityModel::ReviewedBuildPinned { binding } => {
@@ -3663,6 +3907,35 @@ impl SdkSnapshot {
                 if !enums.insert(identity.clone()) {
                     anyhow::bail!("SDK index contains duplicate enum identity {identity}");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_registry_walks(&self) -> anyhow::Result<()> {
+        let expected = [RegistryRole::GNames, RegistryRole::GObjects];
+        if self.registry_walks.len() != expected.len() {
+            anyhow::bail!(
+                "SDK Snapshot must retain exactly one complete GNames Walk and one complete GObjects Walk"
+            );
+        }
+        for (walk, role) in self.registry_walks.iter().zip(expected) {
+            if walk.role != role || walk.completeness != RegistryTraversalCompleteness::CompleteWalk
+            {
+                anyhow::bail!(
+                    "SDK Snapshot registry traversal order must be one complete GNames Walk followed by one complete GObjects Walk; bounded probes cannot satisfy this contract"
+                );
+            }
+            if walk.accounting.accounted != walk.accounting.reported
+                || walk.accounting.accepted > walk.accounting.accounted
+            {
+                anyhow::bail!(
+                    "SDK Snapshot {:?} complete-walk accounting is inconsistent: reported={}, accounted={}, accepted={}",
+                    role,
+                    walk.accounting.reported,
+                    walk.accounting.accounted,
+                    walk.accounting.accepted
+                );
             }
         }
         Ok(())
@@ -4158,6 +4431,7 @@ pub(crate) fn test_required_discoveries(
     let decrypt = BootstrapDiscoveryRecord::Decrypt(DecryptEvidence {
         outcome: DiscoveryOutcome::Unique {
             value: DecryptValue {
+                storage_coordinate: CoordinateKind::StorageRva,
                 routine_storage_rva: decrypt_rva,
                 routine_storage_aliases: vec![decrypt_rva],
                 keyed_storage_rva: decrypt_rva,
@@ -4180,6 +4454,10 @@ pub(crate) fn test_required_discoveries(
     let gnames = BootstrapDiscoveryRecord::GNames(GNamesEvidence {
         outcome: DiscoveryOutcome::Unique {
             value: GNamesValue {
+                registry_role: RegistryRole::GNames,
+                registry_layout: NameRegistryLayout::ChunkedNameEntryArray,
+                validation_scope: RegistryValidationScope::Probe,
+                storage_coordinate: CoordinateKind::StorageRva,
                 storage_rva: gnames_rva,
                 inner_storage_rva: None,
                 inner_resume_operation: None,
@@ -4204,7 +4482,7 @@ pub(crate) fn test_required_discoveries(
         accounting: common,
         anchors: vec![
             pattern("fixture-gnames-v1"),
-            SemanticAnchor::NamePoolAnchors {
+            SemanticAnchor::NameRegistryAnchors {
                 names: vec!["None".into()],
             },
         ],
@@ -4217,6 +4495,11 @@ pub(crate) fn test_required_discoveries(
     let gobjects = BootstrapDiscoveryRecord::GObjects(GObjectsEvidence {
         outcome: DiscoveryOutcome::Unique {
             value: GObjectsValue {
+                registry_role: RegistryRole::GObjects,
+                registry_instance: ObjectRegistryInstance::GUObjectArray,
+                registry_layout: ObjectRegistryLayout::FUObjectArray,
+                validation_scope: RegistryValidationScope::Probe,
+                storage_coordinate: CoordinateKind::StorageRva,
                 array_storage_rva: gobjects_rva,
                 count_delta: -0x10,
                 array_pointer: PointerDecodingValue::Xe {
@@ -4224,6 +4507,8 @@ pub(crate) fn test_required_discoveries(
                     secondary: false,
                 },
                 item_layout: GObjectsItemLayoutValue {
+                    concrete_layout: ObjectRegistryItemLayout::FUObjectItem,
+                    member_coordinate: CoordinateKind::MemberOffset,
                     stride: 8,
                     object_pointer_offset: 0,
                     object_pointer: PointerDecodingValue::Raw,
@@ -4252,6 +4537,7 @@ pub(crate) fn test_required_discoveries(
     let uobject_layout = BootstrapDiscoveryRecord::UObjectLayout(UObjectLayoutEvidence {
         outcome: DiscoveryOutcome::Unique {
             value: UObjectLayoutValue {
+                member_coordinate: CoordinateKind::MemberOffset,
                 object_size: 0x40,
                 internal_index_offset: 0,
                 class_offset: 8,
@@ -4289,7 +4575,7 @@ pub(crate) fn test_required_discoveries(
         anchors: vec![
             pattern("fixture-uobject-v1"),
             SemanticAnchor::SlotIndexAgreement,
-            SemanticAnchor::NamePoolAnchors {
+            SemanticAnchor::NameRegistryAnchors {
                 names: vec!["Class".into()],
             },
             SemanticAnchor::MetaclassClosure,
@@ -4307,6 +4593,7 @@ pub(crate) fn test_required_discoveries(
     let reflection_layout = BootstrapDiscoveryRecord::ReflectionLayout(ReflectionLayoutEvidence {
         outcome: DiscoveryOutcome::Unique {
             value: ReflectionLayoutValue {
+                member_coordinate: CoordinateKind::MemberOffset,
                 abi: ReflectionAbi::NativeField,
                 ufield_next: 0x28,
                 ustruct_children: 0x40,
@@ -4372,7 +4659,7 @@ pub(crate) fn test_required_discoveries(
     let runtime_discoveries = vec![
         runtime(
             RuntimeOffsetId::GWorld,
-            RuntimeDiscoveryValue::ModuleRva { rva: gworld_rva },
+            RuntimeDiscoveryValue::StorageRva { rva: gworld_rva },
         ),
         runtime(
             RuntimeOffsetId::ActorsArray,
@@ -4663,10 +4950,15 @@ mod tests {
             SdkEnumReferenceOutcome::Resolved { target }
                 if target.package == "Types" && target.name == "EMode"
         )));
+        let direct_source = snapshot.enum_references[0].source.clone();
+        assert_eq!(
+            snapshot.enum_reference_for(&direct_source),
+            Some(snapshot.enum_references[0].clone())
+        );
     }
 
     #[test]
-    fn immediately_preceding_schema_retains_typed_enum_navigation() {
+    fn immediately_preceding_schema_requires_recapture_for_typed_discovery_contract() {
         let mut snapshot = fixture();
         let engine = snapshot.packages.get_mut("Engine").unwrap();
         engine.enums.push(SdkEnum {
@@ -4677,33 +4969,17 @@ mod tests {
         });
         engine.classes[0].properties[0].cpp_type = "EMode".into();
         engine.classes[0].properties[0].property_class = "EnumProperty".into();
-        snapshot.schema_version = 16;
+        snapshot.schema_version = 17;
         snapshot.populate_test_enum_references();
         let path = write_temp(
-            "schema16_enum_navigation",
+            "schema17_typed_discovery_contract",
             &serde_json::to_vec(&snapshot).unwrap(),
         );
-
-        let loaded = SdkSnapshot::load(&path).unwrap();
-        let source = SdkPropertyIdentity {
-            owner: AggregateIdentity {
-                package: "Engine".into(),
-                owner_kind: AggregateKind::Class,
-                owner: "Actor".into(),
-            },
-            name: "Location".into(),
-            offset: 0x20,
-            declaration_index: 0,
-        };
-        let reference = loaded.enum_reference_for(&source).unwrap();
-        assert!(matches!(
-            reference.outcome,
-            SdkEnumReferenceOutcome::Resolved { target }
-                if target.package == "Engine" && target.name == "EMode"
-        ));
-        assert!(!loaded.enum_references.is_empty());
-        let serialized = serde_json::to_value(&loaded).unwrap();
-        assert_ne!(serialized["enum_references"], serde_json::json!([]));
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 17"), "{error}");
+        assert!(error.contains("registry roles/layouts"), "{error}");
+        assert!(error.contains("complete-walk accounting"), "{error}");
+        let _ = std::fs::remove_file(path);
     }
 
     fn write_temp(label: &str, bytes: &[u8]) -> PathBuf {
@@ -5141,6 +5417,11 @@ mod tests {
     #[test]
     fn gobjects_evidence_round_trips_mandatory_nested_item_decoding() {
         let value = GObjectsValue {
+            registry_role: RegistryRole::GObjects,
+            registry_instance: ObjectRegistryInstance::GUObjectArray,
+            registry_layout: ObjectRegistryLayout::FUObjectArray,
+            validation_scope: RegistryValidationScope::Probe,
+            storage_coordinate: CoordinateKind::StorageRva,
             array_storage_rva: 0x1234,
             count_delta: 8,
             array_pointer: PointerDecodingValue::Xe {
@@ -5148,6 +5429,8 @@ mod tests {
                 secondary: false,
             },
             item_layout: GObjectsItemLayoutValue {
+                concrete_layout: ObjectRegistryItemLayout::FUObjectItem,
+                member_coordinate: CoordinateKind::MemberOffset,
                 stride: 0x18,
                 object_pointer_offset: 0,
                 object_pointer: PointerDecodingValue::Raw,
@@ -5171,6 +5454,7 @@ mod tests {
     #[test]
     fn uobject_evidence_round_trips_word_and_pointer_decoders() {
         let value = UObjectLayoutValue {
+            member_coordinate: CoordinateKind::MemberOffset,
             object_size: 0x40,
             internal_index_offset: 0x18,
             class_offset: 0x08,
@@ -5231,6 +5515,94 @@ mod tests {
         let json = serde_json::to_vec(&snapshot).unwrap();
         let loaded: SdkSnapshot = serde_json::from_slice(&json).unwrap();
         assert_eq!(loaded, snapshot);
+    }
+
+    #[test]
+    fn typed_discovery_contract_rejects_cross_kind_roles_coordinates_and_probe_walks() {
+        fn discovery_fixture() -> SdkSnapshot {
+            let mut snapshot = fixture();
+            let (bootstrap, runtime) =
+                test_required_discoveries(&snapshot.provenance, 0x1000, 0x2000, 0x3000, 0x4000);
+            snapshot.bootstrap_discoveries = bootstrap;
+            snapshot.runtime_discoveries = runtime;
+            snapshot.verify().unwrap();
+            snapshot
+        }
+
+        let mut wrong_role = discovery_fixture();
+        let BootstrapDiscoveryRecord::GNames(evidence) = &mut wrong_role.bootstrap_discoveries[1]
+        else {
+            panic!("fixture must keep GNames second");
+        };
+        let DiscoveryOutcome::Unique { value } = &mut evidence.outcome else {
+            panic!("fixture GNames must be unique");
+        };
+        value.registry_role = RegistryRole::GObjects;
+        assert!(
+            wrong_role
+                .verify()
+                .unwrap_err()
+                .to_string()
+                .contains("GNames role")
+        );
+
+        let mut unsupported_layout = serde_json::to_value(discovery_fixture()).unwrap();
+        unsupported_layout["bootstrap_discoveries"][1]["evidence"]["outcome"]["detail"]["value"]
+            ["registry_layout"] = serde_json::json!("f_name_pool");
+        let unsupported_layout: SdkSnapshot = serde_json::from_value(unsupported_layout).unwrap();
+        let error = unsupported_layout.verify().unwrap_err().to_string();
+        assert!(
+            error.contains("unsupported Name Registry Layout FNamePool"),
+            "{error}"
+        );
+
+        let mut object_member_module_rva = discovery_fixture();
+        let BootstrapDiscoveryRecord::GObjects(evidence) =
+            &mut object_member_module_rva.bootstrap_discoveries[2]
+        else {
+            panic!("fixture must keep GObjects third");
+        };
+        let DiscoveryOutcome::Unique { value } = &mut evidence.outcome else {
+            panic!("fixture GObjects must be unique");
+        };
+        value.item_layout.member_coordinate = CoordinateKind::ModuleRva;
+        let error = object_member_module_rva.verify().unwrap_err().to_string();
+        assert!(error.contains("storage/member coordinates"), "{error}");
+
+        let mut member_rooted_at_module = discovery_fixture();
+        let gworld = &mut member_rooted_at_module.runtime_discoveries[0];
+        gworld.path.as_mut().unwrap().edges[0].location = RuntimePathLocation::MemberOffset(0x4000);
+        let error = member_rooted_at_module.verify().unwrap_err().to_string();
+        assert!(
+            error.contains("member offset directly from the module"),
+            "{error}"
+        );
+
+        let mut module_rva_used_as_member = discovery_fixture();
+        let component_velocity = module_rva_used_as_member
+            .runtime_discoveries
+            .iter_mut()
+            .find(|record| record.id == RuntimeOffsetId::ComponentVelocity)
+            .unwrap();
+        component_velocity.path.as_mut().unwrap().edges[0].location =
+            RuntimePathLocation::ModuleRva(0xe0);
+        let error = module_rva_used_as_member.verify().unwrap_err().to_string();
+        assert!(error.contains("module-relative location"), "{error}");
+
+        let mut mismatched_gworld_storage = discovery_fixture();
+        mismatched_gworld_storage.runtime_discoveries[0]
+            .path
+            .as_mut()
+            .unwrap()
+            .edges[0]
+            .location = RuntimePathLocation::StorageRva(0x4004);
+        let error = mismatched_gworld_storage.verify().unwrap_err().to_string();
+        assert!(error.contains("does not agree"), "{error}");
+
+        let mut probe_is_not_a_walk = discovery_fixture();
+        probe_is_not_a_walk.registry_walks[0].completeness = RegistryTraversalCompleteness::Probe;
+        let error = probe_is_not_a_walk.verify().unwrap_err().to_string();
+        assert!(error.contains("bounded probes cannot satisfy"), "{error}");
     }
 
     #[test]
@@ -5553,7 +5925,7 @@ mod tests {
         };
         snapshot.provenance = SdkProvenance {
             build: BuildIdentity {
-                game_version: "build-pinned-6A59CC87".into(),
+                game_version: "build-pinned-6A6366E0".into(),
                 module: crate::engine::ModuleIdentity {
                     timestamp: binding.module.timestamp,
                     image_size: binding.module.image_size,
@@ -5569,7 +5941,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_seventeen_round_trips_both_closed_authority_variants() {
+    fn schema_eighteen_round_trips_both_closed_authority_variants() {
         let semantic = fixture();
         let semantic_json = serde_json::to_value(&semantic).unwrap();
         assert_eq!(
@@ -5593,7 +5965,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_seventeen_rejects_missing_unknown_and_legacy_authority() {
+    fn schema_eighteen_rejects_missing_unknown_and_legacy_authority() {
         let snapshot = fixture();
         let mut document = serde_json::to_value(&snapshot).unwrap();
         document.as_object_mut().unwrap().remove("authority_model");

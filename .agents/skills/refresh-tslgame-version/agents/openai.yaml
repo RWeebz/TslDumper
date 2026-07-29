@@ -1,4 +1,12 @@
 interface:
   display_name: "Refresh TslGame Version"
-  short_description: "Refresh a TslGame build across all authority surfaces"
-  default_prompt: "Use $refresh-tslgame-version to refresh this repository for a newly updated TslGame build with fail-closed evidence and verification."
+  short_description: "Refresh a TslGame build with resumable MCP evidence"
+  default_prompt: "Use $refresh-tslgame-version to recover a new TslGame build with Ghidra MCP and read-only Cheat Engine MCP, then complete the semantic and pinned acceptance routes."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "ghidra_mcp"
+      description: "Static TslGame program analysis and cross-build evidence"
+    - type: "mcp"
+      value: "cheatengine_mcp"
+      description: "Read-only live TslGame scanning and semantic validation"

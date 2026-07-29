@@ -18,7 +18,7 @@ Production has two explicit, non-fallback authority models:
    mapped state varies by invocation.
    It may supply the reviewed XeDecrypt, GNames, GObjects, UObject, and V3
    reflection recipes needed to emit C++ SDK headers, NamesDump, ObjectsDump,
-   and a schema-17 SDK index with a distinct pinned authority binding. It
+   and a schema-18 SDK index with a distinct pinned authority binding. It
    performs no Runtime Semantic Discovery and stops after transactional SDK
    publication. A later explicit detached Offset Generator session may consume
    the pinned index only for exact reflected-property workflows.
@@ -87,6 +87,35 @@ extend that authority.
 
 ## Canonical terms
 
+### Role and Output Casing
+
+Mixed-case `GNames`, `GObjects`, `GWorld`, and `UWorld` name domain roles or an
+engine type; uppercase `GNAMES`, `GOBJECTS`, and `UWORLD` name generated Core
+Offset Catalog symbols. This casing is semantic and must be preserved.
+
+_Avoid_: Gnames, Gobjects, Gworld, Uworld, mixed-case generated symbols.
+
+### Unreal Application Startup
+
+The target application's platform/Launch entry enters the `FEngineLoop`
+lifecycle, including its `PreInit`, `Init`, and main-loop responsibilities.
+This engine-start context is distinct from the Dumper's discovery dependency
+order. GNames, GObjects, GWorld, and UWorld are not executable entry points, and
+their appearance in startup code does not authorize a production discovery.
+
+_Avoid_: starting the application from GNames, UWorld initialization entry point.
+
+### Dumper Bootstrap
+
+The Dumper's dependency order for obtaining semantic reflection data: validate
+GNames, perform one complete GNames Walk, validate GObjects plus the core UObject
+tuple, perform one complete GObjects Walk, capture Reflected Declarations into
+an SDK Snapshot, durably verify its SDK index, and only then discover GWorld
+Storage and UWorld-rooted Runtime Path Recipes. This ordering describes the
+tool's evidence dependencies, not Unreal application startup.
+
+_Avoid_: Unreal startup sequence, executable initialization order.
+
 ### Build-Pinned SDK Capture
 
 The default, one-build production operation authorized by ADR 0014. It verifies
@@ -122,6 +151,50 @@ Authorized pattern discovery does require its bounded live search regions to be
 readable through the chosen Memory Transport. If those bytes or a selected
 decrypt target cannot be read, that bootstrap capability is unsupported and
 fails closed.
+
+### Module RVA
+
+A location measured from the target module's image base. It may locate code or
+storage but never denotes a member location within an object.
+
+_Avoid_: absolute address, member offset, offset.
+
+### Storage RVA
+
+A Module RVA that locates a module-resident storage cell. It identifies the
+cell, not the live value, pointee, or callable code stored there.
+
+_Avoid_: pointer RVA, object address, function RVA when naming storage.
+
+### Live Address
+
+An absolute virtual address valid only within one target-process invocation.
+It is ephemeral traversal state and never detached authority.
+
+_Avoid_: offset, RVA, persisted pointer.
+
+### Member Offset
+
+A location measured from the base of an object, structure, or native container.
+It is a coordinate kind; Property Offset or Native Offset states its authority.
+
+_Avoid_: Module RVA, Live Address, authoritative offset.
+
+### Pointer Decoding
+
+The proved rule that converts a value read from storage into a live pointer,
+including Raw and target-specific decoded forms. It is not a location or an
+offset authority.
+
+_Avoid_: pointer offset, encrypted offset, implicit decryption.
+
+### Pointer Transition
+
+A typed runtime relationship combining a location, Pointer Decoding, and the
+live role reached from that location. A Property Offset alone does not prove a
+Pointer Transition.
+
+_Avoid_: pointer member, offset chain, reflected pointer.
 
 ### Signature Scanning
 
@@ -198,14 +271,34 @@ _Avoid_: primary match, first XeDecrypt, last XeDecrypt.
 
 ### GNames
 
-The target's live name registry. Bootstrap must discover enough of its storage,
-layout, pointer recipes, counts, and chunk behavior to prove strong name
-semantics before the one complete GNames Walk. `GNames` is the domain concept,
-not a promise of one engine layout. The current UE4.16.3-based TslGame lineage
-and the TslDumper behavioral reference use a chunked `TNameEntryArray` of
-`FNameEntry` pointers; do not label that observed shape `FNamePool`. A future
-target with a true pool layout requires a separate registry-layout adapter and
-its own live invariants.
+The target's live Name Registry used to resolve `FName` identities. `GNames`
+names this semantic role and does not imply a particular Name Registry Layout.
+
+_Avoid_: FNamePool as a synonym for GNames, name table.
+
+### Name Registry Layout
+
+The concrete storage grammar used by GNames, including how indices address
+entries and how the registry represents its bounds. Each layout requires its
+own semantic invariants.
+
+_Avoid_: GNames implementation, name-array format.
+
+### Chunked Name Entry Array
+
+A Name Registry Layout whose indices select a chunk and then an `FNameEntry`
+pointer within that chunk. It is the accepted layout family for the current
+TslGame lineage.
+
+_Avoid_: FNamePool, pooled names.
+
+### FNamePool
+
+A Name Registry Layout whose indices select entries from allocated pool blocks
+rather than from a chunked array of `FNameEntry` pointers. Use this term only
+when the pool grammar has been proved for the target.
+
+_Avoid_: GNames, Chunked Name Entry Array.
 
 ### GNames Root Recipe
 
@@ -220,12 +313,67 @@ ephemeral and are never generated.
 
 _Avoid_: GNames offset, GNames pointer.
 
+### GNames Count Read Width
+
+The narrowest supported read width that reconstructs each encoded element or
+chunk count and closes the Name Registry Layout invariants. A wider read that
+decodes the same value does not prove a wider field because its high bytes may
+be adjacent padding. This width belongs to live registry metadata after the
+GNames Root Recipe resolves; it does not control `inner_storage_rva` or its
+resume operation.
+
+_Avoid_: count slot size, GNames inner-storage padding.
+
+### Name Registry Probe
+
+A bounded partial read used to test a GNames candidate or Name Registry Layout.
+It does not count as the complete GNames Walk.
+
+_Avoid_: partial GNames Walk, sample walk.
+
+### GNames Walk
+
+The single complete, accounted traversal of every reported GNames entry using
+the accepted Name Registry Layout. Name Registry Probes are not a GNames Walk.
+
+_Avoid_: name probe, partial name walk.
+
 ### GObjects
 
-The target's live object registry. Bootstrap must discover its storage and item
-layout together with the core UObject layout needed to prove slot/index
-agreement, FName resolution, class closure, and valid outer chains before the
-one complete GObjects Walk.
+The target's live Object Registry used to enumerate and identify UObjects.
+`GObjects` names this semantic role and does not imply a concrete Object
+Registry Layout or Unreal container type.
+
+_Avoid_: GUObjectArray as a synonym for GObjects, object array.
+
+### Object Registry Layout
+
+The concrete storage grammar used by GObjects, including its slot organization,
+bounds, and per-item representation. Each layout requires its own semantic
+invariants.
+
+_Avoid_: GObjects implementation, object-array format.
+
+### GUObjectArray
+
+An Unreal global object-array instance that may fulfill the GObjects role for a
+target. Use this term only when that exact engine concept has been proved.
+
+_Avoid_: GObjects, GObjects Registry Recipe.
+
+### FUObjectArray
+
+A concrete Unreal Object Registry Layout associated with GUObjectArray. It is
+not the layout-neutral GObjects role or its complete detached recipe.
+
+_Avoid_: GObjects, GObjects Registry Recipe.
+
+### FUObjectItem
+
+A concrete Unreal per-slot structure within an Object Registry Layout. Its name
+does not establish the target's item stride, member locations, or pointer rules.
+
+_Avoid_: GObjects Item Layout, GObjects Registry Recipe.
 
 ### GObjects Registry Recipe
 
@@ -250,11 +398,19 @@ offset unless a consumer contract independently requires it.
 _Avoid_: FUObjectItem constants, item encoding, serial offset as a top-level
 output.
 
+### Object Registry Probe
+
+A bounded partial read used to test a GObjects candidate, Object Registry
+Layout, or core UObject relationship. It does not count as the complete
+GObjects Walk.
+
+_Avoid_: partial GObjects Walk, sample object walk.
+
 ### GObjects Walk
 
 The single complete, accounted traversal of every reported GObjects slot. It
-produces a retained Object Snapshot used by later discovery. Candidate probes
-are not a GObjects Walk, and later modules must not rescan the registry.
+produces a retained Object Snapshot used by later discovery. Object Registry
+Probes are not a GObjects Walk, and later modules must not rescan the registry.
 
 ### Capture Safety Policy
 
@@ -269,11 +425,40 @@ _Avoid_: MaximumObjects layout, MaximumNameLength layout, SDK ABI limit.
 
 ### GWorld
 
-The current-invocation discovery of storage that resolves to the unique live
-World identified through the retained Object Snapshot. GWorld discovery is
-Runtime Semantic Discovery. The selected absolute World pointer is ephemeral;
-only an admissible storage-relative result and typed evidence may enter detached
-artifacts.
+The runtime role connecting GWorld Storage to the current UWorld object.
+Acceptance requires one storage candidate to resolve to one exact retained
+UWorld identity.
+
+_Avoid_: UWorld offset, World pointer.
+
+### UWorld
+
+The reflected `/Script/Engine.World` class and its live UObject instances. Use
+UWorld class for declarations and UWorld object for a particular live identity.
+
+_Avoid_: GWorld, UWORLD, UWorld offset.
+
+### GWorld Storage
+
+The module-resident storage whose accepted pointer transition resolves to the
+current UWorld object. Its live contents are ephemeral runtime state.
+
+_Avoid_: UWorld member, UWorld object, GWorld pointer.
+
+### GWorld Storage RVA
+
+The module-relative location of accepted GWorld Storage. The Core Offset
+Catalog publishes this value as `UWORLD`.
+
+_Avoid_: UWorld offset, UWorld address, GWorld address.
+
+### UWorld Property Offset
+
+An exact reflected Property Offset for a member declared by the UWorld class.
+It is relative to a UWorld object and is never the `UWORLD` module RVA; an
+unreflected location inside UWorld is a Native Offset instead.
+
+_Avoid_: UWORLD, GWorld offset, UWorld offset.
 
 ### First-Milestone Runtime Path
 
@@ -362,7 +547,7 @@ Rust uses hexadecimal integer literals for the same memory-derived values.
 Top-level provenance keys use the exact generated Rust symbol names
 `XENUINE_DECRYPT`, `UWORLD`, `GNAMES`, `CHUNK_SIZE`, `GOBJECTS`, and
 `RUNTIME_ENRICHMENT`; nested recipe fields use `snake_case`.
-`RUNTIME_ENRICHMENT` is mandatory in schema 5 and is either the complete typed
+`RUNTIME_ENRICHMENT` is mandatory in schema 6 and is either the complete typed
 tree or explicit `null`, matching Rust's `Some(...)` or `None`. Omitting the key
 is invalid; diagnostic reasons for `null` remain in the Discovery Report.
 
@@ -492,6 +677,14 @@ comparison evidence after discovery. Its stored constants, successful reads,
 and failure locations never generate, rank, or select production values.
 
 _Avoid_: diagnostic harness, source of numeric truth.
+
+### Reflected Declaration
+
+A declaration whose exact identity and metadata exist in an admissible SDK
+Snapshot captured from the target's reflection graph. Stock engine source,
+external SDKs, familiar names, and reconstructed padding do not qualify.
+
+_Avoid_: expected UPROPERTY, stock reflected field, reconstructed declaration.
 
 ### Reflection Walking
 
@@ -655,6 +848,14 @@ identity and authority.
 
 _Avoid_: inherited offset, child-owned declaration, implicit selector fallback.
 
+### SDK Offset
+
+A noncanonical phrase that conflates registry recipes, module-relative global
+locators, Property Offsets, and Native Offsets. Name the exact value kind and
+its authority instead.
+
+_Avoid_: SDK offset, SDK member offset, SDK global offset.
+
 ### Property Offset
 
 A member offset obtained from one exact reflected declaration in an admissible
@@ -678,14 +879,16 @@ number.
 An offset not established by an exact reflected declaration. It requires
 Runtime Semantic Discovery over bounded live state, exact captured class
 identity, multiple independent objects or epochs where the invariant requires
-them, and exactly-one-candidate acceptance. Numeric equality with a reflected or
-historical value does not reclassify it as a Property Offset.
+them, and exactly-one-candidate acceptance. Its containing class does not change
+its authority, and numeric equality with a reflected or historical value does
+not reclassify it as a Property Offset.
 
 ### Offset Manifest
 
 The version-controlled collection of semantic reflection selectors, Runtime
 Discovery Targets, stable consumer aliases, explicit compatibility options,
-the Selected Offset Layout, and optional External Consumer Coverage Contract.
+the Selected Offset Layout and its per-row publication settings, and optional
+External Consumer Coverage Contract.
 It may describe what to discover and how to
 present it, but it must not contain an accepted number, resolved value, AOB,
 production RVA, profile fallback, or manual authority.
@@ -728,17 +931,30 @@ address inventory.
 ### Selected Offset Layout
 
 The consumer-authored arrangement of Selected Offset Catalog items into ordered
-named groups with a stable order inside each group. It is presentation intent,
-not discovery authority or provenance, and is never inferred from an SDK owner,
-numeric value, or provenance kind.
+named groups with a stable order inside each group. Each row is keyed by stable
+catalog identity and may carry an enabled state plus an emitted output-name
+override. Decoder rows emit Rust functions; every other row, including a typed
+Runtime Path Recipe, emits a Rust constant. Output naming and omission are
+presentation intent, not discovery authority or provenance, and are never
+inferred from an SDK owner, numeric value, or provenance kind.
+
+Core and Core Supporting rows keep their canonical output names and are always
+enabled. The two FName decoder rows, every dependency-closed selected target
+recipe, and every item required by External Consumer Coverage are also always
+enabled, although non-Core decoder and recipe output names may be changed.
+Other disabled rows remain visible and persisted for review but are omitted
+from generated Rust and generated selected provenance. Output names must be
+valid for their `fn` or `const` form and unique across the layout.
 
 _Avoid_: provenance group, automatic category, transient sort order.
 
 ### Layout Group
 
 One consumer-named ordered section of the Selected Offset Layout. Every planned
-selected-catalog symbol belongs to exactly one Layout Group; the reserved
-`Unassigned` group is the review work queue and blocks generation while nonempty.
+stable selected-catalog identity belongs to exactly one Layout Group; the
+reserved `Unassigned` group is the review work queue and blocks generation
+while nonempty. Disablement does not remove the stable row from this manifest
+layout; it affects only the generated projection.
 
 _Avoid_: category, source group, provenance group.
 
@@ -797,13 +1013,12 @@ production catalog implicitly.
 
 `CHUNK_SIZE` is the number of `FNameEntry` pointer slots per GNames chunk. It
 is neither a byte size nor GObjects geometry, and it is accepted only when the
-current live GNames walk validates the same chunk structure.
+current live GNames Walk validates the same chunk structure.
 
-Within that catalog, `UWORLD` is specifically the module-relative RVA of the
-encrypted GWorld storage. Consumers read the routine pointer stored at
-`module_base + XENUINE_DECRYPT`, read the encrypted GWorld storage, and apply
-that routine to obtain the live `UWorld` pointer. That live pointer is ephemeral
-validation state and is never generated or serialized.
+Within that catalog, `UWORLD` is specifically the GWorld Storage RVA. Consumers
+read the routine pointer stored at `module_base + XENUINE_DECRYPT`, read GWorld
+Storage, and apply that routine to obtain the live UWorld object address. That
+Live Address is ephemeral validation state and is never generated or serialized.
 Core publication requires that traversal to resolve exactly one valid live
 `UWorld`. A complete Runtime Enrichment repeats the storage-to-`UWorld`
 contract as its first typed path before describing inner ownership paths.
@@ -821,9 +1036,26 @@ milestone. Milestone acceptance requires one current live run that publishes
 
 _Avoid_: bootstrap offsets, runtime path, essential offsets.
 
+### SDK Snapshot
+
+The capture-bound structured model of retained Reflected Declarations,
+relationships, provenance, and typed discovery outcomes. It is not a rendered
+header tree or a synonym for a collection of offsets.
+
+_Avoid_: SDK offsets, generated headers, reflection dump.
+
+### SDK Dump
+
+The rendered C++ declaration artifacts produced from an admissible SDK
+Snapshot. It presents reflected types and never reclassifies global locators or
+Native Offsets as Reflected Declarations.
+
+_Avoid_: SDK Snapshot, SDK index, offsets dump.
+
 ### SDK index
 
-The detached, versioned, machine-readable result of a capture. Schema 13 has a
+The detached, versioned, machine-readable representation of an admissible SDK
+Snapshot. Schema 18 has a
 required closed `authority_model`: `current_invocation_semantic` carries the
 existing complete typed discovery-evidence contract, while
 `reviewed_build_pinned` carries a reviewed definition ID/version and the exact
@@ -834,7 +1066,9 @@ indexes retain declarations and relationships but contain no bootstrap/runtime
 A number loaded from an index is not independently authoritative. Semantic
 records must be admissible, internally complete, and bound to the root build
 and capture. Pinned reflected values must resolve uniquely through their exact
-raw selector and retain the root pinned binding and capture ID. Schema-12,
+raw selector and retain the root pinned binding and capture ID. Schema 18 also
+records registry roles and layouts, bounded-probe scope, complete-walk
+accounting, and coordinate kinds explicitly. Schema-17 and earlier,
 missing-authority, unknown-authority, stale-definition, and old-build documents
 cannot be promoted or relabeled; they require recapture.
 
@@ -863,6 +1097,15 @@ Only after the enriched index is verified and written are the module session
 and process/driver attachment dropped. The TUI then edits a Runtime Publication
 Selection over typed outcomes already in that index. Saving or publishing from
 the TUI performs no live reads and cannot attach to a process.
+
+The TUI must make this boundary visible: its header reports TslGame as detached,
+does not claim live-process availability without a probe, and shows the loaded
+capture/build identity. Lowercase `s` saves and uppercase `X` publishes only from
+that detached evidence. In an interactive semantic workflow, uppercase `R` may
+save, close the TUI, run a new complete validated capture, and reopen detached
+review; it never keeps the TUI open across attachment or turns save/publish into
+an implicit live operation. A standalone detached Offset Generator has no
+recapture authority or configuration and must report that `R` is unavailable.
 
 Process attachment, YAML/file parsing, the durable JSON handoff, and final
 artifact writes remain outside both deep modules. This keeps transport and
@@ -1073,7 +1316,7 @@ the module interface.
 Build-pinned tests additionally cover the complete identity conjunction before
 memory reads, bounded locator cardinality/extraction, fixed corruption cases,
 one complete walk per registry, the reviewed V3 address-selected decoder,
-retained-only rendering, transactional publication of the schema-17 index and
+retained-only rendering, transactional publication of the schema-18 index and
 canonical companion set, the absence of semantic and post-SDK work, and
 byte-identical output across Memory Transports. Detached tests bind the sibling
 overlay, derive TUI capabilities from authority, preserve unsupported manifest
@@ -1107,7 +1350,7 @@ Signature Scanning dependencies.
 ### Single-attachment eager capture and detached publication
 
 Tests prove one attachment, one XeDecrypt initialization, one complete GNames
-Walk, one complete GObjects Walk, a durable JSON checkpoint, one GWorld pass,
+Walk, one complete GObjects Walk, a durable JSON checkpoint, one GWorld discovery,
 and one attempt per supported target in dependency order. They prove blocked
 targets perform no reads, detachment precedes TUI selection, reject build or
 capture mismatches, and enforce the complete Rust/provenance symbol bijection

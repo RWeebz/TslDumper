@@ -546,14 +546,16 @@ where
         )
         .context("discover GWorld from decoded pattern and SDK-classified World instances")?;
         tracing::info!(
-            rva = format!("0x{:08X}", discovery.rva),
+            rva = format!("0x{:08X}", discovery.storage_rva.get()),
             world_objects = discovery.world_object_count,
             "Discovered GWorld storage from the SDK GObjects Walk"
         );
         let record = RuntimeDiscoveryRecord {
             id: RuntimeOffsetId::GWorld,
             outcome: DiscoveryOutcome::Unique {
-                value: RuntimeDiscoveryValue::ModuleRva { rva: discovery.rva },
+                value: RuntimeDiscoveryValue::StorageRva {
+                    rva: discovery.storage_rva.get(),
+                },
             },
             build: build.clone(),
             capture_id: capture_id.clone(),
@@ -590,7 +592,7 @@ where
                 edges: vec![RuntimePathEdge {
                     source: RuntimePathRole::Module,
                     destination: RuntimePathRole::World,
-                    location: RuntimePathLocation::ModuleRva(discovery.rva),
+                    location: RuntimePathLocation::StorageRva(discovery.storage_rva.get()),
                     pointer_recipe: RuntimePointerRecipe::CurrentInvocationXe,
                     transition: RuntimeTransitionKind::ModuleStorage,
                 }],
@@ -626,7 +628,7 @@ where
             decrypt,
             &object_snapshot,
             &capture.snapshot,
-            discovered_gworld.world_address,
+            discovered_gworld.world_address.get(),
         );
         log_runtime_discovery(&actor_array.record);
         capture
@@ -640,7 +642,7 @@ where
             decrypt,
             &object_snapshot,
             &capture.snapshot,
-            discovered_gworld.world_address,
+            discovered_gworld.world_address.get(),
         );
         let ownership_records = ownership.records();
         for record in [

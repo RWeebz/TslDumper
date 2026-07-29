@@ -2607,6 +2607,7 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             bootstrap_discoveries,
             runtime_discoveries,
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
@@ -3341,9 +3342,6 @@ mod tests {
         actor.properties.extend([mode, modes, mode_set]);
         snapshot.populate_test_enum_references();
         snapshot.verify().unwrap();
-        let mut previous_schema = snapshot.clone();
-        previous_schema.schema_version = 16;
-        previous_schema.verify().unwrap();
         let mut browser = SdkDeclarationBrowser::new(
             Arc::new(snapshot),
             Arc::new(CanonicalDisplayProjection::raw()),
@@ -3384,25 +3382,6 @@ mod tests {
             assert_eq!(browser.back_navigation(), Some(property.clone()));
             assert_eq!(browser.selected_identity(), Some(&property));
         }
-
-        let property = BrowserIdentity::Property {
-            browsed: owner.clone(),
-            owner,
-            name: "Mode".into(),
-            offset: 0x40,
-            declaration_index: 1,
-        };
-        let mut previous_schema_browser = SdkDeclarationBrowser::new(
-            Arc::new(previous_schema),
-            Arc::new(CanonicalDisplayProjection::raw()),
-        );
-        previous_schema_browser.reveal_identity(&property);
-        previous_schema_browser.select(&property);
-        assert!(matches!(
-            previous_schema_browser.activate_selected(),
-            BrowserActivation::EnumNavigated { ref target, .. }
-                if target.name == "EMode"
-        ));
     }
 
     #[test]

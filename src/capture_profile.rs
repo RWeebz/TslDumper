@@ -542,6 +542,7 @@ mod tests {
             provenance,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: Default::default(),
             bootstrap_discoveries,
             runtime_discoveries,

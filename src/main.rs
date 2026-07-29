@@ -6,6 +6,7 @@ mod decrypt;
 mod driver;
 mod engine;
 mod game_version;
+mod generated_format;
 #[cfg(test)]
 mod gnames_replay;
 mod gworld;
@@ -58,7 +59,7 @@ const TSLGAME_MODULE_NAME: &str = "TslGame.exe";
 #[derive(Parser, Debug)]
 #[command(
     name = "dumper",
-    about = "Current-build TslGame SDK dumper and SDK offset generator",
+    about = "Current-build TslGame SDK dumper and Offset Generator",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -79,7 +80,7 @@ enum Commands {
     /// Initialize or inspect the closed Pattern Catalog input
     #[command(name = "pattern-catalog")]
     PatternCatalog(PatternCatalogArgs),
-    /// Browse schema-17 semantic or pinned SDK indexes and curate allowed offsets
+    /// Browse schema-18 semantic or pinned SDK indexes and curate allowed offsets
     #[command(name = "offset-generator")]
     OffsetGenerator(OffsetGeneratorArgs),
     /// Query and traverse an SDK index noninteractively with stable JSON output
@@ -210,7 +211,7 @@ struct PatternCatalogInitArgs {
 
 #[derive(Args, Debug, Clone)]
 struct OffsetGeneratorArgs {
-    /// Existing schema-17 SDK index (pinned indexes require a sibling canonical overlay)
+    /// Existing schema-18 SDK index (pinned indexes require a sibling canonical overlay)
     #[arg(long, default_value = "output/sdk-index.json")]
     index: PathBuf,
     /// Rolling offset selection manifest
@@ -587,51 +588,62 @@ fn run_selected_semantic_workflow(
             .unwrap_or_else(|| Path::new(DEFAULT_SELECTIONS)),
     )?;
     let manifest_existed = selections_path.is_file();
-    let capture = capture_and_emit_with_decision(
-        &args.capture,
-        pattern_catalog,
-        output,
-        &index_path,
-        CaptureTarget::UnrealWindow,
-        CapturePublication::Direct,
-        capture_profile::CaptureRequest::eager_runtime(),
-        |snapshot| {
-            if !interactive_terminal() {
-                if !manifest_existed {
-                    anyhow::bail!(
-                        "Runtime Publication Selection requires a terminal or an existing schema-10 manifest; the enriched SDK index was preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
-                        pattern_catalog.display(),
-                        selections_path.display(),
-                        output.display()
-                    );
+    let capture = capture_until_review_complete(|recapture_attempt| {
+        tracing::info!(
+            stage = "Locating TslGame",
+            recapture_attempt,
+            "Starting live capture before detached publication review"
+        );
+        capture_and_emit_with_decision(
+            &args.capture,
+            pattern_catalog,
+            output,
+            &index_path,
+            CaptureTarget::UnrealWindow,
+            CapturePublication::Direct,
+            capture_profile::CaptureRequest::eager_runtime(),
+            |snapshot| {
+                if !interactive_terminal() {
+                    if !manifest_existed {
+                        anyhow::bail!(
+                            "Runtime Publication Selection requires a terminal or an existing schema-11 manifest; the enriched SDK index was preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
+                            pattern_catalog.display(),
+                            selections_path.display(),
+                            output.display()
+                        );
+                    }
+                    let manifest = offset_generator::load_or_new_manifest(&selections_path)
+                        .context(
+                            "load the reviewed Runtime Publication Selection manifest after preserving SDK outputs",
+                        )?;
+                    return Ok(DetachedRuntimeDecision::Publish(
+                        manifest.runtime_request()?,
+                    ));
                 }
-                let manifest = offset_generator::load_or_new_manifest(&selections_path).context(
-                    "load the reviewed Runtime Publication Selection manifest after preserving SDK outputs",
-                )?;
-                return Ok(DetachedRuntimeDecision::Publish(
-                    manifest.runtime_request()?,
-                ));
-            }
-            let review = offset_generator::load_or_new_manifest_for_review(&selections_path)
-                .context(
-                    "load the Runtime Publication Selection manifest for detached interactive layout review",
-                )?;
-            match tui::run_runtime_selection(
-                snapshot.clone(),
-                review.manifest,
-                selections_path.clone(),
-                review.migrated_from_schema,
-            )? {
-                tui::RuntimeSelectionAction::SaveOnly(request) => {
-                    Ok(DetachedRuntimeDecision::SaveOnly(request))
+                let review = offset_generator::load_or_new_manifest_for_review(&selections_path)
+                    .context(
+                        "load the Runtime Publication Selection manifest for detached interactive layout review",
+                    )?;
+                match tui::run_runtime_selection(
+                    snapshot.clone(),
+                    review.manifest,
+                    selections_path.clone(),
+                    review.migrated_from_schema,
+                )? {
+                    tui::RuntimeSelectionAction::SaveOnly(request) => {
+                        Ok(DetachedRuntimeDecision::SaveOnly(request))
+                    }
+                    tui::RuntimeSelectionAction::SaveAndPublish(request) => {
+                        Ok(DetachedRuntimeDecision::Publish(request))
+                    }
+                    tui::RuntimeSelectionAction::Recapture => {
+                        Ok(DetachedRuntimeDecision::Recapture)
+                    }
                 }
-                tui::RuntimeSelectionAction::SaveAndPublish(request) => {
-                    Ok(DetachedRuntimeDecision::Publish(request))
-                }
-            }
-        },
-        true,
-    )?;
+            },
+            true,
+        )
+    })?;
     if !capture.continued_after_selection {
         tracing::info!(
             index = %index_path.display(),
@@ -656,6 +668,24 @@ fn run_selected_semantic_workflow(
         "Published the combined Core, Core-supporting, and caller-selected Offset Catalog"
     );
     Ok(())
+}
+
+fn capture_until_review_complete(
+    mut capture: impl FnMut(u32) -> anyhow::Result<CaptureAndEmitResult>,
+) -> anyhow::Result<CaptureAndEmitResult> {
+    let mut recapture_attempt = 0_u32;
+    loop {
+        let result = capture(recapture_attempt)?;
+        if !result.recapture_requested {
+            return Ok(result);
+        }
+        recapture_attempt = recapture_attempt.saturating_add(1);
+        tracing::info!(
+            stage = "Detached",
+            recapture_attempt,
+            "Recapture requested; reopening publication review after a fresh capture"
+        );
+    }
 }
 
 fn validate_semantic_target_module(process: &str) -> anyhow::Result<()> {
@@ -846,6 +876,7 @@ fn capture_and_emit(
 enum DetachedRuntimeDecision {
     SaveOnly(crate::runtime_selection::RuntimeDiscoveryRequest),
     Publish(crate::runtime_selection::RuntimeDiscoveryRequest),
+    Recapture,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,12 +932,23 @@ where
     let validated_window_target = match target {
         CaptureTarget::ProcessName => None,
         CaptureTarget::UnrealWindow => {
+            tracing::info!(
+                stage = "Locating TslGame",
+                "Resolving the UnrealWindow target"
+            );
             Some(select_validated_unreal_target(&LiveUnrealTargetAdapter {
                 args,
                 tuning,
             })?)
         }
     };
+    if let Some(target) = &validated_window_target {
+        tracing::info!(
+            stage = "Attached and validating build",
+            pid = target.attached.pid,
+            "TslGame attachment and module identity validation succeeded"
+        );
+    }
     let sdk_phase = (|| -> anyhow::Result<_> {
         let (attached, captured_module) = match validated_window_target {
             Some(target) => (target.attached, target.module),
@@ -923,6 +965,11 @@ where
             }
         };
         let module_base = attached.module_base;
+        tracing::info!(
+            stage = "Capturing",
+            pid = attached.pid,
+            "Capturing SDK and eager runtime evidence"
+        );
         let game_version = game_version::detect_from_memory(&attached.memory, module_base)
             .context("detect live TslGame version metadata")?;
         let result = live_capture::LiveCapture::new(
@@ -1027,11 +1074,17 @@ where
         },
         |runtime_capture| decide(&runtime_capture.snapshot),
     )?;
-    let (publication_selection, continue_publication) = match decision {
-        DetachedRuntimeDecision::SaveOnly(selection) => (selection, false),
-        DetachedRuntimeDecision::Publish(selection) => (selection, true),
+    let (continue_publication, recapture_requested) = match decision {
+        DetachedRuntimeDecision::SaveOnly(selection) => {
+            selection.validate()?;
+            (false, false)
+        }
+        DetachedRuntimeDecision::Publish(selection) => {
+            selection.validate()?;
+            (true, false)
+        }
+        DetachedRuntimeDecision::Recapture => (false, true),
     };
-    publication_selection.validate()?;
     let runtime_snapshot = &runtime_capture.snapshot;
     tracing::info!(
         gnames_chunk_size = format!("0x{:X}", summary.configured_gnames_chunk_size),
@@ -1067,6 +1120,7 @@ where
         snapshot: runtime_capture.snapshot,
         debug_candidates: runtime_capture.debug_candidates,
         continued_after_selection: continue_publication,
+        recapture_requested,
     })
 }
 
@@ -1075,6 +1129,7 @@ struct CaptureAndEmitResult {
     snapshot: SdkSnapshot,
     debug_candidates: Vec<crate::sdk_snapshot::DiscoveryDebugCandidate>,
     continued_after_selection: bool,
+    recapture_requested: bool,
 }
 
 /// Highest-level acceptance seam for the safety-critical handoff: eager work
@@ -1375,6 +1430,25 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
+    fn detached_recapture_repeats_full_capture_until_review_completes() {
+        let attempts = RefCell::new(Vec::new());
+
+        let result = capture_until_review_complete(|attempt| {
+            attempts.borrow_mut().push(attempt);
+            Ok(CaptureAndEmitResult {
+                snapshot: SdkSnapshot::default(),
+                debug_candidates: Vec::new(),
+                continued_after_selection: false,
+                recapture_requested: attempt < 2,
+            })
+        })
+        .unwrap();
+
+        assert_eq!(*attempts.borrow(), [0, 1, 2]);
+        assert!(!result.recapture_requested);
+    }
+
+    #[test]
     fn eager_coordinator_fake_proves_single_attachment_counts_order_and_detached_selection() {
         struct AttachmentProbe(Rc<RefCell<Vec<String>>>);
         impl Drop for AttachmentProbe {
@@ -1468,7 +1542,10 @@ mod tests {
 
     #[test]
     fn help_exposes_product_and_research_commands() {
-        let command = Cli::command();
+        let mut command = Cli::command();
+        let help = command.render_long_help().to_string();
+        assert!(help.contains("Offset Generator"));
+        assert!(!help.to_ascii_lowercase().contains("sdk offset"));
         let names = command
             .get_subcommands()
             .map(|command| command.get_name())
@@ -1551,13 +1628,13 @@ mod tests {
     }
 
     #[test]
-    fn offset_generator_help_explains_schema_seventeen_pinned_companion_and_authority_gate() {
+    fn offset_generator_help_explains_schema_eighteen_pinned_companion_and_authority_gate() {
         let mut command = Cli::command();
         let offset_generator = command
             .find_subcommand_mut("offset-generator")
             .expect("offset-generator command");
         let help = offset_generator.render_long_help().to_string();
-        assert!(help.contains("schema-17 semantic or pinned SDK indexes"));
+        assert!(help.contains("schema-18 semantic or pinned SDK indexes"));
         assert!(help.contains("pinned indexes require a sibling canonical overlay"));
         assert!(help.contains("selectors supported by the index authority"));
     }

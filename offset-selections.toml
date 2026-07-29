@@ -1,4 +1,4 @@
-schema_version = 10
+schema_version = 11
 profile = "first_milestone"
 runtime_targets = [
     "local_pawn",
@@ -481,6 +481,330 @@ owner_kind = "class"
 owner = "*2a398b1137"
 property = "GravityScale"
 
+[[reflection]]
+name = "TIME_TILL_EXPLOSION"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "TslGame"
+owner_kind = "class"
+owner = "TslProjectile"
+property = "TimeTillExplosion"
+
+[[reflection]]
+name = "TRAINING_MAP_GRID"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "TslGameMode"
+owner_kind = "class"
+owner = "TslTrainingWorldMapWidget"
+property = "TrainingMapGrid"
+
+[[reflection]]
+name = "B_ALWAYS_CREATE_PHYSICS_STATE"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "PrimitiveComponent"
+property = "bAlwaysCreatePhysicsState"
+
+[[reflection]]
+name = "CURRENT_LEVEL_REFLECTION"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "World"
+property = "CurrentLevel"
+
+[[reflection]]
+name = "MAYBE_GAME_INSTANCE"
+
+[reflection.selector]
+kind = "exact_path"
+
+[[reflection.selector.path]]
+package = "Engine"
+owner_kind = "class"
+owner = "GameEngine"
+property = "GameInstance"
+
+[[reflection]]
+name = "VIEW_TARGET"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "PlayerCameraManager", property = "ViewTarget" }] }
+
+[[reflection]]
+name = "MY_HUD"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "PlayerController", property = "*0f74b1fc26" }] }
+
+[[reflection]]
+name = "BLOCK_INPUT_WIDGET_LIST"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslBaseHUD", property = "*be188b75ad" }] }
+
+[[reflection]]
+name = "B_SHOW_MOUSE_CURSOR"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "PlayerController", property = "bShowMouseCursor" }] }
+
+[[reflection]]
+name = "CHARACTER_STATE"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslCharacter", property = "*c103141706" }] }
+
+[[reflection]]
+name = "LAYOUT_DATA"
+selector = { kind = "exact_path", path = [{ package = "UMG", owner_kind = "class", owner = "CanvasPanelSlot", property = "LayoutData" }] }
+
+[[reflection]]
+name = "OFFSETS"
+selector = { kind = "exact_path", path = [{ package = "UMG", owner_kind = "struct", owner = "AnchorData", property = "Offsets" }] }
+
+[[reflection]]
+name = "ALIGNMENT"
+selector = { kind = "exact_path", path = [{ package = "UMG", owner_kind = "struct", owner = "AnchorData", property = "Alignment" }] }
+
+[[reflection]]
+name = "VISIBILITY"
+selector = { kind = "exact_path", path = [{ package = "UMG", owner_kind = "class", owner = "Widget", property = "Visibility" }] }
+
+[[reflection]]
+name = "SLOT"
+selector = { kind = "exact_path", path = [{ package = "UMG", owner_kind = "class", owner = "Widget", property = "Slot" }] }
+
+[[reflection]]
+name = "FEATURE_REP_OBJECT"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslGameStateBase", property = "*0bc20dff3e" }] }
+
+[[reflection]]
+name = "SAFETY_ZONE_POSITION"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*167a19cac0", property = "SafetyZonePosition" }] }
+
+[[reflection]]
+name = "SAFETY_ZONE_RADIUS"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*167a19cac0", property = "SafetyZoneRadius" }] }
+
+[[reflection]]
+name = "BLUE_ZONE_RADIUS"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*167a19cac0", property = "BluezoneRadius" }] }
+
+[[reflection]]
+name = "BLUE_ZONE_POSITION"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*167a19cac0", property = "*9a2f74c503" }] }
+
+[[reflection]]
+name = "NUM_ALIVE_TEAMS"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslGameStateBase", property = "NumAliveTeams" }] }
+
+[[reflection]]
+name = "SQUAD_MEMBER_INDEX"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslPlayerStateBase", property = "SquadMemberIndex" }] }
+
+[[reflection]]
+name = "DAMAGE_DEALT_ON_ENEMY"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslPlayerStateBase", property = "DamageDealtOnEnemy" }] }
+
+[[reflection]]
+name = "PING"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "PlayerState", property = "Ping" }] }
+
+[[reflection]]
+name = "MATCH_ID"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslGameStateBase", property = "MatchId" }] }
+
+[[reflection]]
+name = "CUSTOM_TIME_DILATION"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "Actor", property = "CustomTimeDilation" }] }
+
+[[reflection]]
+name = "PARTNER_LEVEL"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslPlayerStateBase", property = "PartnerLevel" }] }
+
+[[reflection]]
+name = "CHARACTER_CLAN_INFO"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslPlayerStateBase", property = "ClanInfo" }] }
+
+[[reflection]]
+name = "PLAYER_INPUT"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "PlayerController", property = "PlayerInput" }] }
+
+[[reflection]]
+name = "STATIC_MESH"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "StaticMeshComponent", property = "StaticMesh" }] }
+
+[[reflection]]
+name = "VEHICLE_MOVEMENT"
+selector = { kind = "exact_path", path = [{ package = "PhysXVehicles", owner_kind = "class", owner = "WheeledVehicle", property = "VehicleMovement" }] }
+
+[[reflection]]
+name = "WHEELS"
+selector = { kind = "exact_path", path = [{ package = "PhysXVehicles", owner_kind = "class", owner = "WheeledVehicleMovementComponent", property = "Wheels" }] }
+
+[[reflection]]
+name = "WHEEL_LOCATION"
+selector = { kind = "exact_path", path = [{ package = "PhysXVehicles", owner_kind = "class", owner = "VehicleWheel", property = "Location" }] }
+
+[[reflection]]
+name = "ITEM_PACKAGE_ITEMS"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "ItemPackage", property = "Items" }] }
+
+[[reflection]]
+name = "ATTACHED_ITEMS"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslWeapon", property = "AttachedItems" }] }
+
+[[reflection]]
+name = "PRE_EVAL_PAWN_STATE"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "PreEvalPawnState" }] }
+
+[[reflection]]
+name = "B_IS_PARACHUTING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsParachuting_CP" }] }
+
+[[reflection]]
+name = "B_IS_FREEFALLING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsFreefalling_CP" }] }
+
+[[reflection]]
+name = "B_EMERGENCY_PICKUP_FLYING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bEmergencyPickup_Flying_CP" }] }
+
+[[reflection]]
+name = "B_IS_REVIVING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsReviving_CP" }] }
+
+[[reflection]]
+name = "B_IS_SWIMMING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsSwimming_CP" }] }
+
+[[reflection]]
+name = "B_IS_DBNO_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsDBNO_CP" }] }
+
+[[reflection]]
+name = "B_IS_SCOPING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsScoping_CP" }] }
+
+[[reflection]]
+name = "B_IS_PREPARING_THROW_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstanceBase", property = "bIsPreparingThrow_CP" }] }
+
+[[reflection]]
+name = "B_IS_THROWING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsThrowing_CP" }] }
+
+[[reflection]]
+name = "B_IS_FLASHED_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsFlashed_CP" }] }
+
+[[reflection]]
+name = "B_IS_RELOADING_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "bIsReloading_CP" }] }
+
+[[reflection]]
+name = "CONTROL_ROTATION_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "ControlRotation_CP" }] }
+
+[[reflection]]
+name = "LEAN_LEFT_ALPHA_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "LeanLeftAlpha_CP" }] }
+
+[[reflection]]
+name = "LEAN_RIGHT_ALPHA_CP"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslAnimInstance", property = "LeanRightAlpha_CP" }] }
+
+[[reflection]]
+name = "STATIC_SOCKETS"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "StaticMesh", property = "Sockets" }] }
+
+[[reflection]]
+name = "STATIC_SOCKET_NAME"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "*6660b2737c", property = "SocketName" }] }
+
+[[reflection]]
+name = "STATIC_RELATIVE_SCALE"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "*6660b2737c", property = "RelativeScale" }] }
+
+[[reflection]]
+name = "STATIC_RELATIVE_LOCATION"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "*6660b2737c", property = "RelativeLocation" }] }
+
+[[reflection]]
+name = "STATIC_RELATIVE_ROTATION"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "*6660b2737c", property = "RelativeRotation" }] }
+
+[[reflection]]
+name = "INPUT_YAW_SCALE"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "PlayerController", property = "InputYawScale" }] }
+
+[[reflection]]
+name = "AIM_OFFSETS"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslCharacter", property = "AimOffsets" }] }
+
+[[reflection]]
+name = "MAP_GRID_MAP"
+selector = { kind = "exact_path", path = [{ package = "TslGameUI", owner_kind = "class", owner = "TslNewWorldMapWidget", property = "MapGrid" }] }
+
+[[reflection]]
+name = "INVENTORY_FACADE"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslCharacter", property = "InventoryFacade" }] }
+
+[[reflection]]
+name = "INVENTORY_ITEMS"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "Inventory", property = "Items" }] }
+
+[[reflection]]
+name = "EQUIPMENT"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "InventoryFacade", property = "Equipment" }] }
+
+[[reflection]]
+name = "ITEMS_ARRAY"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "Equipment", property = "Items" }] }
+
+[[reflection]]
+name = "DURABILITY"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*a811edd5e5", property = "Durability" }] }
+
+[[reflection]]
+name = "DURABILITY_MAX"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*a811edd5e5", property = "*696aefdb99" }] }
+
+[[reflection]]
+name = "VEHICLE_COMMON_COMPONENT"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslWheeledVehicle", property = "VehicleCommonComponent" }] }
+
+[[reflection]]
+name = "FLOATING_VEHICLE_COMMON_COMPONENT"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "TslFloatingVehicle", property = "VehicleCommonComponent" }] }
+
+[[reflection]]
+name = "VEHICLE_FUEL"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*290c5eaf14", property = "Fuel" }] }
+
+[[reflection]]
+name = "VEHICLE_FUEL_MAX"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*290c5eaf14", property = "*f41eb8cfe2" }] }
+
+[[reflection]]
+name = "VEHICLE_HEALTH"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*290c5eaf14", property = "Health" }] }
+
+[[reflection]]
+name = "VEHICLE_HEALTH_MAX"
+selector = { kind = "exact_path", path = [{ package = "TslGame", owner_kind = "class", owner = "*290c5eaf14", property = "*cd668b419f" }] }
+
+[[reflection]]
+name = "GLOBAL_ANIM_RATE_SCALE"
+selector = { kind = "exact_path", path = [{ package = "Engine", owner_kind = "class", owner = "SkeletalMeshComponent", property = "GlobalAnimRateScale" }] }
+
 [compatibility]
 local_player_alias = false
 
@@ -784,11 +1108,19 @@ name = "World"
 items = [
     "GAME_INSTANCE",
     "CURRENT_LEVEL",
+    "CURRENT_LEVEL_REFLECTION",
     "LOCAL_PLAYERS",
     "ACTOR_CONTAINER",
     "ACTORS_ARRAY",
     "ACTOR_LIST_RECIPE",
     "GAMESTATE_PLAYER_ARRAY",
+    "FEATURE_REP_OBJECT",
+    "SAFETY_ZONE_POSITION",
+    "SAFETY_ZONE_RADIUS",
+    "BLUE_ZONE_POSITION",
+    "BLUE_ZONE_RADIUS",
+    "NUM_ALIVE_TEAMS",
+    "MATCH_ID",
 ]
 
 [[layout.groups]]
@@ -809,6 +1141,15 @@ items = [
     "GENDER",
     "SPECTATED_COUNT",
     "DBNO_HEALTH",
+    "B_SHOW_MOUSE_CURSOR",
+    "CHARACTER_STATE",
+    "SQUAD_MEMBER_INDEX",
+    "DAMAGE_DEALT_ON_ENEMY",
+    "PING",
+    "PARTNER_LEVEL",
+    "CHARACTER_CLAN_INFO",
+    "PLAYER_INPUT",
+    "INPUT_YAW_SCALE",
 ]
 
 [[layout.groups]]
@@ -819,6 +1160,7 @@ items = [
     "CAMERA_CACHE_FOV",
     "CAMERA_CACHE_LOCATION",
     "CAMERA_CACHE_ROTATION",
+    "VIEW_TARGET",
 ]
 
 [[layout.groups]]
@@ -833,6 +1175,7 @@ items = [
     "MESH",
     "ANIM_SCRIPT_INSTANCE",
     "CHARACTER_MOVEMENT",
+    "CUSTOM_TIME_DILATION",
 ]
 
 [[layout.groups]]
@@ -850,6 +1193,8 @@ items = [
     "FIRING_ATTACH_POINT",
     "SCOPING_ATTACH_POINT",
     "WEAPON_CONFIG_WEAPON_CLASS",
+    "ITEM_PACKAGE_ITEMS",
+    "ATTACHED_ITEMS",
 ]
 
 [[layout.groups]]
@@ -859,13 +1204,92 @@ items = [
     "LAST_VEHICLE_PAWN",
     "SEAT_INDEX",
     "REPLICATED_MOVEMENT",
+    "VEHICLE_MOVEMENT",
+    "WHEELS",
+    "WHEEL_LOCATION",
+    "VEHICLE_COMMON_COMPONENT",
+    "FLOATING_VEHICLE_COMMON_COMPONENT",
+    "VEHICLE_FUEL",
+    "VEHICLE_FUEL_MAX",
+    "VEHICLE_HEALTH",
+    "VEHICLE_HEALTH_MAX",
 ]
+
+[[layout.groups]]
+name = "Animation"
+items = [
+    "PRE_EVAL_PAWN_STATE",
+    "B_IS_PARACHUTING_CP",
+    "B_IS_FREEFALLING_CP",
+    "B_EMERGENCY_PICKUP_FLYING_CP",
+    "B_IS_REVIVING_CP",
+    "B_IS_SWIMMING_CP",
+    "B_IS_DBNO_CP",
+    "B_IS_SCOPING_CP",
+    "B_IS_PREPARING_THROW_CP",
+    "B_IS_THROWING_CP",
+    "B_IS_FLASHED_CP",
+    "B_IS_RELOADING_CP",
+    "CONTROL_ROTATION_CP",
+    "LEAN_LEFT_ALPHA_CP",
+    "LEAN_RIGHT_ALPHA_CP",
+    "AIM_OFFSETS",
+    "GLOBAL_ANIM_RATE_SCALE",
+]
+
+[[layout.groups]]
+name = "UI & HUD"
+items = [
+    "MY_HUD",
+    "BLOCK_INPUT_WIDGET_LIST",
+    "LAYOUT_DATA",
+    "OFFSETS",
+    "ALIGNMENT",
+    "VISIBILITY",
+    "SLOT",
+    "MAP_GRID_MAP",
+]
+
+[[layout.groups]]
+name = "Static Mesh & Sockets"
+items = [
+    "STATIC_MESH",
+    "STATIC_SOCKETS",
+    "STATIC_SOCKET_NAME",
+    "STATIC_RELATIVE_SCALE",
+    "STATIC_RELATIVE_LOCATION",
+    "STATIC_RELATIVE_ROTATION",
+]
+
+[[layout.groups]]
+name = "Inventory"
+items = [
+    "INVENTORY_FACADE",
+    "INVENTORY_ITEMS",
+    "EQUIPMENT",
+    "ITEMS_ARRAY",
+    "DURABILITY",
+    "DURABILITY_MAX",
+]
+
+[[layout.groups]]
+name = "Physics"
+items = ["B_ALWAYS_CREATE_PHYSICS_STATE"]
+
+[[layout.groups]]
+name = "Projectile Warnings"
+items = ["TIME_TILL_EXPLOSION"]
+
+[[layout.groups]]
+name = "Training"
+items = ["TRAINING_MAP_GRID"]
 
 [[layout.groups]]
 name = "Suspicious"
 items = [
     "GRAVITY_SCALE",
     "TRAJECTORY_GRAVITY_Z",
+    "MAYBE_GAME_INSTANCE",
 ]
 
 [[layout.groups]]

@@ -12,14 +12,34 @@ tool result, scan order, or uniqueness into production authority.
 
 1. Read the workspace `AGENTS.md`, `docs/CONTEXT.md`, and
    `docs/adr/0010-pattern-assisted-bootstrap-discovery.md` completely.
-2. Run `graphify reflect --if-stale`, then query the failing family and its
-   decoder before browsing raw source. Use `graphify path` or `graphify explain`
-   when relationships remain unclear.
+2. Run `graphify query "<failing family, decoder, and error>"` before browsing
+   raw source. Use `graphify path` or `graphify explain` when relationships
+   remain unclear.
 3. Read [references/family-checklist.md](references/family-checklist.md), then
    read every research document it marks for the selected family.
 4. Inspect the current catalog entry, closed decoder kind, semantic validator,
    and highest existing replay seam. Do not create a parallel resolver when the
    existing decoder or validator already owns the behavior.
+5. When this is part of a whole-build refresh, read the parent
+   [MCP walkthrough](../refresh-tslgame-version/references/mcp-build-refresh-walkthrough.md)
+   and [capture-runner reference](../refresh-tslgame-version/references/capture-runner.md).
+   Reuse its locked static/live image identity, capability map, session paths,
+   and evidence note.
+
+## Open one research session
+
+1. Before editing YAML or source, call Ghidra MCP and read-only Cheat Engine MCP
+   to identify the matching static program and live module. If either adapter is
+   unavailable, stop with `blocked`; never substitute an old RVA or a guessed
+   member offset.
+2. Resolve Ghidra's dynamic read/search/instruction/decompiler/reference tools
+   once and record them. Reuse the capability map for all families in the same
+   build.
+3. Create the family evidence row before scanning. Update it after every raw
+   match set, decoder result, live rejection, or accepted identity so a retry can
+   resume from the last proven boundary.
+4. Batch independent Ghidra searches and Cheat Engine AOB scans when supported,
+   but preserve separate match/decoder accounting per catalog entry.
 
 ## Reproduce and bound the failure
 
@@ -31,6 +51,9 @@ tool result, scan order, or uniqueness into production authority.
    results. Never put them in the catalog or use them to choose a match.
 4. Keep Cheat Engine operations read-only. Do not patch, inject, allocate, or
    alter the attached process while researching a locator.
+5. Preserve the exact baseline capture state/log when the family failure was
+   observed. Do not rerun a completed baseline merely to recover output that is
+   already recorded.
 
 ## Collect independent static and live evidence
 
@@ -56,6 +79,9 @@ tool result, scan order, or uniqueness into production authority.
    relationships from the checklist.
 3. Canonicalize only proven aliases that resolve to the same semantic identity.
    Retain raw sites, decoded targets, and alias counts as evidence.
+   Treat operand/read width as identity: a qword read that happens to share a
+   dword candidate may only include padding. Never prefer the wider candidate
+   without instruction-derived width evidence.
 4. Require exactly one live-semantically viable identity. A unique AOB match is
    useful enumeration evidence but is never sufficient acceptance authority.
 5. Fail closed on zero viable identities, multiple distinct identities,
@@ -75,19 +101,31 @@ Only after semantic closure:
 3. Add or update a catalog contract fixture and a replay-backed test at the
    `ValidatedPatternCatalog -> LiveCapture/CaptureResult` boundary. Include a
    negative case proving distinct viable identities remain ambiguous.
+   For a GNames count-width change, also poison the bytes adjacent to each valid
+   32-bit count so the replay rejects accidental qword reads.
 4. Preserve the target's existing production mechanism. For XeDecrypt, use the
    bounded patched executable-copy path in the existing decrypt module.
+5. If several entries changed for one family, promote them together only when
+   the decoder and exactly-one semantic result close over their combined alias
+   set. Otherwise keep successful and blocked entries explicitly separate.
+
+For a whole-build refresh, rerun semantic capture through
+`.agents/skills/refresh-tslgame-version/scripts/run_refresh_capture.ps1 -Mode semantic`.
+Generated offsets belong to that semantic route. Never add semantic or
+post-SDK flags to the default pinned route.
 
 ## Verify the repository state
 
-1. Run `cargo fmt -- --check`.
+1. Run `cargo fmt --all -- --check`.
 2. Run the focused catalog, decoder, and `LiveCapture` replay tests.
-3. Run the full test suite when focused tests pass.
+3. Run `cargo test --all-targets` when focused tests pass.
 4. When an attached process and static program are available, rescan the exact
    catalog string in Cheat Engine and Ghidra and perform the family-specific
    read-only smoke check.
-5. Run `graphify update .` after code or documentation changes.
-6. Report the catalog change, semantic evidence, rejected candidates, test
+5. Remove `TEMP_REFRESH`, debug-print, and manual live-research probes before
+   final verification.
+6. Run `graphify update .` after code or documentation changes.
+7. Report the catalog change, semantic evidence, rejected candidates, test
    results, and any verification that could not be performed.
 
 ## XeDecrypt worked example
@@ -109,4 +147,3 @@ demonstrates the required distinction:
 
 Apply the same evidence discipline to other target families, but use their own
 decoder and semantic closure checks from the family checklist.
-

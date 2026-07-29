@@ -12,6 +12,8 @@ ADRs as normative when a path or category changes.
 | Semantic Pattern Catalog | `pattern-catalog.yaml`, `src/pattern_catalog.rs` | AOBs enumerate typed candidates; closed decoders and live semantics establish authority. |
 | Live capture orchestration | `src/live_capture.rs` | Catalog-only bootstrap entry points, retained walks, transactional publication. |
 | Runtime publication | `src/runtime_publication.rs` | Evidence completeness, provenance, and no partial publication. |
+| Refresh capture handoff | `.agents/skills/refresh-tslgame-version/scripts/run_refresh_capture.ps1` | Keeps pinned/semantic CLI contracts separate, records elevation state, and validates route-specific artifacts. |
+| Surface inventory/diff | `.agents/skills/refresh-tslgame-version/scripts/snapshot_version_surfaces.py`, `compare_version_surfaces.py` | Deterministic before/after accounting for version-sensitive changes. |
 
 ## Pattern families
 
@@ -76,3 +78,10 @@ Compare rather than blindly synchronize:
 Known RVAs, old offsets, generated dumps, and historical fixtures may validate a
 new result after independent discovery. They must never generate, rank, or break
 a tie between production candidates.
+
+## Route-specific artifact expectations
+
+The semantic route owns generated offsets and runtime discovery evidence. The
+default pinned route owns reviewed exact-build SDK publication and intentionally
+does not generate offsets. Compare only their shared SDK/build surfaces; do not
+treat route-specific artifact differences as drift.

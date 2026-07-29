@@ -73,6 +73,7 @@ enum SaveAction {
     Generate,
     Stop,
     Publish,
+    Recapture,
 }
 
 impl SaveAction {
@@ -81,13 +82,23 @@ impl SaveAction {
             Self::Only | Self::Stop => "Save",
             Self::Generate => "Save and generate",
             Self::Publish => "Save and publish",
+            Self::Recapture => "Save and recapture",
         }
     }
 
     fn total_steps(self) -> usize {
         match self {
             Self::Generate => 2,
-            Self::Only | Self::Stop | Self::Publish => 1,
+            Self::Only | Self::Stop | Self::Publish | Self::Recapture => 1,
+        }
+    }
+
+    fn attachment_note(self) -> &'static str {
+        match self {
+            Self::Recapture => "TUI closes before locating and attaching to TslGame.",
+            Self::Only | Self::Generate | Self::Stop | Self::Publish => {
+                "TslGame stays detached; captured evidence only."
+            }
         }
     }
 }
@@ -117,6 +128,7 @@ impl SaveProgress {
 enum AliasAction {
     Add(Vec<SdkSelector>),
     Rename(usize),
+    RenameOutput(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +453,7 @@ pub struct TuiState {
 pub enum RuntimeSelectionAction {
     SaveOnly(RuntimeDiscoveryRequest),
     SaveAndPublish(RuntimeDiscoveryRequest),
+    Recapture,
 }
 
 impl TuiState {
@@ -739,6 +752,50 @@ impl TuiState {
         Ok(())
     }
 
+    fn rename_output(&mut self, item: &str, output_name: String) -> anyhow::Result<()> {
+        if self
+            .manifest
+            .layout
+            .set_output_name(item, output_name.clone())?
+        {
+            self.dirty = true;
+            self.message = format!("{item} will be emitted as {output_name}");
+        }
+        Ok(())
+    }
+
+    fn toggle_selected_output(&mut self) -> anyhow::Result<()> {
+        let LayoutRow::Item { name, .. } = self
+            .selected_layout_row()
+            .context("no output-layout item is selected")?
+        else {
+            anyhow::bail!("select an output-layout item to enable or disable it");
+        };
+        let enabled = !self.manifest.layout.is_enabled(&name);
+        let required = self.manifest.required_output_symbols()?;
+        if !enabled && required.contains(&name) {
+            anyhow::bail!(
+                "x unavailable: {name} is a required publication item and must remain enabled"
+            );
+        }
+        if self
+            .manifest
+            .layout
+            .set_enabled(&name, enabled, &required)?
+        {
+            self.dirty = true;
+            self.message = format!(
+                "{name} {} generated output",
+                if enabled {
+                    "enabled for"
+                } else {
+                    "disabled from"
+                }
+            );
+        }
+        Ok(())
+    }
+
     fn validate_unique_alias(&self, alias: &str, except: Option<usize>) -> anyhow::Result<()> {
         validate_alias(alias)?;
         if self
@@ -754,13 +811,16 @@ impl TuiState {
     }
 
     fn alias_validation_error(&self, alias: &str, action: &AliasAction) -> Option<String> {
-        let except = match action {
-            AliasAction::Add(_) => None,
-            AliasAction::Rename(index) => Some(*index),
-        };
-        self.validate_unique_alias(alias, except)
-            .err()
-            .map(|error| error.to_string())
+        match action {
+            AliasAction::Add(_) => self.validate_unique_alias(alias, None),
+            AliasAction::Rename(index) => self.validate_unique_alias(alias, Some(*index)),
+            AliasAction::RenameOutput(item) => {
+                let mut layout = self.manifest.layout.clone();
+                layout.set_output_name(item, alias.to_owned()).map(|_| ())
+            }
+        }
+        .err()
+        .map(|error| error.to_string())
     }
 
     fn begin_alias_editor(&mut self, buffer: String, action: AliasAction) {
@@ -1150,6 +1210,11 @@ impl TuiState {
                 self.exit_action = Some(RuntimeSelectionAction::SaveAndPublish(request));
                 self.should_quit = true;
             }
+            SaveAction::Recapture => {
+                self.dirty = false;
+                self.exit_action = Some(RuntimeSelectionAction::Recapture);
+                self.should_quit = true;
+            }
         }
         Ok(())
     }
@@ -1474,6 +1539,12 @@ impl TuiState {
             .reflection
             .iter()
             .position(|entry| entry.name == name)
+    }
+
+    fn layout_item_required(&self, name: &str) -> bool {
+        self.manifest
+            .required_output_symbols()
+            .is_ok_and(|required| required.contains(name))
     }
 
     fn selected_target(&self) -> Option<RuntimeDiscoveryTargetId> {
@@ -2127,7 +2198,7 @@ impl TuiState {
         match &row.node {
             BrowserNode::Package(package) => vec![
                 format!("Package: {package}"),
-                "Source: detached SDK snapshot package hierarchy".into(),
+                "Source: detached SDK Snapshot package hierarchy".into(),
                 "Enter toggles this package.".into(),
             ],
             BrowserNode::PackagePath {
@@ -2153,7 +2224,7 @@ impl TuiState {
                     "Identity: {:?} {}::{}",
                     identity.owner_kind, identity.package, identity.owner
                 ),
-                "Source: detached SDK snapshot aggregate hierarchy".into(),
+                "Source: detached SDK Snapshot aggregate hierarchy".into(),
                 "Enter toggles exact relationship facts and declaration sections.".into(),
             ],
             BrowserNode::Metaclass { owner, name } => vec![
@@ -2426,12 +2497,31 @@ impl TuiState {
                         .into(),
                 ],
                 Some(LayoutRow::Item { name, .. }) => vec![
-                    format!("Output item: {name}"),
+                    format!(
+                        "Output item: {} {}{}",
+                        SelectedOffsetLayout::output_kind(&name).label(),
+                        name,
+                        if self.manifest.layout.output_name(&name) == name {
+                            String::new()
+                        } else {
+                            format!(" -> {}", self.manifest.layout.output_name(&name))
+                        }
+                    ),
                     if crate::selected_layout::is_locked_item(&name) {
                         "Lock: mandatory Core/Core Supporting identity; delete and rename are unavailable, movement and ordering remain enabled.".into()
+                    } else if self.layout_item_required(&name) {
+                        "Lock: required publication/dependency item; output rename is available, disable is unavailable.".into()
                     } else {
                         "Lock: caller-editable selected item.".into()
                     },
+                    format!(
+                        "Emission: {}",
+                        if self.manifest.layout.is_enabled(&name) {
+                            "enabled"
+                        } else {
+                            "disabled (omitted from generated output)"
+                        }
+                    ),
                     format!(
                         "Value: {}",
                         self.layout_item_value(&name).map_or_else(
@@ -2441,8 +2531,7 @@ impl TuiState {
                     ),
                     format!("Status: {}", self.layout_item_status(&name)),
                     format!("Offset source: {}", self.layout_item_source(&name)),
-                    "m opens the destination picker; Space grabs the item for in-group ordering."
-                        .into(),
+                    "e renames the emitted fn/const; x enables or disables optional output; m chooses a group; Space grabs for ordering.".into(),
                 ],
                 None => vec!["No output-layout row selected.".into()],
             },
@@ -2492,7 +2581,9 @@ impl TuiState {
                 self.input_mode = InputMode::Normal;
                 self.message = match editor.action {
                     AliasAction::Add(_) => "add cancelled; nothing was added".into(),
-                    AliasAction::Rename(_) => "rename cancelled; layout unchanged".into(),
+                    AliasAction::Rename(_) | AliasAction::RenameOutput(_) => {
+                        "rename cancelled; layout unchanged".into()
+                    }
                 };
             }
             KeyCode::Backspace => {
@@ -2528,6 +2619,15 @@ impl TuiState {
                             Ok(()) => self.input_mode = InputMode::Normal,
                             Err(error) => {
                                 editor.error = Some(format!("Could not rename: {error}"));
+                                self.input_mode = InputMode::Alias(editor);
+                            }
+                        }
+                    }
+                    AliasAction::RenameOutput(item) => {
+                        match self.rename_output(&item, editor.buffer.clone()) {
+                            Ok(()) => self.input_mode = InputMode::Normal,
+                            Err(error) => {
+                                editor.error = Some(format!("Could not rename output: {error}"));
                                 self.input_mode = InputMode::Alias(editor);
                             }
                         }
@@ -2717,7 +2817,20 @@ impl TuiState {
                         self.manifest.reflection[index].name.clone(),
                         AliasAction::Rename(index),
                     );
+                } else if let Some(LayoutRow::Item { name, .. }) = self.selected_layout_row()
+                    && !crate::selected_layout::is_locked_item(&name)
+                {
+                    self.begin_alias_editor(
+                        self.manifest.layout.output_name(&name).to_owned(),
+                        AliasAction::RenameOutput(name),
+                    );
                 }
+            }
+            KeyCode::Char('x')
+                if self.active_pane == Pane::Saved && self.saved_view == SavedView::Layout =>
+            {
+                let result = self.toggle_selected_output();
+                self.report(result);
             }
             KeyCode::Char('r') => {
                 if let Some(index) = self.selected_saved_index() {
@@ -2776,6 +2889,16 @@ impl TuiState {
                     SaveAction::Generate
                 };
                 self.begin_save_action(action);
+            }
+            KeyCode::Char('R') => {
+                if self.runtime_selection_mode {
+                    self.begin_save_action(SaveAction::Recapture);
+                } else {
+                    self.show_notice(
+                        "Recapture unavailable",
+                        "This Offset Generator is detached and has no live-capture configuration. Close it and run: dumper run --semantic-discovery --pattern-catalog <PATH> --selections <PATH> --output <DIR>.",
+                    );
+                }
             }
             KeyCode::Char('t') => {
                 if let Some(target) = self.selected_target() {
@@ -2947,9 +3070,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Min(5),
-            Constraint::Length(6),
+            Constraint::Length(7),
         ])
         .split(frame.area());
     let breadcrumbs = state.traversal.breadcrumbs().collect::<Vec<_>>();
@@ -2968,7 +3091,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         .unwrap_or_else(|| "-".into());
     frame.render_widget(
         Paragraph::new(format!(
-            "Authority: {}\nSearch: {}  Path: {}  accumulated: 0x{:X}  selected path total: {selected_total}  SDK sort: {:?}",
+            "TslGame: DETACHED · availability: not probed · Recapture: {}\nCapture: {} · Build: {} · Authority: {}\nSearch: {}  Path: {}  accumulated: 0x{:X}  selected path total: {selected_total}  SDK sort: {:?}",
+            if state.runtime_selection_mode { "R" } else { "unavailable" },
+            state.index.provenance.capture_id.as_str(),
+            state.index.provenance.build.game_version,
             state.index.authority_model.label(),
             state.search,
             breadcrumb,
@@ -2978,7 +3104,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("SDK Offset Generator"),
+                .title("Offset Generator"),
         ),
         areas[0],
     );
@@ -3018,7 +3144,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     };
     frame.render_widget(
         Paragraph::new(format!(
-            "Tab panes  j/k or ↑/↓ move  gg/G first/last  h/l or ←/→ pan  Ctrl-u/d page  / search  Enter expand\na add (alias + group)  n group  e rename  d remove  m choose group  Space grab  o preview sort  O apply  v view\nt target/compat  Backspace path up  s save  X save+generate/publish  q/Esc/Ctrl-C quit\n{}\n{}",
+            "Tab panes  j/k or ↑/↓ move  gg/G first/last  h/l or ←/→ pan  Ctrl-u/d page  / search  Enter expand\na add  n group  e rename  x toggle  d remove  m group  Space grab  o sort  O apply  v view\nt target/compat  Backspace path up  s save  X save+generate/publish  R recapture  q/Esc/Ctrl-C quit\n{}\n{}",
             input, state.message
         ))
         .wrap(Wrap { trim: true })
@@ -3071,6 +3197,12 @@ fn draw_save_progress(frame: &mut ratatui::Frame<'_>, progress: SaveProgress) {
             .ratio(progress.ratio())
             .label(format!("{percent}%")),
         rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new(progress.action.attachment_note())
+            .style(Style::default().fg(Color::Gray))
+            .wrap(Wrap { trim: false }),
+        rows[2],
     );
 }
 
@@ -3153,6 +3285,10 @@ fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, editor: &AliasEditorState) 
     let title = match &editor.action {
         AliasAction::Add(_) => "Add selected offset alias · Step 1 of 2",
         AliasAction::Rename(_) => "Rename selected offset alias",
+        AliasAction::RenameOutput(item) => match SelectedOffsetLayout::output_kind(item) {
+            crate::selected_layout::SelectedOutputKind::Function => "Rename generated function",
+            crate::selected_layout::SelectedOutputKind::Const => "Rename generated constant",
+        },
     };
     let border_color = if editor.error.is_some() {
         Color::Red
@@ -3166,12 +3302,23 @@ fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, editor: &AliasEditorState) 
         ))
     } else if editor.edited {
         Line::from(Span::styled(
-            "Ready: alias is valid and unique.",
+            match editor.action {
+                AliasAction::RenameOutput(_) => "Ready: output name is valid and unique.",
+                AliasAction::Add(_) | AliasAction::Rename(_) => "Ready: alias is valid and unique.",
+            },
             Style::default().fg(Color::Green),
         ))
     } else {
         Line::from(Span::styled(
-            "Use SCREAMING_SNAKE_CASE; the alias must be unique.",
+            match &editor.action {
+                AliasAction::RenameOutput(item)
+                    if SelectedOffsetLayout::output_kind(item)
+                        == crate::selected_layout::SelectedOutputKind::Function =>
+                {
+                    "Use a Rust function identifier; the output name must be unique."
+                }
+                _ => "Use SCREAMING_SNAKE_CASE; the output name must be unique.",
+            },
             Style::default().fg(Color::Gray),
         ))
     };
@@ -3180,8 +3327,12 @@ fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, editor: &AliasEditorState) 
         (AliasAction::Add(_), false) => {
             "Enter choose group · Esc cancel entire add · Backspace edit"
         }
-        (AliasAction::Rename(_), true) => "Enter unavailable · Esc cancel · Backspace edit",
-        (AliasAction::Rename(_), false) => "Enter accept · Esc cancel · Backspace edit",
+        (AliasAction::Rename(_) | AliasAction::RenameOutput(_), true) => {
+            "Enter unavailable · Esc cancel · Backspace edit"
+        }
+        (AliasAction::Rename(_) | AliasAction::RenameOutput(_), false) => {
+            "Enter accept · Esc cancel · Backspace edit"
+        }
     };
     frame.render_widget(Clear, area);
     frame.render_widget(
@@ -3528,14 +3679,32 @@ fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
                 LayoutRow::Item { name, .. } => {
                     let value = state
                         .layout_item_value(&name)
-                        .map_or_else(|| "function/recipe".into(), |value| format!("0x{value:X}"));
+                        .map_or_else(|| "-".into(), |value| format!("0x{value:X}"));
+                    let output_name = state.manifest.layout.output_name(&name);
+                    let display_name = if output_name == name {
+                        name.clone()
+                    } else {
+                        format!("{name} -> {output_name}")
+                    };
+                    let enabled = state.manifest.layout.is_enabled(&name);
+                    let availability = if state.layout_item_required(&name) {
+                        "locked"
+                    } else {
+                        "optional"
+                    };
                     (
                         format!(
-                            "  {name} | {value} | {} | {}",
+                            "  {display_name} | [{}] {} | {availability} | {value} | {} | {}",
+                            if enabled { "x" } else { " " },
+                            SelectedOffsetLayout::output_kind(&name).label(),
                             state.layout_item_status(&name),
                             state.layout_item_source(&name)
                         ),
-                        Color::White,
+                        if enabled {
+                            Color::White
+                        } else {
+                            Color::DarkGray
+                        },
                     )
                 }
             })
@@ -3696,6 +3865,7 @@ mod tests {
             provenance,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
+            registry_walks: SdkSnapshot::default().registry_walks,
             packages: BTreeMap::from([
                 (
                     "Engine".into(),
@@ -3801,7 +3971,7 @@ mod tests {
         index.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        index.provenance.build.game_version = "build-pinned-6A59CC87".into();
+        index.provenance.build.game_version = "build-pinned-6A6366E0".into();
         index.provenance.build.module.timestamp = binding.module.timestamp;
         index.provenance.build.module.image_size = binding.module.image_size;
         index.bootstrap_discoveries.clear();
@@ -4730,16 +4900,19 @@ mod tests {
         );
 
         state.handle_key(KeyCode::Char('s'));
+        assert!(rendered(&mut state).contains("TslGame stays detached; captured evidence only"));
         drive_save_progress(&mut state);
         assert!(manifest_path.exists());
         let persisted = crate::offset_generator::load_manifest(&manifest_path).unwrap();
         assert_eq!(persisted.layout, state.manifest.layout);
         state.handle_key(KeyCode::Char('X'));
-        assert!(rendered(&mut state).contains("Save and generate"));
-        assert!(state.advance_save_progress());
         let generating = rendered(&mut state);
-        assert!(generating.contains("Generating artifacts"));
-        assert!(generating.contains("50%"));
+        assert!(generating.contains("Save and generate"));
+        assert!(generating.contains("TslGame stays detached; captured evidence only"));
+        assert!(state.advance_save_progress());
+        let generating_artifacts = rendered(&mut state);
+        assert!(generating_artifacts.contains("Generating artifacts"));
+        assert!(generating_artifacts.contains("50%"));
         assert!(state.advance_save_progress());
         let complete = rendered(&mut state);
         assert!(complete.contains("Complete"));
@@ -4748,8 +4921,12 @@ mod tests {
         assert!(state.save_progress.is_none());
 
         let generated = std::fs::read_to_string(&output_path).unwrap();
-        assert!(generated.contains("pub const ACTOR_LOCATION: u64 = 0x20;"));
-        assert!(generated.contains("pub const ACTOR_OWNER: u64 = 0x30;"));
+        assert!(
+            generated.contains("pub const ACTOR_LOCATION: PropertyOffset = PropertyOffset(0x20);")
+        );
+        assert!(
+            generated.contains("pub const ACTOR_OWNER: PropertyOffset = PropertyOffset(0x30);")
+        );
         assert!(generated.find("// [Actor]").unwrap() < generated.find("ACTOR_LOCATION").unwrap());
         assert!(generated.find("ACTOR_LOCATION").unwrap() < generated.find("ACTOR_OWNER").unwrap());
         assert!(generated.ends_with('\n'));
@@ -4791,8 +4968,14 @@ mod tests {
             directory.join("manifest.toml"),
         );
 
+        let header = rendered(&mut state);
+        assert!(header.contains("TslGame: DETACHED · availability: not probed"));
+        assert!(header.contains("Recapture: R"));
+
         state.handle_key(KeyCode::Char('X'));
-        assert!(rendered(&mut state).contains("Save and publish"));
+        let publishing = rendered(&mut state);
+        assert!(publishing.contains("Save and publish"));
+        assert!(publishing.contains("TslGame stays detached; captured evidence only"));
         drive_save_progress(&mut state);
 
         assert!(state.should_quit);
@@ -4801,6 +4984,82 @@ mod tests {
             Some(RuntimeSelectionAction::SaveAndPublish(_))
         ));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn runtime_lowercase_save_stays_detached_and_stops_without_publication() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "dumper_runtime_tui_save_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let mut state = TuiState::new_for_runtime_selection(
+            fixture(),
+            SelectionManifest::default(),
+            directory.join("manifest.toml"),
+        );
+
+        state.handle_key(KeyCode::Char('s'));
+        let saving = rendered(&mut state);
+        assert!(saving.contains("Save"));
+        assert!(saving.contains("TslGame stays detached; captured evidence only"));
+        drive_save_progress(&mut state);
+
+        assert!(state.should_quit);
+        assert!(matches!(
+            state.exit_action,
+            Some(RuntimeSelectionAction::SaveOnly(_))
+        ));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn runtime_recapture_saves_then_returns_an_explicit_action() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "dumper_runtime_tui_recapture_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let manifest_path = directory.join("manifest.toml");
+        let mut state = TuiState::new_for_runtime_selection(
+            fixture(),
+            SelectionManifest::default(),
+            manifest_path.clone(),
+        );
+
+        state.handle_key(KeyCode::Char('R'));
+        let requested = rendered(&mut state);
+        assert!(requested.contains("Save and recapture"));
+        assert!(requested.contains("TUI closes before locating and attaching to TslGame"));
+        drive_save_progress(&mut state);
+
+        assert!(manifest_path.is_file());
+        assert!(state.should_quit);
+        assert_eq!(state.exit_action, Some(RuntimeSelectionAction::Recapture));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn detached_offset_generator_explains_that_recapture_is_unavailable() {
+        let mut state = state();
+        let header = rendered(&mut state);
+        assert!(header.contains("TslGame: DETACHED · availability: not probed"));
+        assert!(header.contains("Recapture: unavailable"));
+
+        state.handle_key(KeyCode::Char('R'));
+
+        let notice = rendered(&mut state);
+        assert!(notice.contains("Recapture unavailable"));
+        assert!(notice.contains("dumper run --semantic-discovery"));
+        assert!(!state.should_quit);
     }
 
     #[test]
@@ -5159,6 +5418,98 @@ mod tests {
         assert!(screen.contains("Status: cyclic"));
         assert!(screen.contains("Diagnostic:"));
         assert!(!state.dirty);
+    }
+
+    #[test]
+    fn layout_only_decoder_row_opens_the_rename_editor() {
+        let mut state = state();
+        focus_layout_row(&mut state, |row| {
+            matches!(
+                row,
+                LayoutRow::Item { name, .. }
+                    if name == crate::selected_layout::DECRYPT_NAME_INDEX
+            )
+        });
+
+        state.handle_key(KeyCode::Char('e'));
+
+        assert!(matches!(state.input_mode, InputMode::Alias(_)));
+    }
+
+    #[test]
+    fn layout_rows_show_and_edit_fn_and_const_publication_settings() {
+        let mut state = state();
+        focus_layout_row(&mut state, |row| {
+            matches!(
+                row,
+                LayoutRow::Item { name, .. }
+                    if name == crate::selected_layout::DECRYPT_NAME_INDEX
+            )
+        });
+        state.handle_key(KeyCode::Char('e'));
+        assert!(matches!(
+            &state.input_mode,
+            InputMode::Alias(AliasEditorState {
+                action: AliasAction::RenameOutput(item),
+                ..
+            }) if item == crate::selected_layout::DECRYPT_NAME_INDEX
+        ));
+        state.input_mode = InputMode::Normal;
+        state
+            .rename_output(
+                crate::selected_layout::DECRYPT_NAME_INDEX,
+                "DecodeNameIndex".into(),
+            )
+            .unwrap();
+        let decoder_screen = rendered(&mut state);
+        assert!(decoder_screen.contains("DecryptNameIndex -> DecodeNameIndex | [x] fn"));
+        assert!(!decoder_screen.contains("function/recipe"));
+
+        select(&mut state, "Location");
+        state
+            .add_selected_with_alias("ACTOR_LOCATION".into())
+            .unwrap();
+        focus_layout_row(
+            &mut state,
+            |row| matches!(row, LayoutRow::Item { name, .. } if name == "ACTOR_LOCATION"),
+        );
+        state.handle_key(KeyCode::Char('x'));
+
+        assert!(!state.manifest.layout.is_enabled("ACTOR_LOCATION"));
+        let screen = rendered(&mut state);
+        assert!(screen.contains("ACTOR_LOCATION | [ ] const"));
+        assert!(!screen.contains("function/recipe"));
+    }
+
+    #[test]
+    fn required_layout_rows_cannot_be_disabled() {
+        let mut state = state();
+        focus_layout_row(&mut state, |row| {
+            matches!(
+                row,
+                LayoutRow::Item { name, .. }
+                    if name == crate::selected_layout::DECRYPT_NAME_INDEX
+            )
+        });
+
+        let before = rendered(&mut state);
+        assert!(before.contains("DecryptNameIndex | [x] fn | locked"));
+
+        state.handle_key(KeyCode::Char('x'));
+
+        assert!(
+            state
+                .manifest
+                .layout
+                .is_enabled(crate::selected_layout::DECRYPT_NAME_INDEX)
+        );
+        assert!(state.message.contains("required publication item"));
+
+        let after = rendered(&mut state);
+        assert!(
+            after.contains("x unavailable: DecryptNameIndex is a required publication item"),
+            "{after}"
+        );
     }
 
     #[test]
