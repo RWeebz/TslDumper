@@ -1062,89 +1062,38 @@ pub fn resolve_selection(index: &SdkSnapshot, entry: &ReflectionSelection) -> Se
 }
 
 fn resolve_exact_path(index: &SdkSnapshot, path: &[SdkSelector]) -> SelectionResolution {
-    if path.is_empty() {
-        return invalid("declaration path is empty");
-    }
-    let mut component_offsets = Vec::with_capacity(path.len());
-    let mut expected_owner: Option<AggregateIdentity> = None;
-    let mut sum = 0u64;
-    for (step_index, step) in path.iter().enumerate() {
-        if step.package.trim().is_empty()
-            || step.owner.trim().is_empty()
-            || step.property.trim().is_empty()
-        {
-            return invalid(&format!("path step {} is incomplete", step_index + 1));
-        }
-        if let Some(expected) = &expected_owner {
-            let observed = AggregateIdentity {
-                package: step.package.clone(),
-                owner_kind: step.owner_kind,
-                owner: step.owner.clone(),
+    match crate::sdk_traversal::traverse_selector_path(
+        index,
+        &crate::canonical_names::CanonicalDisplayProjection::raw(),
+        path,
+    ) {
+        Ok(report) => SelectionResolution {
+            status: SelectionStatus::New,
+            current_offset: Some(report.total_offset),
+            component_offsets: report.steps.iter().map(|step| step.offset).collect(),
+            reason: None,
+        },
+        Err(diagnostic) => {
+            use crate::sdk_traversal::TraversalDiagnosticCode;
+            let status = match diagnostic.code {
+                TraversalDiagnosticCode::MissingOwner
+                | TraversalDiagnosticCode::MissingProperty
+                | TraversalDiagnosticCode::StalePropertyIdentity => SelectionStatus::Missing,
+                TraversalDiagnosticCode::AmbiguousOwner
+                | TraversalDiagnosticCode::AmbiguousProperty => SelectionStatus::Ambiguous,
+                TraversalDiagnosticCode::InvalidPathSyntax
+                | TraversalDiagnosticCode::OwnerMismatch
+                | TraversalDiagnosticCode::BoundaryBlocked
+                | TraversalDiagnosticCode::MissingInlineTarget
+                | TraversalDiagnosticCode::OffsetOverflow => SelectionStatus::Invalid,
             };
-            if &observed != expected {
-                return invalid(&format!(
-                    "path step {} must declare {}::{} ({}) reached by the preceding inline struct",
-                    step_index + 1,
-                    expected.package,
-                    expected.owner,
-                    expected.owner_kind
-                ));
+            SelectionResolution {
+                status,
+                current_offset: None,
+                component_offsets: Vec::new(),
+                reason: Some(diagnostic.message),
             }
         }
-        let matches = index.exact_matches(step);
-        if matches.is_empty() {
-            return SelectionResolution {
-                status: SelectionStatus::Missing,
-                current_offset: None,
-                component_offsets,
-                reason: Some(format!(
-                    "exact declaration is missing at path step {}: {}::{}::{}",
-                    step_index + 1,
-                    step.package,
-                    step.owner,
-                    step.property
-                )),
-            };
-        }
-        if matches.len() > 1 {
-            return SelectionResolution {
-                status: SelectionStatus::Ambiguous,
-                current_offset: None,
-                component_offsets,
-                reason: Some(format!(
-                    "path step {} resolved to {} declarations",
-                    step_index + 1,
-                    matches.len()
-                )),
-            };
-        }
-        let property = matches[0].property;
-        component_offsets.push(property.offset);
-        let Some(next_sum) = sum.checked_add(u64::from(property.offset)) else {
-            return invalid("composed offset overflowed u64");
-        };
-        sum = next_sum;
-        if step_index + 1 < path.len() {
-            if property.normalized_type.boundary != BoundaryKind::InlineStruct {
-                return invalid(
-                    property
-                        .normalized_type
-                        .boundary
-                        .composition_block_reason()
-                        .unwrap_or("property cannot be composed"),
-                );
-            }
-            let Some(target) = property.normalized_type.target.clone() else {
-                return invalid("inline struct boundary has no exact target identity");
-            };
-            expected_owner = Some(target);
-        }
-    }
-    SelectionResolution {
-        status: SelectionStatus::New,
-        current_offset: Some(sum),
-        component_offsets,
-        reason: None,
     }
 }
 

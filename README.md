@@ -152,10 +152,37 @@ Open the TUI:
 Use repeatable startup scopes such as `--kind property --kind function`, or
 press `f` in the browser to edit the five declaration kinds without changing
 the SDK index or selection manifest. `/` opens structured/free-text declaration
-search; `package:`, `owner:`, `property:`, `type:`, and `kind:` are supported.
+search; `package:`, `owner:`, `property:`, `type:`, `target:`, and `kind:` are supported.
 Normal mode also supports `j`/`k`, `h`/`l`, `Ctrl+u`/`Ctrl+d`, `gg`, and `G`.
 Use `s` for save-only and uppercase `X` for the progress-tracked
 save-and-generate action.
+
+## Query and traverse the SDK index noninteractively
+
+`sdk-query` uses the same declaration browser and composed-offset traversal as
+the TUI. It is stateless and emits schema-versioned JSON by default:
+
+```powershell
+.\target\release\dumper.exe sdk-query `
+  --index .\output\sdk-index.json `
+  search `
+  --query "owner:PlayerCameraManager property:6335449dc4"
+
+.\target\release\dumper.exe sdk-query `
+  --index .\output\sdk-index.json `
+  traverse `
+  --path "Engine::PlayerCameraManager::*6335449dc4::*46fa0679ed::FOV"
+```
+
+Add `--format text` before `search` or `traverse` for a human-readable rendering
+of the same typed result. Convenience paths fail closed when any owner or
+property segment has zero or multiple matches. To disambiguate, copy the exact
+owner/name/offset/declaration-index identities returned by JSON into an exact
+request such as
+[`docs/examples/sdk-query-camera-fov-request.json`](docs/examples/sdk-query-camera-fov-request.json),
+then run `traverse --request <PATH>` or pipe it to `traverse --request -`.
+Exact request offsets and declaration indices are capture-specific; regenerate
+them from search/traversal JSON when the SDK index changes.
 
 Generate immediately from an already reviewed manifest:
 

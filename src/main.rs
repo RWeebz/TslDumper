@@ -30,8 +30,10 @@ mod sdk_browser;
 mod sdk_dump;
 #[cfg(test)]
 mod sdk_dump_replay;
+mod sdk_query;
 mod sdk_runtime;
 mod sdk_snapshot;
+mod sdk_traversal;
 mod selected_layout;
 mod selected_publication;
 mod sha256;
@@ -43,7 +45,7 @@ use memory::{AttachedProcess, MemoryTransport, MemoryTuning};
 use pe_dumper::PeDumper;
 use sdk_browser::{DeclarationKind, KindScope};
 use sdk_snapshot::{RequestedOutputs, SdkLoadStage, SdkSnapshot};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tracing_subscriber::prelude::*;
 
@@ -80,6 +82,9 @@ enum Commands {
     /// Browse schema-17 semantic or pinned SDK indexes and curate allowed offsets
     #[command(name = "offset-generator")]
     OffsetGenerator(OffsetGeneratorArgs),
+    /// Query and traverse an SDK index noninteractively with stable JSON output
+    #[command(name = "sdk-query")]
+    SdkQuery(SdkQueryArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -222,6 +227,58 @@ struct OffsetGeneratorArgs {
     kind: Vec<DeclarationKind>,
 }
 
+#[derive(Args, Debug, Clone)]
+struct SdkQueryArgs {
+    /// Existing verified SDK index (pinned indexes require a sibling canonical overlay)
+    #[arg(long, default_value = "output/sdk-index.json")]
+    index: PathBuf,
+    /// Output renderer; JSON is the stable contract
+    #[arg(long, value_enum, default_value_t = SdkQueryFormat::Json)]
+    format: SdkQueryFormat,
+    #[command(subcommand)]
+    command: SdkQueryCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SdkQueryFormat {
+    Json,
+    Text,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum SdkQueryCommand {
+    /// Search exact direct SDK declarations using the TUI's field semantics
+    Search(SdkQuerySearchArgs),
+    /// Compose an inline-struct property path and report every exact step
+    Traverse(SdkQueryTraverseArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+struct SdkQuerySearchArgs {
+    /// Plain or fielded query, e.g. owner:PlayerCameraManager property:6335449dc4
+    #[arg(long)]
+    query: String,
+    /// Declaration kind included in the result set; repeat to select a union
+    #[arg(long, value_enum)]
+    kind: Vec<DeclarationKind>,
+    /// Zero-based result offset
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum returned declarations
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+}
+
+#[derive(Args, Debug, Clone)]
+struct SdkQueryTraverseArgs {
+    /// Convenience path: PACKAGE::OWNER::PROPERTY[::PROPERTY...]
+    #[arg(long, conflicts_with = "request")]
+    path: Option<String>,
+    /// Exact JSON identity request; use '-' to read stdin
+    #[arg(long, conflicts_with = "path")]
+    request: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunRoute {
     BuildPinned,
@@ -275,6 +332,7 @@ fn main() -> anyhow::Result<()> {
         Commands::PeDump(args) => run_pe_dump(args),
         Commands::PatternCatalog(args) => run_pattern_catalog(args),
         Commands::OffsetGenerator(args) => run_offset_generator(args),
+        Commands::SdkQuery(args) => run_sdk_query(args),
     }
 }
 
@@ -287,7 +345,7 @@ where
     let first = args.get(1).and_then(|value| value.to_str());
     let explicit_command = matches!(
         first,
-        Some("run" | "sdk-dump" | "pe-dump" | "pattern-catalog" | "offset-generator")
+        Some("run" | "sdk-dump" | "pe-dump" | "pattern-catalog" | "offset-generator" | "sdk-query")
     );
     let top_level_control = matches!(first, Some("-h" | "--help" | "-V" | "--version"));
     if args.len() == 1 || (!explicit_command && !top_level_control) {
@@ -694,6 +752,71 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
         output,
         review.migrated_from_schema,
     )
+}
+
+fn run_sdk_query(args: SdkQueryArgs) -> anyhow::Result<()> {
+    let index = SdkSnapshot::load_with_stages(&args.index, |_| {})?;
+    let presentation =
+        canonical_names::CanonicalDisplayProjection::load_for_index(&args.index, &index)
+            .context("load the authority-bound canonical display projection")?;
+    let output = match args.command {
+        SdkQueryCommand::Search(search) => {
+            let scope = if search.kind.is_empty() {
+                KindScope::all()
+            } else {
+                KindScope::from_kinds(search.kind)
+            };
+            sdk_query::search(
+                std::sync::Arc::new(index),
+                std::sync::Arc::new(presentation),
+                search.query,
+                scope,
+                search.offset,
+                search.limit,
+            )
+        }
+        SdkQueryCommand::Traverse(traverse) => match (traverse.path, traverse.request) {
+            (Some(path), None) => sdk_query::traverse_convenience(&index, &presentation, path),
+            (None, Some(request_path)) => match read_exact_traversal_request(&request_path) {
+                Ok(request) => sdk_query::traverse_exact(&index, &presentation, request),
+                Err(error) => sdk_query::request_error(
+                    "traverse",
+                    "invalid_exact_request",
+                    format!("{error:#}"),
+                ),
+            },
+            (None, None) => sdk_query::request_error(
+                "traverse",
+                "missing_input",
+                "traverse requires exactly one of --path or --request",
+            ),
+            (Some(_), Some(_)) => unreachable!("clap rejects conflicting traversal inputs"),
+        },
+    };
+    let failed = output.is_error();
+    let rendered = match args.format {
+        SdkQueryFormat::Json => output.to_json_pretty()?,
+        SdkQueryFormat::Text => output.render_text(),
+    };
+    writeln!(std::io::stdout().lock(), "{rendered}")?;
+    if failed {
+        anyhow::bail!("sdk-query failed; the structured diagnostic was written to stdout");
+    }
+    Ok(())
+}
+
+fn read_exact_traversal_request(path: &Path) -> anyhow::Result<sdk_query::ExactTraversalRequest> {
+    let mut contents = String::new();
+    if path == Path::new("-") {
+        std::io::stdin()
+            .read_to_string(&mut contents)
+            .context("read exact traversal request from stdin")?;
+    } else {
+        contents = std::fs::read_to_string(path)
+            .with_context(|| format!("read exact traversal request {}", path.display()))?;
+    }
+    serde_json::from_str(contents.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("parse exact traversal request from {}", path.display()))
 }
 
 fn capture_and_emit(
@@ -1357,9 +1480,74 @@ mod tests {
                 "sdk-dump",
                 "pe-dump",
                 "pattern-catalog",
-                "offset-generator"
+                "offset-generator",
+                "sdk-query"
             ]
         );
+    }
+
+    #[test]
+    fn sdk_query_cli_is_stateless_json_first_and_supports_search_or_traverse() {
+        let search = Cli::try_parse_from([
+            "dumper",
+            "sdk-query",
+            "--index",
+            "sdk-index.json",
+            "search",
+            "--query",
+            "owner:PlayerCameraManager property:6335449dc4",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        let Commands::SdkQuery(search) = search.command else {
+            panic!("expected sdk-query command");
+        };
+        assert_eq!(search.format, SdkQueryFormat::Json);
+        assert!(matches!(
+            search.command,
+            SdkQueryCommand::Search(SdkQuerySearchArgs { limit: 5, .. })
+        ));
+
+        let traverse = Cli::try_parse_from([
+            "dumper",
+            "sdk-query",
+            "--format",
+            "text",
+            "traverse",
+            "--path",
+            "Engine::PlayerCameraManager::*6335449dc4::*46fa0679ed::FOV",
+        ])
+        .unwrap();
+        let Commands::SdkQuery(traverse) = traverse.command else {
+            panic!("expected sdk-query command");
+        };
+        assert_eq!(traverse.format, SdkQueryFormat::Text);
+        assert!(matches!(
+            traverse.command,
+            SdkQueryCommand::Traverse(SdkQueryTraverseArgs {
+                path: Some(_),
+                request: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn exact_sdk_query_request_accepts_the_utf8_bom_emitted_by_powershell_pipes() {
+        let path = std::env::temp_dir().join(format!(
+            "dumper-sdk-query-request-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "\u{feff}{\"steps\":[]}").unwrap();
+
+        let request = read_exact_traversal_request(&path).unwrap();
+
+        assert!(request.steps.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

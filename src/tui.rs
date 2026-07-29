@@ -13,12 +13,13 @@ use crate::sdk_browser::{
 };
 use crate::sdk_snapshot::{
     AggregateIdentity, BoundaryKind, SdkCapabilities, SdkDeclarationRelationship,
-    SdkDeclarationRelationshipOutcome, SdkFunction, SdkSelector, SdkSnapshot,
+    SdkDeclarationRelationshipOutcome, SdkFunction, SdkPropertyIdentity, SdkSelector, SdkSnapshot,
 };
 #[cfg(test)]
 use crate::sdk_snapshot::{
     SdkDeclarationIdentity, SdkDeclarationRelationshipKind, SdkFunctionIdentity,
 };
+use crate::sdk_traversal::SdkTraversalSession;
 use crate::selected_layout::{SelectedOffsetLayout, UNASSIGNED_GROUP};
 use anyhow::Context;
 use crossterm::event::{
@@ -197,6 +198,7 @@ enum LayoutSelectionAnchor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserRow {
+    pub identity: SdkPropertyIdentity,
     pub selector: SdkSelector,
     pub display_name: String,
     pub cpp_type: String,
@@ -298,9 +300,12 @@ fn projected_browser_tree_row(row: ProjectedBrowserRow) -> BrowserTreeRow {
         },
         ProjectedBrowserRowKind::Property {
             selector,
+            owner,
+            name,
             display_name,
             cpp_type,
             offset,
+            declaration_index,
             size,
             boundary,
             target,
@@ -308,6 +313,12 @@ fn projected_browser_tree_row(row: ProjectedBrowserRow) -> BrowserTreeRow {
             ancestor_chain,
             ..
         } => BrowserNode::Property(BrowserRow {
+            identity: SdkPropertyIdentity {
+                owner,
+                name,
+                offset,
+                declaration_index,
+            },
             selector,
             display_name,
             cpp_type,
@@ -392,10 +403,8 @@ pub struct TuiState {
     expanded_packages: BTreeSet<String>,
     expanded_aggregates: BTreeSet<AggregateIdentity>,
     collapsed_layout_groups: BTreeSet<String>,
-    current_owner: Option<AggregateIdentity>,
+    traversal: SdkTraversalSession,
     relationship_focus: Option<AggregateIdentity>,
-    breadcrumbs: Vec<SdkSelector>,
-    accumulated_offset: u64,
     browser_selection: usize,
     saved_selection: usize,
     layout_selection: Option<LayoutSelectionAnchor>,
@@ -501,10 +510,8 @@ impl TuiState {
             expanded_packages: BTreeSet::new(),
             expanded_aggregates: BTreeSet::new(),
             collapsed_layout_groups: BTreeSet::new(),
-            current_owner: None,
+            traversal: SdkTraversalSession::default(),
             relationship_focus: None,
-            breadcrumbs: Vec::new(),
-            accumulated_offset: 0,
             browser_selection: 0,
             saved_selection: 0,
             layout_selection,
@@ -587,9 +594,24 @@ impl TuiState {
     }
 
     fn active_path(&self) -> Option<Vec<SdkSelector>> {
-        let mut path = self.breadcrumbs.clone();
-        path.push(self.selected_browser_row()?.selector.clone());
-        Some(path)
+        self.traversal
+            .selectors_with(
+                &self.index,
+                &self.presentation,
+                &self.selected_browser_row()?.identity,
+            )
+            .ok()
+    }
+
+    fn selected_composed_offset(&self) -> Option<u64> {
+        self.traversal
+            .preview(
+                &self.index,
+                &self.presentation,
+                &self.selected_browser_row()?.identity,
+            )
+            .ok()
+            .map(|step| step.accumulated_offset)
     }
 
     fn rebuild_browser(&mut self) {
@@ -611,8 +633,8 @@ impl TuiState {
                 .reveal_identity(&BrowserIdentity::Aggregate(identity));
         }
         if let Some(identity) = self
-            .current_owner
-            .as_ref()
+            .traversal
+            .current_owner()
             .or(self.relationship_focus.as_ref())
         {
             self.browser
@@ -881,7 +903,17 @@ impl TuiState {
                     &mut self.browser_top,
                 );
                 self.refresh_browser_projection();
-                self.message = format!("revealed exact declaration {identity:?}");
+                self.message = if let Some(property) = self.selected_browser_row()
+                    && property.boundary == BoundaryKind::InlineStruct
+                    && let Some(target) = &property.target
+                {
+                    format!(
+                        "revealed exact declaration {identity:?} -> {target}; Enter again traverses +0x{:X}",
+                        property.offset
+                    )
+                } else {
+                    format!("revealed exact declaration {identity:?}")
+                };
                 return Ok(());
             }
             BrowserActivation::EnumNavigated { target, .. } => {
@@ -929,12 +961,17 @@ impl TuiState {
                 anyhow::bail!("function declarations have no composable offset boundary")
             }
             ProjectedBrowserRowKind::Property {
-                selector,
+                owner,
+                name,
                 offset,
-                boundary,
-                target,
+                declaration_index,
                 ..
-            } => (selector, offset, boundary, target),
+            } => SdkPropertyIdentity {
+                owner,
+                name,
+                offset,
+                declaration_index,
+            },
             ProjectedBrowserRowKind::PackagePath { .. }
             | ProjectedBrowserRowKind::ExactPackage { .. }
             | ProjectedBrowserRowKind::Aggregate { .. }
@@ -948,26 +985,18 @@ impl TuiState {
                 anyhow::bail!("search result did not reveal its exact declaration")
             }
         };
-        if row.2 != BoundaryKind::InlineStruct {
-            anyhow::bail!(
-                "{}",
-                row.2
-                    .composition_block_reason()
-                    .unwrap_or("property cannot be traversed")
-            );
-        }
-        let target = row.3.context("inline struct target is unresolved")?;
-        self.accumulated_offset = self
-            .accumulated_offset
-            .checked_add(row.1 as u64)
-            .context("breadcrumb offset overflow")?;
-        self.breadcrumbs.push(row.0);
+        let step = self
+            .traversal
+            .enter(&self.index, &self.presentation, &row)
+            .map_err(anyhow::Error::new)?;
+        let target = step
+            .target
+            .context("shared traversal accepted an inline property without a target")?;
         self.relationship_focus = None;
         self.expanded_packages.insert(target.package.clone());
         self.expanded_aggregates.insert(target.clone());
-        self.current_owner = Some(target);
         self.rebuild_browser();
-        if let Some(target) = &self.current_owner {
+        if let Some(target) = self.traversal.current_owner() {
             let identity = BrowserIdentity::Aggregate(target.clone());
             self.browser.select(&identity);
             self.browser_selection = self.browser.selected_rank().unwrap_or(0);
@@ -993,28 +1022,12 @@ impl TuiState {
             self.refresh_browser_projection();
             return;
         }
-        if self.breadcrumbs.pop().is_none() {
+        if !self.traversal.back() {
             if self.relationship_focus.take().is_some() {
                 self.rebuild_browser();
             }
             return;
         }
-        self.accumulated_offset = self
-            .breadcrumbs
-            .iter()
-            .filter_map(|step| {
-                self.index
-                    .exact_matches(step)
-                    .first()
-                    .map(|value| value.property.offset as u64)
-            })
-            .sum();
-        self.current_owner = self.breadcrumbs.last().and_then(|step| {
-            self.index
-                .exact_matches(step)
-                .first()
-                .and_then(|value| value.property.normalized_type.target.clone())
-        });
         self.rebuild_browser();
     }
 
@@ -2207,56 +2220,73 @@ impl TuiState {
                 ),
                 "Enter collapses or expands this declaration section.".into(),
             ],
-            BrowserNode::Property(property) => vec![
-                format!("Property: {}", property.display_name),
-                format!("Raw reflected spelling: {}", property.selector.property),
-                format!(
-                    "Exact declaration identity: {} {}::{}::{}",
-                    property.selector.owner_kind,
-                    property.selector.package,
-                    property.selector.owner,
-                    property.selector.property
-                ),
-                format!(
-                    "Owner: {} {}::{}",
-                    property.selector.owner_kind,
-                    property.selector.package,
-                    property.selector.owner
-                ),
-                format!("C++ type: {}", property.cpp_type),
-                format!("Offset: 0x{:X}", property.offset),
-                format!("Size: 0x{:X}", property.size),
-                format!("Boundary: {:?}", property.boundary),
-                format!("Inherited Declaration: {}", property.inherited),
-                format!("Inheritance distance: {}", property.inheritance_distance),
-                format!(
-                    "Ancestor chain: {}",
+            BrowserNode::Property(property) => {
+                let mut lines = vec![
+                    format!("Property: {}", property.display_name),
+                    format!("Raw reflected spelling: {}", property.selector.property),
+                    format!(
+                        "Exact declaration identity: {} {}::{}::{}",
+                        property.selector.owner_kind,
+                        property.selector.package,
+                        property.selector.owner,
+                        property.selector.property
+                    ),
+                    format!(
+                        "Owner: {} {}::{}",
+                        property.selector.owner_kind,
+                        property.selector.package,
+                        property.selector.owner
+                    ),
+                    format!("C++ type: {}", property.cpp_type),
+                    format!("Offset: 0x{:X}", property.offset),
+                    format!("Size: 0x{:X}", property.size),
+                    format!("Boundary: {:?}", property.boundary),
+                ];
+                if let Some(target) = &property.target {
+                    lines.push(format!("Exact inline target: {target}"));
+                }
+                if let Some(total) = self.selected_composed_offset() {
+                    lines.push(format!(
+                        "Selected path total: 0x{:X} + 0x{:X} = 0x{total:X}",
+                        self.traversal.accumulated_offset(),
+                        property.offset
+                    ));
+                }
+                lines.extend([
+                    format!("Inherited Declaration: {}", property.inherited),
+                    format!("Inheritance distance: {}", property.inheritance_distance),
+                    format!(
+                        "Ancestor chain: {}",
+                        property
+                            .ancestor_chain
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    ),
+                    format!(
+                        "Offset source: {}",
+                        if self
+                            .index
+                            .authority_model
+                            .reviewed_build_binding()
+                            .is_some()
+                        {
+                            "Reviewed Build-Pinned SDK Authority"
+                        } else {
+                            "GObjects reflection in the detached SDK Snapshot"
+                        }
+                    ),
                     property
-                        .ancestor_chain
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" -> ")
-                ),
-                format!(
-                    "Offset source: {}",
-                    if self
-                        .index
-                        .authority_model
-                        .reviewed_build_binding()
-                        .is_some()
-                    {
-                        "Reviewed Build-Pinned SDK Authority"
-                    } else {
-                        "GObjects reflection in the detached SDK snapshot"
-                    }
-                ),
-                property
-                    .boundary
-                    .composition_block_reason()
-                    .unwrap_or("Enter traverses this inline aggregate.")
-                    .into(),
-            ],
+                        .boundary
+                        .composition_block_reason()
+                        .unwrap_or(
+                            "Enter traverses this exact inline target; its child property offsets are added separately.",
+                        )
+                        .into(),
+                ]);
+                lines
+            }
             BrowserNode::Function {
                 owner,
                 function,
@@ -2321,6 +2351,7 @@ impl TuiState {
                 format!("Search result: {label}"),
                 format!("Exact target: {target:?}"),
                 "Enter clears search and reveals this exact declaration in context.".into(),
+                "For an inline property, the result's -> target is the declaration Enter will traverse on the next press.".into(),
             ],
         }
     }
@@ -2921,23 +2952,27 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
             Constraint::Length(6),
         ])
         .split(frame.area());
-    let breadcrumb = if state.breadcrumbs.is_empty() {
+    let breadcrumbs = state.traversal.breadcrumbs().collect::<Vec<_>>();
+    let breadcrumb = if breadcrumbs.is_empty() {
         "all SDK declarations".into()
     } else {
-        state
-            .breadcrumbs
+        breadcrumbs
             .iter()
             .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
             .collect::<Vec<_>>()
             .join(" -> ")
     };
+    let selected_total = state
+        .selected_composed_offset()
+        .map(|offset| format!("0x{offset:X}"))
+        .unwrap_or_else(|| "-".into());
     frame.render_widget(
         Paragraph::new(format!(
-            "Authority: {}\nSearch: {}  Path: {}  accumulated: 0x{:X}  SDK sort: {:?}",
+            "Authority: {}\nSearch: {}  Path: {}  accumulated: 0x{:X}  selected path total: {selected_total}  SDK sort: {:?}",
             state.index.authority_model.label(),
             state.search,
             breadcrumb,
-            state.accumulated_offset,
+            state.traversal.accumulated_offset(),
             state.browser_sort
         ))
         .block(
@@ -3091,7 +3126,7 @@ fn draw_kind_filter(frame: &mut ratatui::Frame<'_>, picker: &KindFilterState) {
 }
 
 fn draw_search_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, pending: bool) {
-    let area = centered_rect(72, 32, frame.area());
+    let area = centered_rect(78, 50, frame.area());
     let status = if pending {
         "Waiting for 100 ms of idle time…"
     } else {
@@ -3100,7 +3135,7 @@ fn draw_search_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, pending: boo
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(format!(
-            "Query\n{buffer}\n\n{status}\nResults update after 100 ms idle\nEnter apply now · Esc close · Backspace edit"
+            "Query (plain text or field:value)\n{buffer}\n\nFields: package:  owner:  property:  type:  target:  kind:\nExample: property:fov\nExample: owner:PlayerCameraManager property:6335449dc4\nExample: package:Engine target:3fa18c2864\n\n{status}\nResults update after 100 ms idle.\nAfter close: j/k selects · Enter reveals · Enter again traverses an inline target.\nEnter apply now · Esc close · Backspace edit"
         ))
         .wrap(Wrap { trim: false })
         .block(
@@ -3392,14 +3427,21 @@ fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
                     };
                     format!("{indent}{} {label}", if expanded { "▾" } else { "▸" })
                 }
-                BrowserNode::Property(property) => format!(
-                    "{indent}• property {} : {}  +0x{:X}  size 0x{:X}  {:?}",
-                    property.display_name,
-                    property.cpp_type,
-                    property.offset,
-                    property.size,
-                    property.boundary
-                ),
+                BrowserNode::Property(property) => {
+                    let target = property
+                        .target
+                        .as_ref()
+                        .map(|target| format!("  -> {target}"))
+                        .unwrap_or_default();
+                    format!(
+                        "{indent}• property {} : {}  +0x{:X}  size 0x{:X}  {:?}{target}",
+                        property.display_name,
+                        property.cpp_type,
+                        property.offset,
+                        property.size,
+                        property.boundary
+                    )
+                }
                 BrowserNode::Function {
                     function: _,
                     display_name,
@@ -3951,7 +3993,7 @@ mod tests {
         let mut state = state();
         select(&mut state, "Location");
         state.navigate_selected().unwrap();
-        assert_eq!(state.accumulated_offset, 0x20);
+        assert_eq!(state.traversal.accumulated_offset(), 0x20);
         select(&mut state, "X");
         state.add_selected_with_alias("LOCATION_X".into()).unwrap();
         assert_eq!(state.manifest.reflection[0].exact_path().unwrap().len(), 2);
@@ -3966,6 +4008,38 @@ mod tests {
         );
         state.remove_saved(0).unwrap();
         assert!(state.manifest.reflection.is_empty());
+    }
+
+    #[test]
+    fn inline_navigation_exposes_the_exact_target_and_each_composed_offset() {
+        let mut state = state();
+        select(&mut state, "Location");
+
+        let details = state.browser_details_lines().join("\n");
+        assert!(details.contains("Exact inline target: struct Core::Vector"));
+        assert!(details.contains("Selected path total: 0x0 + 0x20 = 0x20"));
+        assert!(details.contains("child property offsets are added separately"));
+        assert_eq!(state.selected_composed_offset(), Some(0x20));
+
+        state.navigate_selected().unwrap();
+        select(&mut state, "X");
+
+        let nested_details = state.browser_details_lines().join("\n");
+        assert!(nested_details.contains("Selected path total: 0x20 + 0x8 = 0x28"));
+        assert_eq!(state.selected_composed_offset(), Some(0x28));
+        assert!(rendered(&mut state).contains("selected path total: 0x28"));
+    }
+
+    #[test]
+    fn search_reveal_explains_the_second_enter_for_inline_traversal() {
+        let mut state = state();
+        state.set_search("owner:actor property:location".into());
+
+        state.navigate_selected().unwrap();
+
+        assert!(state.search.is_empty());
+        assert!(state.message.contains("-> struct Core::Vector"));
+        assert!(state.message.contains("Enter again traverses +0x20"));
     }
 
     #[test]
@@ -4018,15 +4092,15 @@ mod tests {
             state.browser.selected_identity(),
             Some(BrowserIdentity::Enum(identity)) if identity.name == "EMode"
         ));
-        assert!(state.breadcrumbs.is_empty());
-        assert_eq!(state.accumulated_offset, 0);
+        assert!(state.traversal.is_empty());
+        assert_eq!(state.traversal.accumulated_offset(), 0);
         assert_eq!(state.manifest, manifest);
         assert!(!state.dirty);
 
         state.breadcrumb_back();
         assert_eq!(state.browser.selected_identity(), property.as_ref());
-        assert!(state.breadcrumbs.is_empty());
-        assert_eq!(state.accumulated_offset, 0);
+        assert!(state.traversal.is_empty());
+        assert_eq!(state.traversal.accumulated_offset(), 0);
     }
 
     #[test]
@@ -4275,6 +4349,10 @@ mod tests {
         let dialog = rendered(&mut state);
         assert!(dialog.contains("Search SDK declarations"));
         assert!(dialog.contains("location"));
+        assert!(dialog.contains("property:fov"));
+        assert!(dialog.contains("owner:PlayerCameraManager property:6335449dc4"));
+        assert!(dialog.contains("target:3fa18c2864"));
+        assert!(dialog.contains("Enter reveals · Enter again traverses"));
         assert!(dialog.contains("Enter apply now"));
 
         state.handle_key(KeyCode::Enter);

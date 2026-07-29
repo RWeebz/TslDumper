@@ -298,6 +298,7 @@ struct SearchDocument {
     normalized_owner: String,
     normalized_raw_name: String,
     normalized_cpp_type: String,
+    normalized_target: String,
     searchable: String,
     result_label: String,
 }
@@ -1543,6 +1544,12 @@ impl SdkDeclarationBrowser {
         match declaration {
             DirectDeclaration::Property(index) => {
                 let property = aggregate.properties.get(index)?;
+                let target_suffix = property
+                    .normalized_type
+                    .target
+                    .as_ref()
+                    .map(|target| format!(" -> {target}"))
+                    .unwrap_or_default();
                 let display_name = self
                     ._presentation
                     .display(&CanonicalIdentity::Property {
@@ -1562,8 +1569,8 @@ impl SdkDeclarationBrowser {
                     },
                     depth,
                     label: format!(
-                        "{display_name} @ 0x{:X}: {}",
-                        property.offset, property.cpp_type
+                        "{display_name} @ 0x{:X}: {}{target_suffix}",
+                        property.offset, property.cpp_type,
                     ),
                     kind: BrowserRowKind::Property {
                         selector: SdkSelector {
@@ -1779,6 +1786,7 @@ struct ParsedSearch {
     owner: Vec<String>,
     property: Vec<String>,
     cpp_type: Vec<String>,
+    target: Vec<String>,
     kinds: Vec<DeclarationKind>,
     residual: Vec<String>,
     impossible: bool,
@@ -1812,6 +1820,12 @@ impl ParsedSearch {
                 } else {
                     parsed.cpp_type.push(value.to_owned());
                 }
+            } else if let Some(value) = token.strip_prefix("target:") {
+                if value.is_empty() {
+                    parsed.impossible = true;
+                } else {
+                    parsed.target.push(value.to_owned());
+                }
             } else if let Some(value) = token.strip_prefix("kind:") {
                 match value {
                     "class" => parsed.kinds.push(DeclarationKind::Class),
@@ -1834,6 +1848,7 @@ impl ParsedSearch {
             && self.owner.is_empty()
             && self.property.is_empty()
             && self.cpp_type.is_empty()
+            && self.target.is_empty()
             && self.kinds.is_empty()
             && self.residual.is_empty()
     }
@@ -1856,6 +1871,10 @@ impl ParsedSearch {
                 .cpp_type
                 .iter()
                 .all(|term| document.normalized_cpp_type.contains(term))
+            && self
+                .target
+                .iter()
+                .all(|term| document.normalized_target.contains(term))
             && self
                 .kinds
                 .iter()
@@ -1924,6 +1943,7 @@ fn build_search_documents(
                 normalized_owner: aggregate.name.to_ascii_lowercase(),
                 normalized_raw_name: aggregate.name.to_ascii_lowercase(),
                 normalized_cpp_type: aggregate.cpp_name.to_ascii_lowercase(),
+                normalized_target: String::new(),
                 searchable: format!(
                     "package:{package_name} {package_name} owner:{} {} {} kind:{} metaclass:{} {relationship_text}",
                     aggregate.name,
@@ -1948,6 +1968,17 @@ fn build_search_documents(
                     })
                     .unwrap_or(&property.name)
                     .to_owned();
+                let target_text = property
+                    .normalized_type
+                    .target
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let target_suffix = if target_text.is_empty() {
+                    String::new()
+                } else {
+                    format!(" -> {target_text}")
+                };
                 documents.push(SearchDocument {
                     target: BrowserIdentity::Property {
                         browsed: owner.clone(),
@@ -1966,8 +1997,14 @@ fn build_search_documents(
                     normalized_owner: aggregate.name.to_ascii_lowercase(),
                     normalized_raw_name: property.name.to_ascii_lowercase(),
                     normalized_cpp_type: property.cpp_type.to_ascii_lowercase(),
+                    normalized_target: property
+                        .normalized_type
+                        .target
+                        .as_ref()
+                        .map(|target| format!("{target} {}", target.owner).to_ascii_lowercase())
+                        .unwrap_or_default(),
                     searchable: format!(
-                        "package:{package_name} {package_name} owner:{} {} property:{} {} raw:{} canonical:{} type:{} 0x{:X} offset:0x{:X} property_bits:0x{:X}",
+                        "package:{package_name} {package_name} owner:{} {} property:{} {} raw:{} canonical:{} type:{} target:{target_text} {target_text} 0x{:X} offset:0x{:X} property_bits:0x{:X}",
                         aggregate.name,
                         aggregate.name,
                         property.name,
@@ -1981,8 +2018,8 @@ fn build_search_documents(
                     )
                     .to_ascii_lowercase(),
                     result_label: format!(
-                        "property {package_name}::{}::{property_display} @ 0x{:X}: {}",
-                        aggregate.name, property.offset, property.cpp_type
+                        "property {package_name}::{}::{property_display} @ 0x{:X}: {}{target_suffix}",
+                        aggregate.name, property.offset, property.cpp_type,
                     ),
                 });
             }
@@ -2038,6 +2075,7 @@ fn build_search_documents(
                     normalized_owner: aggregate.name.to_ascii_lowercase(),
                     normalized_raw_name: function.name.to_ascii_lowercase(),
                     normalized_cpp_type: "function".into(),
+                    normalized_target: String::new(),
                     searchable: format!(
                         "package:{package_name} {package_name} owner:{} {} function:{} {} canonical:{} kind:function flags:0x{:X} {override_text}",
                         aggregate.name,
@@ -2079,6 +2117,7 @@ fn build_search_documents(
                 normalized_owner: String::new(),
                 normalized_raw_name: enumeration.name.to_ascii_lowercase(),
                 normalized_cpp_type: enumeration.cpp_name.to_ascii_lowercase(),
+                normalized_target: String::new(),
                 searchable: format!(
                     "package:{package_name} {package_name} enum:{} {} canonical:{} kind:enum type:{}",
                     enumeration.name, enumeration.name, display_name, enumeration.cpp_name
@@ -2114,6 +2153,7 @@ fn build_search_documents(
                     normalized_owner: String::new(),
                     normalized_raw_name: raw_name.to_ascii_lowercase(),
                     normalized_cpp_type: enumeration.cpp_name.to_ascii_lowercase(),
+                    normalized_target: String::new(),
                     searchable: format!(
                         "package:{package_name} {package_name} enum:{} variant:{} {} canonical:{} kind:enum type:{} value:{}",
                         enumeration.name,
@@ -3005,6 +3045,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn inline_property_rows_and_search_results_show_and_search_the_exact_target() {
+        let mut snapshot = declaration_fixture();
+        let target = AggregateIdentity {
+            package: "Engine".into(),
+            owner_kind: AggregateKind::Struct,
+            owner: "Vector".into(),
+        };
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        engine.classes[0].properties[0].normalized_type = NormalizedType {
+            boundary: BoundaryKind::InlineStruct,
+            target: Some(target.clone()),
+        };
+        engine.structs.push(SdkAggregate {
+            kind: AggregateKind::Struct,
+            metaclass: "ScriptStruct".into(),
+            package: "Engine".into(),
+            name: "Vector".into(),
+            cpp_name: "FVector".into(),
+            super_cpp_name: None,
+            super_size: 0,
+            size: 0xC,
+            alignment: 4,
+            properties: Vec::new(),
+            functions: Vec::new(),
+        });
+        snapshot.populate_test_declaration_relationships();
+        snapshot.verify().unwrap();
+        let mut browser = SdkDeclarationBrowser::new(
+            Arc::new(snapshot),
+            Arc::new(CanonicalDisplayProjection::raw()),
+        );
+        let property = BrowserIdentity::Property {
+            browsed: AggregateIdentity {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "Actor".into(),
+            },
+            owner: AggregateIdentity {
+                package: "Engine".into(),
+                owner_kind: AggregateKind::Class,
+                owner: "Actor".into(),
+            },
+            name: "Location".into(),
+            offset: 0x20,
+            declaration_index: 0,
+        };
+
+        browser.reveal_identity(&property);
+        assert_eq!(
+            browser.selected_row().unwrap().label,
+            "Location @ 0x20: FVector -> struct Engine::Vector"
+        );
+
+        browser.set_search("target:vector".into());
+        let view = browser.view(0, 1);
+        assert_eq!(view.total_rows, 1);
+        assert_eq!(
+            view.rows[0].label,
+            "property Engine::Actor::Location @ 0x20: FVector -> struct Engine::Vector"
+        );
     }
 
     #[test]
