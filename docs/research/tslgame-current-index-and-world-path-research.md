@@ -399,7 +399,7 @@ World + GAME_INSTANCE
 ```
 
 `CURRENT_LEVEL` already has an exact reflection selector in
-[`offset-selections.toml`](../../offset-selections.toml#L3). The native ownership
+[`offset-selections.yaml`](../../offset-selections.yaml#L351). The native ownership
 members remain Runtime Semantic Discovery under ADR 0009. The external consumer
 must consume `ACTOR_CONTAINER` as the Level member and `ACTORS_ARRAY` as the
 container-local header offset; its present use of `ACTORS_ARRAY` for the first

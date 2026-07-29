@@ -16,7 +16,7 @@ mod memory;
 mod names;
 mod objects;
 #[allow(dead_code)]
-// Schema-4 rendering remains regression-tested for explicit rejection/migration.
+// Legacy rendering remains regression-tested for explicit rejection.
 mod offset_generator;
 mod pattern_catalog;
 mod pe_dumper;
@@ -50,7 +50,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tracing_subscriber::prelude::*;
 
-const DEFAULT_SELECTIONS: &str = "offset-selections.toml";
+const DEFAULT_SELECTIONS: &str = "offset-selections.yaml";
 const DEFAULT_PE_DUMP: &str = "output/TslGame_dump.exe";
 const DEFAULT_RUNTIME_SAMPLE_LIMIT: usize = 4_096;
 const DEFAULT_RUNTIME_INTERVAL_MS: u64 = 50;
@@ -136,7 +136,7 @@ struct LiveArgs {
     /// Semantic mode: closed, validated current-invocation Pattern Catalog
     #[arg(long)]
     pattern_catalog: Option<PathBuf>,
-    /// Semantic mode: rolling offset selection manifest
+    /// Semantic mode: rolling YAML offset selection manifest
     #[arg(long)]
     selections: Option<PathBuf>,
     /// Semantic mode: generate after capture without opening the TUI
@@ -214,7 +214,7 @@ struct OffsetGeneratorArgs {
     /// Existing schema-18 SDK index (pinned indexes require a sibling canonical overlay)
     #[arg(long, default_value = "output/sdk-index.json")]
     index: PathBuf,
-    /// Rolling offset selection manifest
+    /// Rolling YAML offset selection manifest
     #[arg(long, default_value = DEFAULT_SELECTIONS)]
     selections: PathBuf,
     /// Generated standalone Rust constants file
@@ -620,15 +620,14 @@ fn run_selected_semantic_workflow(
                         manifest.runtime_request()?,
                     ));
                 }
-                let review = offset_generator::load_or_new_manifest_for_review(&selections_path)
+                let manifest = offset_generator::load_or_new_manifest(&selections_path)
                     .context(
                         "load the Runtime Publication Selection manifest for detached interactive layout review",
                     )?;
                 match tui::run_runtime_selection(
                     snapshot.clone(),
-                    review.manifest,
+                    manifest,
                     selections_path.clone(),
-                    review.migrated_from_schema,
                 )? {
                     tui::RuntimeSelectionAction::SaveOnly(request) => {
                         Ok(DetachedRuntimeDecision::SaveOnly(request))
@@ -772,15 +771,14 @@ fn run_offset_generator(args: OffsetGeneratorArgs) -> anyhow::Result<()> {
             output.display()
         );
     }
-    let review = offset_generator::load_or_new_manifest_for_review(&selections)?;
+    let manifest = offset_generator::load_or_new_manifest(&selections)?;
     tui::run_with_presentation_and_scope(
         index,
         presentation,
         kind_scope,
-        review.manifest,
+        manifest,
         selections,
         output,
-        review.migrated_from_schema,
     )
 }
 
@@ -1712,7 +1710,7 @@ mod tests {
             vec!["dumper", "run", "--pattern-catalog", "reviewed.yaml"],
             vec!["dumper", "run", "--runtime-sample-limit", "64"],
             vec!["dumper", "run", "--runtime-interval-ms", "5"],
-            vec!["dumper", "run", "--selections", "custom.toml"],
+            vec!["dumper", "run", "--selections", "custom.yaml"],
             vec!["dumper", "run", "--generate"],
         ] {
             let cli = Cli::try_parse_from(arguments.clone()).unwrap();
@@ -1734,6 +1732,7 @@ mod tests {
             panic!("expected offset-generator command");
         };
         assert!(args.generate);
+        assert_eq!(args.selections, PathBuf::from("offset-selections.yaml"));
         assert_eq!(args.output, PathBuf::from("output/selected-offsets.rs"));
         assert!(args.kind.is_empty());
     }
@@ -1977,14 +1976,14 @@ mod tests {
             "reviewed.yaml",
             "--generate",
             "--selections",
-            "custom.toml",
+            "custom.yaml",
         ])
         .unwrap();
         let Commands::Run(generate) = generate.command else {
             panic!("expected run command");
         };
         assert!(generate.generate);
-        assert_eq!(generate.selections, Some(PathBuf::from("custom.toml")));
+        assert_eq!(generate.selections, Some(PathBuf::from("custom.yaml")));
 
         assert!(
             Cli::try_parse_from([
@@ -2003,7 +2002,7 @@ mod tests {
                 "--pattern-catalog",
                 "reviewed.yaml",
                 "--selections",
-                "ignored.toml",
+                "ignored.yaml",
             ])
             .is_err()
         );

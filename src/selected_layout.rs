@@ -362,41 +362,6 @@ impl SelectedOffsetLayout {
         unassigned.items.dedup();
     }
 
-    /// Insert the mandatory identities directly into Core. Locking follows
-    /// item identity after this migration, so later group moves are allowed.
-    pub fn insert_locked_core_items(&mut self) {
-        for group in &mut self.groups {
-            group.items.retain(|item| !is_locked_item(item));
-        }
-        let core = if let Some(index) = self
-            .groups
-            .iter()
-            .position(|group| group.name == CORE_GROUP)
-        {
-            &mut self.groups[index]
-        } else {
-            self.groups.insert(
-                0,
-                SelectedOffsetGroup {
-                    name: CORE_GROUP.into(),
-                    items: Vec::new(),
-                },
-            );
-            &mut self.groups[0]
-        };
-        core.items = CORE_ITEMS.into_iter().map(str::to_owned).collect();
-        self.item_settings.retain(|item, _| !is_locked_item(item));
-        self.ensure_unassigned_group();
-        if let Some(index) = self
-            .groups
-            .iter()
-            .position(|group| group.name == UNASSIGNED_GROUP)
-        {
-            let unassigned = self.groups.remove(index);
-            self.groups.push(unassigned);
-        }
-    }
-
     pub fn assign_to_group(&mut self, item: &str, group_name: &str) -> anyhow::Result<bool> {
         self.validate_structure()?;
         if !self.groups.iter().any(|group| group.name == group_name) {
@@ -978,8 +943,8 @@ mod tests {
         assert!(!layout.is_enabled("ACTORS_ARRAY"));
         assert!(layout.item_keys().contains("ACTORS_ARRAY"));
 
-        let encoded = toml::to_string_pretty(&layout).unwrap();
-        let decoded: SelectedOffsetLayout = toml::from_str(&encoded).unwrap();
+        let encoded = serde_saphyr::to_string(&layout).unwrap();
+        let decoded: SelectedOffsetLayout = serde_saphyr::from_str(&encoded).unwrap();
         assert_eq!(decoded, layout);
 
         let projected = layout.enabled_projection(&layout.item_keys());

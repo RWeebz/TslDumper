@@ -55,7 +55,7 @@ shape and tests that reject neighboring false shapes.
 - `canonical-name-catalog.toml` and `src/canonical_names.rs`: exact build scopes
   and structural fingerprints. These may contain numeric predicates but cannot
   influence discovery.
-- `offset-selections.toml`: exact/hashed declaration selectors, runtime targets,
+- `offset-selections.yaml`: exact/hashed declaration selectors, runtime targets,
   compatibility, aliases, and selected layout. It must not store resolved
   numeric offsets.
 - `src/sdk_dump.rs`: Unreal property-class to emitted C++ vocabulary. Revalidate

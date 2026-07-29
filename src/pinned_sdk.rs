@@ -2631,7 +2631,7 @@ raw_name = "Owner"
         };
         assert_eq!(presentation.display(&identity), Some("CanonicalCount"));
 
-        let manifest_path = root.join("selected-offsets.toml");
+        let manifest_path = root.join("selected-offsets.yaml");
         let selected_path = root.join("selected-offsets.rs");
         let mut state = crate::tui::TuiState::new_with_presentation(
             index.clone(),

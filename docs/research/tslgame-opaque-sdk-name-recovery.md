@@ -117,7 +117,7 @@ package TslGame
 but not yet an exact-source-name recovery.** The type, offset, replication
 function, and delegate all agree with that role. The selected offset manifest
 already labels the exact raw path `EQUIPPED_WEAPONS`
-([`offset-selections.toml`](../../offset-selections.toml#L207)). That label is a
+([`offset-selections.yaml`](../../offset-selections.yaml#L143)). That label is a
 consumer alias; it is not proof of the source spelling. The current Canonical
 Name Overlay still records raw fallback for both the class and property because
 no reviewed canonical alias applies

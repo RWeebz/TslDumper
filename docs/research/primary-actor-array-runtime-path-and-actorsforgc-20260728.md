@@ -188,7 +188,7 @@ across two separated epochs. It has its own `ActorsForGc` ID,
 
 The current selected manifest requests `root_component` (which closes over the
 primary Actor List) but not the optional `actor_gc_list`
-([manifest](../../offset-selections.toml#L1)). Consequently the current runtime
+([manifest](../../offset-selections.yaml#L3)). Consequently the current runtime
 companion publishes only `ULevelPrimaryActorRuntimeLayout`; it has no accepted
 `ULevelRuntimeLayout::ActorsForGC` value. A familiar proposed value such as
 `0x358` must not be substituted. When a future live capture uniquely accepts

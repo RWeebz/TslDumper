@@ -183,7 +183,7 @@ selection or discovery by the Offset Generator.
 
 ### 7. Selection manifest and generated Rust
 
-One version-controlled `offset-selections.toml` is reused across game updates.
+One version-controlled `offset-selections.yaml` is reused across game updates.
 Each entry stores:
 
 - a unique user-chosen Rust constant name;
@@ -236,7 +236,7 @@ Quitting with unsaved changes requires confirmation.
 After `run` completes a full or partial SDK Dump and writes its index:
 
 ```text
-offset-selections.toml missing or empty
+offset-selections.yaml missing or empty
   -> open the TUI for initial selection
 
 all saved selections resolve uniquely and values are unchanged

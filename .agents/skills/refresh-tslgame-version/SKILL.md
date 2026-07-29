@@ -206,7 +206,7 @@ never generate, rank, select, or repair semantic discovery.
 1. Add the exact new build scope to `canonical-name-catalog.toml` and re-prove
    every alias fingerprint from the captured SDK. Keep those predicates
    presentation-only.
-2. Audit exact and hashed owner/property paths in `offset-selections.toml`
+2. Audit exact and hashed owner/property paths in `offset-selections.yaml`
    against the new SDK declarations. Preserve runtime targets, compatibility,
    aliases, and selected layout losslessly.
 3. Never write resolved numeric offsets into the selection manifest.

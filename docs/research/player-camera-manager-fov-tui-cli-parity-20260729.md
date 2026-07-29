@@ -17,7 +17,7 @@ gap, not a different capture:
   declaration named `FOV` directly on `PlayerCameraManager`. Its exact path is
   `Engine::PlayerCameraManager::*6335449dc4 +
   Engine::*9d56dd3f63::*46fa0679ed + Engine::*3fa18c2864::FOV`, with component
-  offsets `0x1770 + 0x10 + 0x10` ([manifest](../../offset-selections.toml#L172),
+  offsets `0x1770 + 0x10 + 0x10` ([manifest](../../offset-selections.yaml#L119),
   [generated constant](../../output/selected-offsets.rs#L129),
   [typed provenance](../../output/selected-offsets-provenance.json#L1904)).
 
@@ -225,7 +225,7 @@ graphify query "player camera manager property sdk tui browser search declaratio
 target\release\dumper.exe offset-generator --help
 target\release\dumper.exe offset-generator `
   --index output/sdk-index.json `
-  --selections offset-selections.toml `
+  --selections offset-selections.yaml `
   --output output/selected-offsets.rs
 
 cargo test --quiet search_returns_each_exact_declaration_once_and_range_formats_only_the_viewport

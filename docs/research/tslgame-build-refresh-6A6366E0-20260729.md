@@ -294,5 +294,5 @@ version-sensitive surface:
   decoders, recovered layouts, and exact build scope.
 - Eight current-build frozen fixtures were added: five pinned bootstrap
   fixtures and three reflection fixtures.
-- `offset-selections.toml` is byte-identical to the pre-edit snapshot; the
+- `offset-selections.yaml` is semantically identical to the pre-edit manifest; the
   selected publication contract was not silently changed.

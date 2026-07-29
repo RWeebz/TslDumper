@@ -1,3 +1,8 @@
+//! Strict schema-11 YAML selection manifests and selected-offset generation.
+//!
+//! The YAML representation is canonical and intentionally has no TOML or
+//! legacy-schema compatibility path.
+
 use crate::capture_profile::{OutputProfile, ProfileRequirements};
 use crate::sdk_snapshot::{
     AggregateIdentity, BootstrapDiscoveryId, BootstrapDiscoveryRecord, BoundaryKind, BuildIdentity,
@@ -60,10 +65,10 @@ pub struct SelectionManifest {
     pub schema_version: u32,
     pub profile: OutputProfile,
     #[serde(default)]
-    pub reflection: Vec<ReflectionSelection>,
-    #[serde(default)]
     pub runtime_targets: BTreeSet<crate::runtime_selection::RuntimeDiscoveryTargetId>,
     pub compatibility: crate::runtime_selection::RuntimeCompatibilityOptions,
+    #[serde(default)]
+    pub reflection: Vec<ReflectionSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_consumer_coverage: Option<ExternalConsumerCoverageContract>,
     pub layout: SelectedOffsetLayout,
@@ -74,9 +79,9 @@ impl Default for SelectionManifest {
         Self {
             schema_version: SELECTION_SCHEMA_VERSION,
             profile: OutputProfile::FirstMilestone,
-            reflection: Vec::new(),
             runtime_targets: BTreeSet::new(),
             compatibility: crate::runtime_selection::RuntimeCompatibilityOptions::default(),
+            reflection: Vec::new(),
             external_consumer_coverage: None,
             layout: SelectedOffsetLayout::default(),
         }
@@ -428,12 +433,6 @@ pub enum ExternalConsumerMissingAuthority {
     RuntimeSemanticDiscovery,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestReviewLoad {
-    pub manifest: SelectionManifest,
-    pub migrated_from_schema: Option<u32>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReflectionSelection {
@@ -699,74 +698,10 @@ pub enum GeneratedProvenance {
 pub fn load_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("read selection manifest {}", path.display()))?;
-    let schema_version = toml::from_str::<toml::Value>(&contents)
-        .ok()
-        .and_then(|value| value.get("schema_version")?.as_integer())
-        .and_then(|value| u32::try_from(value).ok());
-    if schema_version == Some(4) {
-        anyhow::bail!(
-            "selection manifest schema 4 predates Runtime Publication Selection, the locked Combined Selected Offset Layout, and External Consumer Coverage; rebuild and save a schema-11 manifest instead of silently inserting publication intent"
-        );
-    }
-    if schema_version == Some(5) {
-        anyhow::bail!(
-            "selection manifest schema 5 predates locked Core layout items, Runtime Publication Selection, and External Consumer Coverage; create a schema-11 manifest"
-        );
-    }
-    if matches!(schema_version, Some(7 | 8 | 10)) {
-        anyhow::bail!(
-            "selection manifest schema {} requires explicit interactive migration to schema 11 so dependency-closed recipes, External Consumer Coverage, and per-row publication settings are reviewed",
-            schema_version.expect("matched schema")
-        );
-    }
-    let manifest: SelectionManifest = toml::from_str(&contents)
-        .with_context(|| format!("parse selection manifest {}", path.display()))?;
+    let manifest = deserialize_manifest(&contents)
+        .with_context(|| format!("parse YAML selection manifest {}", path.display()))?;
     validate_manifest(&manifest)?;
     Ok(manifest)
-}
-
-pub fn load_or_new_manifest_for_review(path: &Path) -> anyhow::Result<ManifestReviewLoad> {
-    if !path.exists() {
-        return Ok(ManifestReviewLoad {
-            manifest: SelectionManifest::default(),
-            migrated_from_schema: None,
-        });
-    }
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("read selection manifest {}", path.display()))?;
-    let schema_version = toml::from_str::<toml::Value>(&contents)
-        .ok()
-        .and_then(|value| value.get("schema_version")?.as_integer())
-        .and_then(|value| u32::try_from(value).ok());
-    if matches!(schema_version, Some(7 | 8 | 10)) {
-        let mut manifest: SelectionManifest = toml::from_str(&contents).with_context(|| {
-            format!(
-                "parse schema-{} selection manifest {}",
-                schema_version.expect("matched schema"),
-                path.display()
-            )
-        })?;
-        manifest.schema_version = SELECTION_SCHEMA_VERSION;
-        if matches!(schema_version, Some(7 | 8)) {
-            manifest.layout.insert_locked_core_items();
-        }
-        manifest.reconcile_layout()?;
-        validate_manifest(&manifest)?;
-        return Ok(ManifestReviewLoad {
-            manifest,
-            migrated_from_schema: schema_version,
-        });
-    }
-    if matches!(schema_version, Some(5 | 6)) {
-        anyhow::bail!(
-            "selection manifest schema {} cannot represent Runtime Publication Selection, locked Core identities, and External Consumer Coverage; create a schema-11 manifest",
-            schema_version.expect("matched schema")
-        );
-    }
-    Ok(ManifestReviewLoad {
-        manifest: load_manifest(path)?,
-        migrated_from_schema: None,
-    })
 }
 
 pub fn load_or_new_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
@@ -777,12 +712,32 @@ pub fn load_or_new_manifest(path: &Path) -> anyhow::Result<SelectionManifest> {
     }
 }
 
+fn deserialize_manifest(contents: &str) -> anyhow::Result<SelectionManifest> {
+    let options = serde_saphyr::options! {
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        strict_booleans: true,
+    };
+    serde_saphyr::from_str_with_options(contents, options)
+        .context("deserialize selection manifest YAML")
+}
+
+fn serialize_manifest(manifest: &SelectionManifest) -> anyhow::Result<String> {
+    let options = serde_saphyr::ser_options! {
+        indent_step: 2,
+        compact_list_indent: false,
+    };
+    serde_saphyr::to_string_with_options(manifest, options)
+        .context("serialize selection manifest YAML")
+}
+
 pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
     if manifest.schema_version != SELECTION_SCHEMA_VERSION {
         anyhow::bail!(
-            "unsupported selection manifest schema {} (expected {}); old manifests require explicit review and cannot be silently migrated",
+            "unsupported selection manifest schema {} (expected {}); create a schema-{} YAML manifest",
             manifest.schema_version,
-            SELECTION_SCHEMA_VERSION
+            SELECTION_SCHEMA_VERSION,
+            SELECTION_SCHEMA_VERSION,
         );
     }
     let mut names = BTreeMap::<&str, usize>::new();
@@ -1131,7 +1086,7 @@ fn invalid(reason: &str) -> SelectionResolution {
 
 pub fn save_manifest(path: &Path, manifest: &SelectionManifest) -> anyhow::Result<()> {
     validate_manifest(manifest)?;
-    let contents = toml::to_string_pretty(manifest).context("serialize selection manifest")?;
+    let contents = serialize_manifest(manifest)?;
     crate::sdk_snapshot::atomic_write(path, contents.as_bytes())
         .with_context(|| format!("write selection manifest {}", path.display()))
 }
@@ -1859,8 +1814,7 @@ pub fn save_and_generate(
     manifest_path: &Path,
     output_path: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let manifest_contents =
-        toml::to_string_pretty(manifest).context("serialize selection manifest")?;
+    let manifest_contents = serialize_manifest(manifest)?;
     save_manifest_bytes(manifest_path, manifest_contents.as_bytes())?;
     generate_artifacts(index, manifest, output_path)
 }
@@ -2082,17 +2036,15 @@ mod tests {
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
         assert_eq!(SELECTION_SCHEMA_VERSION, 11);
+        let current = serialize_manifest(&SelectionManifest::default()).unwrap();
         for legacy in [
-            "[[verified_offsets]]\nname='MANUAL'\nvalue=16",
-            "last_generated_sdk={game_version='old'}",
-            "[[offsets]]\nname='OLD'\naccepted_offset=16",
-            "[[reflection]]\nname='OLD'\nfallback='manual'",
+            "verified_offsets:\n  - name: MANUAL\n    value: 16",
+            "last_generated_sdk:\n  game_version: old",
+            "offsets:\n  - name: OLD\n    accepted_offset: 16",
+            "fallback: manual",
         ] {
-            let source = format!("schema_version=4\nprofile='first_milestone'\n{legacy}\n");
-            assert!(
-                toml::from_str::<SelectionManifest>(&source).is_err(),
-                "{source}"
-            );
+            let source = format!("{current}{legacy}\n");
+            assert!(deserialize_manifest(&source).is_err(), "{source}");
         }
     }
 
@@ -2111,8 +2063,8 @@ mod tests {
             ..SelectionManifest::default()
         });
         validate_manifest(&manifest).unwrap();
-        let encoded = toml::to_string_pretty(&manifest).unwrap();
-        let decoded: SelectionManifest = toml::from_str(&encoded).unwrap();
+        let encoded = serialize_manifest(&manifest).unwrap();
+        let decoded = deserialize_manifest(&encoded).unwrap();
         assert_eq!(decoded, manifest);
         let request = decoded.runtime_request().unwrap();
         assert!(
@@ -2122,7 +2074,41 @@ mod tests {
         assert!(request.compatibility.local_player_alias);
 
         let unknown = encoded.replace("local_pawn", "future_unknown_target");
-        assert!(toml::from_str::<SelectionManifest>(&unknown).is_err());
+        assert!(deserialize_manifest(&unknown).is_err());
+    }
+
+    #[test]
+    fn yaml_manifest_parser_rejects_ambiguous_yaml_features() {
+        let encoded = serialize_manifest(&SelectionManifest::default()).unwrap();
+        assert!(
+            deserialize_manifest(&format!("schema_version: 11\n{encoded}")).is_err(),
+            "duplicate mapping keys must be rejected"
+        );
+        assert!(
+            deserialize_manifest(&format!("{encoded}<<: {{}}\n")).is_err(),
+            "YAML merge keys must be rejected"
+        );
+        assert!(
+            deserialize_manifest(&format!("{encoded}---\n{encoded}")).is_err(),
+            "multiple YAML documents must be rejected"
+        );
+        assert!(
+            deserialize_manifest(
+                &encoded.replace("local_player_alias: false", "local_player_alias: yes")
+            )
+            .is_err(),
+            "YAML 1.1 boolean spellings must be rejected"
+        );
+    }
+
+    #[test]
+    fn checked_in_manifest_is_canonical_yaml() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("offset-selections.yaml");
+        let contents = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let manifest = load_manifest(&path).unwrap();
+        assert_eq!(serialize_manifest(&manifest).unwrap(), contents);
     }
 
     #[test]
@@ -2219,7 +2205,7 @@ mod tests {
             "the numeric-free coverage wire contract must reject unknown fields"
         );
 
-        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("offset-selections.toml");
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("offset-selections.yaml");
         let manifest = load_manifest(&manifest_path).unwrap();
         assert_eq!(manifest.external_consumer_coverage, Some(contract));
         validate_manifest_for_generation(&manifest).unwrap();
@@ -2256,7 +2242,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let path = root.join("selection.toml");
+        let path = root.join("selection.yaml");
         std::fs::create_dir_all(&root).unwrap();
         let mut manifest = SelectionManifest::default();
         let decoder = manifest
@@ -2285,9 +2271,9 @@ mod tests {
     }
 
     #[test]
-    fn schema_four_manifest_load_requires_explicit_review() {
+    fn toml_selection_manifests_are_not_supported() {
         let root = std::env::temp_dir().join(format!(
-            "offset_manifest_schema4_{}_{}",
+            "offset_manifest_toml_rejection_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2295,52 +2281,23 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("selection.toml");
+        let path = root.join("selection.yaml");
         std::fs::write(
             &path,
-            "schema_version=4\nprofile='first_milestone'\nreflection=[]\n",
+            "schema_version=11\nprofile='first_milestone'\nreflection=[]\n",
         )
         .unwrap();
         let error = load_manifest(&path).unwrap_err();
-        assert!(error.to_string().contains("schema 4"));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn schema_five_is_too_old_for_interactive_migration() {
-        let root = std::env::temp_dir().join(format!(
-            "offset_manifest_schema5_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("selection.toml");
-        std::fs::write(
-            &path,
-            "schema_version=5\nprofile='first_milestone'\nruntime_targets=['local_pawn']\n[compatibility]\nlocal_player_alias=false\n",
-        )
-        .unwrap();
-
         assert!(
-            load_manifest(&path)
-                .unwrap_err()
-                .to_string()
-                .contains("schema 5")
+            error.to_string().contains("parse YAML selection manifest"),
+            "{error:#}"
         );
-        let error = load_or_new_manifest_for_review(&path)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("schema 5"), "{error}");
-        assert!(error.contains("schema-11"), "{error}");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn schema_seven_eight_and_ten_manifests_migrate_only_through_explicit_review() {
-        for legacy_schema in [7, 8, 10] {
+    fn noncurrent_yaml_schemas_are_rejected_without_compatibility() {
+        for legacy_schema in [4, 5, 7, 8, 10] {
             let root = std::env::temp_dir().join(format!(
                 "offset_manifest_schema{legacy_schema}_{}_{}",
                 std::process::id(),
@@ -2350,39 +2307,23 @@ mod tests {
                     .as_nanos()
             ));
             std::fs::create_dir_all(&root).unwrap();
-            let path = root.join("selection.toml");
-            let mut legacy = reviewed_manifest(SelectionManifest {
+            let path = root.join("selection.yaml");
+            let legacy = reviewed_manifest(SelectionManifest {
                 schema_version: legacy_schema,
                 runtime_targets: [crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList]
                     .into_iter()
                     .collect(),
                 ..SelectionManifest::default()
             });
-            if matches!(legacy_schema, 7 | 8) {
-                legacy
-                    .layout
-                    .groups
-                    .retain(|group| group.name != crate::selected_layout::CORE_GROUP);
-            }
-            std::fs::write(&path, toml::to_string_pretty(&legacy).unwrap()).unwrap();
+            std::fs::write(&path, serialize_manifest(&legacy).unwrap()).unwrap();
 
-            assert!(load_manifest(&path).is_err());
-            let review = load_or_new_manifest_for_review(&path).unwrap();
-            assert_eq!(review.migrated_from_schema, Some(legacy_schema));
-            assert_eq!(review.manifest.schema_version, SELECTION_SCHEMA_VERSION);
-            assert_eq!(review.manifest.runtime_targets, legacy.runtime_targets);
+            let error = load_manifest(&path).unwrap_err();
             assert_eq!(
-                review
-                    .manifest
-                    .layout
-                    .groups
-                    .iter()
-                    .find(|group| group.name == crate::selected_layout::CORE_GROUP)
-                    .unwrap()
-                    .items,
-                crate::selected_layout::CORE_ITEMS.map(str::to_owned)
+                error.to_string(),
+                format!(
+                    "unsupported selection manifest schema {legacy_schema} (expected {SELECTION_SCHEMA_VERSION}); create a schema-{SELECTION_SCHEMA_VERSION} YAML manifest"
+                )
             );
-            validate_manifest(&review.manifest).unwrap();
             let _ = std::fs::remove_dir_all(root);
         }
     }
@@ -2522,7 +2463,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let manifest_path = root.join("selections.toml");
+        let manifest_path = root.join("selections.yaml");
         let output = root.join("offsets.rs");
         std::fs::write(&output, b"old rust\n").unwrap();
         let manifest = reviewed_manifest(SelectionManifest {

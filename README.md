@@ -20,9 +20,8 @@ cargo build --release --bin dumper
 ## Dump the SDK and selected offsets
 
 This is the normal interactive workflow. It uses the reviewed Pattern Catalog
-and a reviewed schema-11 `offset-selections.toml` manifest. Existing schema-7/8/10
-manifests open in the TUI for explicit migration review; older schemas require
-a new reviewed manifest.
+and a reviewed schema-11 `offset-selections.yaml` manifest. Only schema-11 YAML
+is accepted; TOML and earlier schemas are rejected without migration.
 
 ```powershell
 $output = ".\output-selected-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
@@ -31,7 +30,7 @@ $output = ".\output-selected-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
   --memory-transport process `
   --semantic-discovery `
   --pattern-catalog .\pattern-catalog.yaml `
-  --selections .\offset-selections.toml `
+  --selections .\offset-selections.yaml `
   --output $output
 ```
 
@@ -74,7 +73,7 @@ Use a new output directory for each live run.
 ## Dump the fixed Core Offset Catalog
 
 This noninteractive route generates the fixed production catalog and optional
-Runtime Enrichment. It does not consume `offset-selections.toml`.
+Runtime Enrichment. It does not consume `offset-selections.yaml`.
 
 ```powershell
 $output = ".\output-core-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
@@ -124,7 +123,7 @@ publish exact reflected Property Offsets:
 ```powershell
 .\target\release\dumper.exe offset-generator `
   --index "$output\sdk-index.json" `
-  --selections .\offset-selections.toml `
+  --selections .\offset-selections.yaml `
   --output .\selected-offsets.rs
 ```
 
@@ -148,7 +147,7 @@ The SDK index must use schema 18. Earlier schemas cannot express the required
 registry roles/layouts, coordinate kinds, bounded-probe scope, and complete-walk
 accounting and are rejected rather than promoted.
 A semantic index must contain complete eager outcomes for all supported runtime
-targets; `offset-selections.toml` chooses only which outcomes to publish. A pinned index instead
+targets; `offset-selections.yaml` chooses only which outcomes to publish. A pinned index instead
 requires its capture-bound sibling Canonical Name Overlay and supports only
 exact reflected Property Offset publication.
 
@@ -157,7 +156,7 @@ Open the TUI:
 ```powershell
 .\target\release\dumper.exe offset-generator `
   --index .\output-selected\sdk-index.json `
-  --selections .\offset-selections.toml `
+  --selections .\offset-selections.yaml `
   --output .\output-selected\selected-offsets.rs
 ```
 
@@ -201,7 +200,7 @@ Generate immediately from an already reviewed manifest:
 ```powershell
 .\target\release\dumper.exe offset-generator `
   --index .\output-selected\sdk-index.json `
-  --selections .\offset-selections.toml `
+  --selections .\offset-selections.yaml `
   --output .\output-selected\selected-offsets.rs `
   --generate
 ```

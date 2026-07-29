@@ -119,7 +119,7 @@ This is an intentional compile-time/schema-version break from the prior flat
 scalar catalog. No legacy `GNAMES`, `GOBJECTS`, or GNames geometry aliases are
 retained with their old scalar types.
 
-The production full pipeline does not load `offset-selections.toml` or any other
+The production full pipeline does not load `offset-selections.yaml` or any other
 Offset Selection Manifest. Its five core outputs and optional Runtime
 Enrichment tree are fixed domain contracts. Arbitrary reflected/gameplay
 offsets remain discoverable in the SDK and manageable through the separate

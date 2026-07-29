@@ -13,7 +13,7 @@ param(
     [string]$Process = "TslGame.exe",
     [string]$Driver = "127.0.0.1:9095",
     [string]$PatternCatalog = "pattern-catalog.yaml",
-    [string]$Selections = "offset-selections.toml",
+    [string]$Selections = "offset-selections.yaml",
     [Nullable[int]]$RuntimeSampleLimit,
     [Nullable[int]]$RuntimeIntervalMs,
     [switch]$DumpPe,

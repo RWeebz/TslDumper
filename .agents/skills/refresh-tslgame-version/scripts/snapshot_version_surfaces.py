@@ -141,24 +141,62 @@ def parse_rust_surface(root: Path, relative: str) -> dict[str, object]:
     return record
 
 
-def count_starred_selectors(value: object) -> int:
-    if isinstance(value, dict):
-        count = 0
-        for key, child in value.items():
-            if key in {"owner", "property"} and isinstance(child, str) and child.startswith("*"):
-                count += 1
-            count += count_starred_selectors(child)
-        return count
-    if isinstance(value, list):
-        return sum(count_starred_selectors(child) for child in value)
-    return 0
-
-
 def toml_record(root: Path, relative: str) -> tuple[dict[str, object], dict[str, object]]:
     path = root / relative
     with path.open("rb") as handle:
         parsed = tomllib.load(handle)
     return file_record(root, path), parsed
+
+
+def parse_offset_selections(path: Path) -> dict[str, object]:
+    """Read the fields used by version snapshots from canonical Dumper YAML."""
+    schema_version: int | None = None
+    profile: str | None = None
+    runtime_targets: list[str] = []
+    reflection_selection_count = 0
+    starred_selector_component_count = 0
+    section: str | None = None
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        if not raw_line.startswith((" ", "\t")):
+            match = re.fullmatch(r"([a-z_]+):(?:\s*(.*))?", raw_line)
+            if not match:
+                raise ValueError(f"unsupported top-level selection YAML line: {raw_line!r}")
+            section, raw_value = match.groups()
+            raw_value = (raw_value or "").strip()
+            if section == "schema_version":
+                schema_version = int(raw_value)
+            elif section == "profile":
+                profile = unquote(raw_value)
+            elif section == "runtime_targets" and raw_value not in {"", "[]"}:
+                raise ValueError("runtime_targets must use canonical block-sequence YAML")
+            continue
+
+        if section == "runtime_targets":
+            match = re.fullmatch(r"  -\s+(.+)", raw_line)
+            if match:
+                runtime_targets.append(unquote(match.group(1)))
+            continue
+
+        if section != "reflection":
+            continue
+        if re.fullmatch(r"  -\s+name:\s+.+", raw_line):
+            reflection_selection_count += 1
+        match = re.fullmatch(r"\s+(owner|property):\s+(.+)", raw_line)
+        if match and unquote(match.group(2)).startswith("*"):
+            starred_selector_component_count += 1
+
+    if schema_version is None or profile is None:
+        raise ValueError("selection YAML is missing schema_version or profile")
+    return {
+        "schema_version": schema_version,
+        "profile": profile,
+        "runtime_targets": runtime_targets,
+        "reflection_selection_count": reflection_selection_count,
+        "starred_selector_component_count": starred_selector_component_count,
+    }
 
 
 def git_status(root: Path) -> list[str]:
@@ -178,7 +216,7 @@ def build_snapshot(root: Path) -> dict[str, object]:
     required = [
         root / "pattern-catalog.yaml",
         root / "canonical-name-catalog.toml",
-        root / "offset-selections.toml",
+        root / "offset-selections.yaml",
         *(root / relative for relative in SURFACE_FILES),
     ]
     missing = [str(path) for path in required if not path.is_file()]
@@ -202,16 +240,9 @@ def build_snapshot(root: Path) -> dict[str, object]:
         "alias_ids": sorted(str(alias.get("id")) for alias in aliases),
     }
 
-    selections_file, selections = toml_record(root, "offset-selections.toml")
-    reflection = selections.get("reflection", [])
-    selections_summary = {
-        "file": selections_file,
-        "schema_version": selections.get("schema_version"),
-        "profile": selections.get("profile"),
-        "runtime_targets": selections.get("runtime_targets", []),
-        "reflection_selection_count": len(reflection),
-        "starred_selector_component_count": count_starred_selectors(reflection),
-    }
+    selections_path = root / "offset-selections.yaml"
+    selections_summary = parse_offset_selections(selections_path)
+    selections_summary["file"] = file_record(root, selections_path)
 
     fixtures = []
     for relative in FIXTURE_DIRS:

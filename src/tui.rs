@@ -571,19 +571,6 @@ impl TuiState {
         state
     }
 
-    fn apply_migration_notice(&mut self, migrated_from_schema: Option<u32>) {
-        let Some(schema) = migrated_from_schema else {
-            return;
-        };
-        self.dirty = true;
-        self.active_pane = Pane::Saved;
-        self.saved_view = SavedView::Layout;
-        self.message = format!(
-            "schema-{schema} manifest loaded for schema-{} review; assign every Unassigned item before generation and save explicitly",
-            crate::offset_generator::SELECTION_SCHEMA_VERSION
-        );
-    }
-
     pub fn selected_browser_row(&self) -> Option<&BrowserRow> {
         self.selected_browser_tree_row()
             .and_then(|row| match &row.node {
@@ -2926,7 +2913,6 @@ pub fn run(
     manifest: SelectionManifest,
     manifest_path: PathBuf,
     output_path: PathBuf,
-    migrated_from_schema: Option<u32>,
 ) -> anyhow::Result<()> {
     run_with_presentation(
         index,
@@ -2934,7 +2920,6 @@ pub fn run(
         manifest,
         manifest_path,
         output_path,
-        migrated_from_schema,
     )
 }
 
@@ -2944,7 +2929,6 @@ pub fn run_with_presentation(
     manifest: SelectionManifest,
     manifest_path: PathBuf,
     output_path: PathBuf,
-    migrated_from_schema: Option<u32>,
 ) -> anyhow::Result<()> {
     run_with_presentation_and_scope(
         index,
@@ -2953,7 +2937,6 @@ pub fn run_with_presentation(
         manifest,
         manifest_path,
         output_path,
-        migrated_from_schema,
     )
 }
 
@@ -2964,7 +2947,6 @@ pub fn run_with_presentation_and_scope(
     manifest: SelectionManifest,
     manifest_path: PathBuf,
     output_path: PathBuf,
-    migrated_from_schema: Option<u32>,
 ) -> anyhow::Result<()> {
     tracing::info!(stage = "Indexing", "Offset Generator startup");
     let mut state = TuiState::new_with_presentation_and_scope(
@@ -2977,7 +2959,6 @@ pub fn run_with_presentation_and_scope(
     );
     tracing::info!(stage = "Ready", "Offset Generator startup");
     let mut terminal = TerminalSession::enter()?;
-    state.apply_migration_notice(migrated_from_schema);
     while !state.should_quit {
         terminal.terminal.draw(|frame| draw(frame, &mut state))?;
         if state.advance_save_progress() {
@@ -3000,11 +2981,9 @@ pub fn run_runtime_selection(
     index: SdkSnapshot,
     manifest: SelectionManifest,
     manifest_path: PathBuf,
-    migrated_from_schema: Option<u32>,
 ) -> anyhow::Result<RuntimeSelectionAction> {
     let mut terminal = TerminalSession::enter()?;
     let mut state = TuiState::new_for_runtime_selection(index, manifest, manifest_path);
-    state.apply_migration_notice(migrated_from_schema);
     while !state.should_quit {
         terminal.terminal.draw(|frame| draw(frame, &mut state))?;
         if state.advance_save_progress() {
@@ -3913,7 +3892,7 @@ mod tests {
         TuiState::new(
             fixture(),
             SelectionManifest::default(),
-            "manifest.toml".into(),
+            "manifest.yaml".into(),
             "offsets.rs".into(),
         )
     }
@@ -4013,7 +3992,7 @@ mod tests {
             index,
             presentation,
             SelectionManifest::default(),
-            root.join("manifest.toml"),
+            root.join("manifest.yaml"),
             root.join("offsets.rs"),
         );
         assert_eq!(
@@ -4121,7 +4100,7 @@ mod tests {
             .unwrap();
         let before_save = state.manifest.clone();
         state.save_only().unwrap();
-        let loaded = crate::offset_generator::load_manifest(&root.join("manifest.toml")).unwrap();
+        let loaded = crate::offset_generator::load_manifest(&root.join("manifest.yaml")).unwrap();
         assert_eq!(loaded, before_save);
         assert!(matches!(
             &loaded.reflection[1].selector,
@@ -4249,7 +4228,7 @@ mod tests {
         let mut state = TuiState::new(
             snapshot,
             SelectionManifest::default(),
-            "manifest.toml".into(),
+            "manifest.yaml".into(),
             "offsets.rs".into(),
         );
         select(&mut state, "Mode");
@@ -4693,7 +4672,7 @@ mod tests {
         let mut state = TuiState::new(
             eager_fixture(),
             SelectionManifest::default(),
-            directory.join("manifest.toml"),
+            directory.join("manifest.yaml"),
             directory.join("offsets.rs"),
         );
 
@@ -4800,7 +4779,7 @@ mod tests {
             .as_nanos();
         let directory =
             std::env::temp_dir().join(format!("dumper_tui_{}_{}", std::process::id(), nonce));
-        let manifest_path = directory.join("offset-selections.toml");
+        let manifest_path = directory.join("offset-selections.yaml");
         let output_path = directory.join("offsets.rs");
         let mut state = TuiState::new(
             eager_fixture(),
@@ -4965,7 +4944,7 @@ mod tests {
         let mut state = TuiState::new_for_runtime_selection(
             fixture(),
             SelectionManifest::default(),
-            directory.join("manifest.toml"),
+            directory.join("manifest.yaml"),
         );
 
         let header = rendered(&mut state);
@@ -5000,7 +4979,7 @@ mod tests {
         let mut state = TuiState::new_for_runtime_selection(
             fixture(),
             SelectionManifest::default(),
-            directory.join("manifest.toml"),
+            directory.join("manifest.yaml"),
         );
 
         state.handle_key(KeyCode::Char('s'));
@@ -5028,7 +5007,7 @@ mod tests {
             std::process::id(),
             nonce
         ));
-        let manifest_path = directory.join("manifest.toml");
+        let manifest_path = directory.join("manifest.yaml");
         let mut state = TuiState::new_for_runtime_selection(
             fixture(),
             SelectionManifest::default(),

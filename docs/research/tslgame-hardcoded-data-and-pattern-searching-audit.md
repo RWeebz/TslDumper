@@ -25,7 +25,7 @@ The CLI has no automatic fallback between production authority models.
 
 - Command selection makes `BuildPinned` the default and selects `SemanticDiscovery` only when explicitly requested ([`src/main.rs`](../../src/main.rs#L220-L250)).
 - The default branch calls `pinned_sdk::capture_live`, retaining the reviewed build-pinned contract through publication ([`src/main.rs`](../../src/main.rs#L392-L448)).
-- The semantic branch requires a Pattern Catalog and rejects a supplied selection manifest for the full semantic route ([`src/main.rs`](../../src/main.rs#L451-L511)). In particular, the production full semantic pipeline does not consume `offset-selections.toml`; selection remains a detached/TUI concern.
+- The semantic branch requires a Pattern Catalog and rejects a supplied selection manifest for the full semantic route ([`src/main.rs`](../../src/main.rs#L451-L511)). In particular, the production full semantic pipeline does not consume `offset-selections.yaml`; selection remains a detached/TUI concern.
 - Startup requires both the canonical-name catalog and the Pattern Catalog at their mandatory paths ([`src/main.rs`](../../src/main.rs#L716-L727)).
 
 This agrees with the normative rule that implicit execution and `run` use Reviewed Build-Pinned SDK Authority, while `run --semantic-discovery` uses Current-Invocation Semantic Authority, with no automatic rescue from one model into the other ([`docs/CONTEXT.md`](../CONTEXT.md#L8-L33)).
@@ -135,7 +135,7 @@ The canonical-name module loads the required catalog, requires a compatible buil
 
 ### 5.2 Offset Manifest / selection file
 
-The current [`offset-selections.toml`](../../offset-selections.toml#L9-L445) contains 33 reflection selection entries. Its exact owner/property selector paths contain 27 hashed components. The file also names three runtime targets—`local_pawn`, `camera_manager`, and `root_component`—and arranges requested outputs into consumer layout groups ([`offset-selections.toml`](../../offset-selections.toml#L1-L7), [`offset-selections.toml`](../../offset-selections.toml#L447-L535)).
+The current [`offset-selections.yaml`](../../offset-selections.yaml) contains 106 reflection selection entries. Its exact owner/property selector paths contain 54 hashed components. The file also names four runtime targets—`local_pawn`, `camera_manager`, `root_component`, and `component_transform`—and arranges requested outputs into consumer layout groups ([`offset-selections.yaml`](../../offset-selections.yaml#L3), [`offset-selections.yaml`](../../offset-selections.yaml#L1076)).
 
 The manifest asks for semantic results but does **not** store the resulting numeric offsets. Its stable aliases, exact/hashed declaration selectors, runtime target names, compatibility setting, and layout are consumer intent. The full semantic CLI route expressly rejects a selection manifest ([`src/main.rs`](../../src/main.rs#L451-L459)); it is not a hidden input to the fixed production Core Offset Catalog.
 
