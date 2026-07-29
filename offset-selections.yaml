@@ -340,6 +340,14 @@ reflection:
           owner_kind: class
           owner: TslTrainingWorldMapWidget
           property: TrainingMapGrid
+  - name: RECENTLY_RENDERED
+    selector:
+      kind: exact_path
+      path:
+        - package: Engine
+          owner_kind: class
+          owner: SkinnedMeshComponent
+          property: "*678dbccd73"
   - name: B_ALWAYS_CREATE_PHYSICS_STATE
     selector:
       kind: exact_path
@@ -1238,6 +1246,9 @@ layout:
     - name: Training
       items:
         - TRAINING_MAP_GRID
+    - name: Rendering
+      items:
+        - RECENTLY_RENDERED
     - name: Suspicious
       items:
         - GRAVITY_SCALE
