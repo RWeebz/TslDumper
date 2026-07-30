@@ -23,6 +23,7 @@ mod pe_dumper;
 mod pinned_sdk;
 mod pipeline_debug;
 mod reflection_layout;
+mod runtime_catalog_refresh;
 #[allow(dead_code)] // Retained out-of-scope component detectors remain replay-tested.
 mod runtime_offsets;
 mod runtime_publication;
@@ -80,7 +81,7 @@ enum Commands {
     /// Initialize or inspect the closed Pattern Catalog input
     #[command(name = "pattern-catalog")]
     PatternCatalog(PatternCatalogArgs),
-    /// Browse schema-18 semantic or pinned SDK indexes and curate allowed offsets
+    /// Browse schema-19 semantic or pinned SDK indexes and curate allowed offsets
     #[command(name = "offset-generator")]
     OffsetGenerator(OffsetGeneratorArgs),
     /// Query and traverse an SDK index noninteractively with stable JSON output
@@ -211,7 +212,7 @@ struct PatternCatalogInitArgs {
 
 #[derive(Args, Debug, Clone)]
 struct OffsetGeneratorArgs {
-    /// Existing schema-18 SDK index (pinned indexes require a sibling canonical overlay)
+    /// Existing schema-19 SDK index (pinned indexes require a sibling canonical overlay)
     #[arg(long, default_value = "output/sdk-index.json")]
     index: PathBuf,
     /// Rolling YAML offset selection manifest
@@ -522,8 +523,12 @@ fn run_semantic_full(args: LiveArgs) -> anyhow::Result<()> {
                 "the fixed semantic publication pipeline does not consume --selections; use the separate offset-generator/TUI workflow for additional reflected fields"
             );
         }
-    } else if args.force_output || args.debug_discovery {
-        anyhow::bail!("--force-output and --debug-discovery require --generate");
+    } else if args.force_output {
+        anyhow::bail!("--force-output requires --generate");
+    } else if args.debug_discovery && !interactive_terminal() {
+        anyhow::bail!(
+            "--debug-discovery without --generate requires an interactive semantic terminal"
+        );
     }
     let pattern_catalog = args
         .pattern_catalog
@@ -587,6 +592,52 @@ fn run_selected_semantic_workflow(
             .as_deref()
             .unwrap_or_else(|| Path::new(DEFAULT_SELECTIONS)),
     )?;
+    if interactive_terminal() {
+        let mut recapture_attempt = 0_u32;
+        loop {
+            tracing::info!(
+                stage = "Locating TslGame",
+                recapture_attempt,
+                "Starting SDK-first interactive semantic capture"
+            );
+            let session = capture_interactive_sdk_baseline(
+                &args.capture,
+                pattern_catalog,
+                output,
+                &index_path,
+                args.debug_discovery,
+            )?;
+            tracing::info!(
+                sdk_packages = session.snapshot.packages.len(),
+                names_accepted = session.summary.names_accepted,
+                objects_accepted = session.summary.objects_accepted,
+                index = %index_path.display(),
+                "SDK baseline is durable and detached; opening Runtime Publication Selection"
+            );
+            let manifest = offset_generator::load_or_new_manifest(&selections_path)
+                .context("load the Runtime Publication Selection manifest")?;
+            match tui::run_runtime_selection_with_refresh(
+                session.snapshot,
+                manifest,
+                selections_path.clone(),
+                index_path.clone(),
+                selected_rust_path.clone(),
+                session.refresh_capability,
+            )? {
+                tui::RuntimeSelectionAction::Recapture => {
+                    recapture_attempt = recapture_attempt.saturating_add(1);
+                    tracing::info!(
+                        stage = "Detached",
+                        recapture_attempt,
+                        "Complete SDK recapture requested from detached review"
+                    );
+                }
+                tui::RuntimeSelectionAction::SaveOnly(_)
+                | tui::RuntimeSelectionAction::SaveAndPublish(_) => return Ok(()),
+            }
+        }
+    }
+
     let manifest_existed = selections_path.is_file();
     let capture = capture_until_review_complete(|recapture_attempt| {
         tracing::info!(
@@ -667,6 +718,318 @@ fn run_selected_semantic_workflow(
         "Published the combined Core, Core-supporting, and caller-selected Offset Catalog"
     );
     Ok(())
+}
+
+struct InteractiveSemanticSession {
+    snapshot: SdkSnapshot,
+    refresh_capability: runtime_catalog_refresh::RuntimeRefreshCapability,
+    summary: sdk_runtime::TraversalSummary,
+}
+
+fn capture_interactive_sdk_baseline(
+    args: &CaptureArgs,
+    pattern_catalog_path: &Path,
+    output: &Path,
+    index_path: &Path,
+    debug_discovery: bool,
+) -> anyhow::Result<InteractiveSemanticSession> {
+    let canonical_catalog = canonical_names::ValidatedCanonicalCatalog::load_reviewed()
+        .context("load the required Canonical Name Catalog before SDK capture")?;
+    let pattern_catalog = pattern_catalog::ValidatedPatternCatalog::load(pattern_catalog_path)
+        .with_context(|| {
+            format!(
+                "load and validate Pattern Catalog before attachment: {}",
+                pattern_catalog_path.display()
+            )
+        })?;
+    pattern_catalog
+        .require_capture_coverage()
+        .context("require complete Pattern Catalog coverage before attachment")?;
+    std::fs::create_dir_all(output)
+        .with_context(|| format!("create SDK output directory {}", output.display()))?;
+    let staging = managed_publication::StagingDirectory::create(output)?;
+    let sdk_output = staging.path();
+    let sdk_index = sdk_output.join("sdk-index.json");
+    let tuning = MemoryTuning::default();
+    tuning.validate()?;
+    memory::configure_compute_workers(tuning.compute_workers)?;
+    let target = select_validated_unreal_target(&LiveUnrealTargetAdapter { args, tuning })?;
+    let pid = target.attached.pid;
+    let process_creation_identity = memory::process_creation_identity(pid)
+        .context("capture the selected process-lifetime identity")?;
+    let expected_module_identity = target.module.identity;
+    let expected_module_base = target.attached.module_base;
+    let runtime_sampling = capture_profile::RuntimeSampling {
+        component_sample_limit: args
+            .runtime_sample_limit
+            .unwrap_or(DEFAULT_RUNTIME_SAMPLE_LIMIT),
+        temporal_interval_millis: args
+            .runtime_interval_ms
+            .unwrap_or(DEFAULT_RUNTIME_INTERVAL_MS),
+    };
+    runtime_sampling.validate()?;
+    let request =
+        capture_profile::CaptureRequest::eager_runtime().with_runtime_sampling(runtime_sampling);
+    let game_version =
+        game_version::detect_from_memory(&target.attached.memory, target.attached.module_base)
+            .context("detect live TslGame version metadata")?;
+    let result = live_capture::LiveCapture::new(
+        &target.attached.memory,
+        target.attached.module_base,
+        &target.module,
+        &pattern_catalog,
+        request,
+        game_version,
+        target.attached.tuning,
+    )
+    .capture()
+    .context("capture the durable SDK baseline before interactive runtime refresh")?;
+    require_dumpable_snapshot(&result.capture.snapshot, &result.summary)?;
+    if args.dump_pe {
+        let path = sdk_output.join("TslGame_dump.exe");
+        PeDumper::new(&target.attached.memory, target.attached.module_base)
+            .dump_to_file(&path)
+            .with_context(|| format!("write optional PE dump {}", path.display()))?;
+    }
+    result.capture.snapshot.emit_with_registries(
+        RequestedOutputs {
+            cpp_directory: Some(sdk_output.to_path_buf()),
+            index_path: Some(sdk_index),
+        },
+        Some(&result.capture.registries),
+        &canonical_catalog,
+    )?;
+    managed_publication::promote_sdk(sdk_output, output, args.dump_pe)
+        .context("transactionally publish the SDK baseline before opening the TUI")?;
+    let published_index = output.join("sdk-index.json");
+    if index_path != published_index {
+        std::fs::copy(&published_index, index_path).with_context(|| {
+            format!(
+                "copy the detached SDK index to requested compatibility path {}",
+                index_path.display()
+            )
+        })?;
+    }
+    let baseline = SdkSnapshot::load(index_path)
+        .context("reload and verify the published SDK baseline before opening the TUI")?;
+    let summary = result.summary;
+    let runtime_handoff = result.runtime_handoff;
+    drop(result.capture);
+    drop(target.module);
+    drop(target.attached);
+    tracing::info!(
+        pid,
+        index = %index_path.display(),
+        "SDK baseline is durable and the initial attachment is closed before TUI input"
+    );
+
+    let refresh_args = args.clone();
+    let refresh_catalog = pattern_catalog.clone();
+    let adapter = runtime_catalog_refresh::LiveRuntimeCatalogRefreshAdapter::new(
+        move |request: runtime_catalog_refresh::RuntimeCatalogRefreshRequest,
+              emit: &mut dyn FnMut(runtime_catalog_refresh::RuntimeRefreshAdapterEvent),
+              cancellation: &runtime_catalog_refresh::RuntimeRefreshCancellation| {
+            run_live_runtime_refresh_attempt(
+                &refresh_args,
+                &refresh_catalog,
+                &runtime_handoff,
+                pid,
+                process_creation_identity,
+                expected_module_identity,
+                expected_module_base,
+                request,
+                emit,
+                cancellation,
+            )
+        },
+    );
+    let refresh_capability = runtime_catalog_refresh::RuntimeRefreshCapability::new_with_debug(
+        &baseline,
+        adapter,
+        debug_discovery,
+    )?;
+    Ok(InteractiveSemanticSession {
+        snapshot: baseline,
+        refresh_capability,
+        summary,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live_runtime_refresh_attempt(
+    args: &CaptureArgs,
+    pattern_catalog: &pattern_catalog::ValidatedPatternCatalog,
+    runtime_handoff: &live_capture::RuntimeHandoff,
+    pid: u32,
+    expected_process_creation_identity: u64,
+    expected_module_identity: engine::ModuleIdentity,
+    expected_module_base: u64,
+    request: runtime_catalog_refresh::RuntimeCatalogRefreshRequest,
+    emit: &mut dyn FnMut(runtime_catalog_refresh::RuntimeRefreshAdapterEvent),
+    cancellation: &runtime_catalog_refresh::RuntimeRefreshCancellation,
+) -> runtime_catalog_refresh::RuntimeRefreshAdapterOutcome {
+    use runtime_catalog_refresh::{
+        RuntimeRefreshAdapterEvent, RuntimeRefreshStage, RuntimeRefreshStatus,
+        RuntimeRefreshTerminal,
+    };
+
+    if cancellation.is_requested() {
+        return runtime_catalog_refresh::RuntimeRefreshAdapterOutcome {
+            terminal: RuntimeRefreshTerminal::Cancelled {
+                diagnostic: "runtime refresh cancelled before reattachment".into(),
+            },
+            detached: true,
+        };
+    }
+    emit(RuntimeRefreshAdapterEvent::stage(
+        RuntimeRefreshStage::Reattaching,
+        RuntimeRefreshStatus::Running,
+        format!("reattaching to captured PID {pid} without process-name fallback"),
+    ));
+    let attempt = (|| -> anyhow::Result<live_capture::RuntimePublicationCapture> {
+        let creation_identity = memory::process_creation_identity(pid)
+            .context("revalidate captured PID process-lifetime identity")?;
+        if creation_identity != expected_process_creation_identity {
+            anyhow::bail!(
+                "captured PID {pid} now identifies a different process lifetime; perform a complete SDK recapture"
+            );
+        }
+        if cancellation.is_requested() {
+            emit(RuntimeRefreshAdapterEvent::stage(
+                RuntimeRefreshStage::Detaching,
+                RuntimeRefreshStatus::Cancelling,
+                "cancellation acknowledged after process-lifetime validation",
+            ));
+            anyhow::bail!("Runtime Catalog Refresh cancelled after process-lifetime validation");
+        }
+        let attached = attach_capture_target(args, MemoryTuning::default(), Some(pid))
+            .context("reattach the captured PID for Runtime Catalog Refresh")?;
+        if cancellation.is_requested() {
+            emit(RuntimeRefreshAdapterEvent::stage(
+                RuntimeRefreshStage::Detaching,
+                RuntimeRefreshStatus::Cancelling,
+                "cancellation acknowledged after PID-pinned reattachment",
+            ));
+            anyhow::bail!("Runtime Catalog Refresh cancelled after PID-pinned reattachment");
+        }
+        emit(RuntimeRefreshAdapterEvent::stage(
+            RuntimeRefreshStage::ValidatingModule,
+            RuntimeRefreshStatus::Running,
+            "validating module base, readable PE identity, and SDK build provenance",
+        ));
+        let module = bootstrap::capture_executable_sections_with_policy(
+            &attached.memory,
+            attached.module_base,
+            args.section_capture_policy(),
+        )
+        .context("capture and validate the reattached TslGame module")?;
+        if cancellation.is_requested() {
+            emit(RuntimeRefreshAdapterEvent::stage(
+                RuntimeRefreshStage::Detaching,
+                RuntimeRefreshStatus::Cancelling,
+                "cancellation acknowledged after bounded module validation",
+            ));
+            anyhow::bail!("Runtime Catalog Refresh cancelled after module validation");
+        }
+        if attached.pid != pid {
+            anyhow::bail!(
+                "runtime refresh attached PID {}, expected captured PID {pid}",
+                attached.pid
+            );
+        }
+        if attached.module_base != expected_module_base {
+            anyhow::bail!(
+                "runtime refresh module base changed from 0x{expected_module_base:016X} to 0x{:016X}; perform a complete SDK recapture",
+                attached.module_base
+            );
+        }
+        if module.identity != expected_module_identity
+            || module.identity != request.baseline.provenance.build.module
+        {
+            anyhow::bail!(
+                "runtime refresh module identity {} does not match captured SDK build {}; perform a complete SDK recapture",
+                module.identity,
+                request.baseline.provenance.build.module
+            );
+        }
+        let capture = live_capture::LiveRuntimeCapture::new_with_refresh_id(
+            &attached.memory,
+            attached.module_base,
+            &module,
+            pattern_catalog,
+            request.baseline,
+            runtime_handoff,
+            request.refresh_id,
+        )
+        .capture_for_refresh(emit, cancellation);
+        emit(RuntimeRefreshAdapterEvent::stage(
+            RuntimeRefreshStage::Detaching,
+            RuntimeRefreshStatus::Running,
+            "dropping the runtime process/module attachment before catalog acceptance",
+        ));
+        drop(module);
+        drop(attached);
+        capture
+    })();
+
+    match attempt {
+        Ok(capture) if cancellation.is_requested() => {
+            runtime_catalog_refresh::RuntimeRefreshAdapterOutcome {
+                terminal: RuntimeRefreshTerminal::Cancelled {
+                    diagnostic:
+                        "runtime refresh cancellation completed after safe detachment; provisional evidence was discarded"
+                            .into(),
+                },
+                detached: true,
+            }
+        }
+        Ok(capture) => runtime_catalog_refresh::RuntimeRefreshAdapterOutcome {
+            terminal: RuntimeRefreshTerminal::Completed {
+                candidate: Box::new(capture.snapshot),
+                debug_candidates: capture.debug_candidates,
+            },
+            detached: true,
+        },
+        Err(error) if cancellation.is_requested() => {
+            runtime_catalog_refresh::RuntimeRefreshAdapterOutcome {
+                terminal: RuntimeRefreshTerminal::Cancelled {
+                    diagnostic: format!(
+                        "runtime refresh cancelled and detached at a safe checkpoint: {error:#}"
+                    ),
+                },
+                detached: true,
+            }
+        }
+        Err(error) => {
+            let diagnostic = format!("{error:#}");
+            let recapture_required = runtime_refresh_error_requires_recapture(&diagnostic);
+            runtime_catalog_refresh::RuntimeRefreshAdapterOutcome {
+                terminal: RuntimeRefreshTerminal::Failed {
+                    diagnostic,
+                    recapture_required,
+                },
+                detached: true,
+            }
+        }
+    }
+}
+
+fn runtime_refresh_error_requires_recapture(diagnostic: &str) -> bool {
+    [
+        "captured PID",
+        "process lifetime",
+        "process-lifetime",
+        "module base",
+        "module identity",
+        "SDK build",
+        "different capture",
+        "different root capture",
+        "Pattern Catalog",
+        "retained Object Snapshot",
+        "reattach",
+    ]
+    .iter()
+    .any(|needle| diagnostic.contains(needle))
 }
 
 fn capture_until_review_complete(
@@ -1056,7 +1419,7 @@ where
                     captured_module,
                     &pattern_catalog,
                     detached_snapshot,
-                    runtime_handoff,
+                    &runtime_handoff,
                 );
                 let runtime_capture = capture.capture_for_publication()?;
                 runtime_capture
@@ -1626,13 +1989,13 @@ mod tests {
     }
 
     #[test]
-    fn offset_generator_help_explains_schema_eighteen_pinned_companion_and_authority_gate() {
+    fn offset_generator_help_explains_schema_nineteen_pinned_companion_and_authority_gate() {
         let mut command = Cli::command();
         let offset_generator = command
             .find_subcommand_mut("offset-generator")
             .expect("offset-generator command");
         let help = offset_generator.render_long_help().to_string();
-        assert!(help.contains("schema-18 semantic or pinned SDK indexes"));
+        assert!(help.contains("schema-19 semantic or pinned SDK indexes"));
         assert!(help.contains("pinned indexes require a sibling canonical overlay"));
         assert!(help.contains("selectors supported by the index authority"));
     }
@@ -2204,6 +2567,94 @@ mod tests {
         }
         assert!(capture.contains("ValidatedPatternCatalog::load"));
         assert!(capture.contains("live_capture::LiveCapture::new"));
+    }
+
+    #[test]
+    fn interactive_semantic_route_publishes_and_detaches_the_sdk_before_tui_input() {
+        let source = include_str!("main.rs");
+        let capture = source
+            .split("fn capture_interactive_sdk_baseline(")
+            .nth(1)
+            .and_then(|tail| tail.split("#[allow(clippy::too_many_arguments)]").next())
+            .expect("interactive SDK-first capture body");
+        let publish = capture
+            .find("managed_publication::promote_sdk")
+            .expect("SDK baseline promotion");
+        let close_module = capture
+            .find("drop(target.module)")
+            .expect("initial module-session drop");
+        let close_process = capture
+            .find("drop(target.attached)")
+            .expect("initial attachment drop");
+        let capability = capture
+            .find("RuntimeRefreshCapability::new")
+            .expect("opaque refresh capability construction");
+        assert!(
+            publish < close_module && close_module < close_process && close_process < capability
+        );
+
+        let workflow = source
+            .split("fn run_selected_semantic_workflow(")
+            .nth(1)
+            .and_then(|tail| tail.split("struct InteractiveSemanticSession").next())
+            .expect("interactive workflow body");
+        assert!(
+            workflow.find("capture_interactive_sdk_baseline").unwrap()
+                < workflow
+                    .find("tui::run_runtime_selection_with_refresh")
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn bounded_runtime_refresh_reuses_the_handoff_without_registry_or_sdk_work() {
+        let source = include_str!("main.rs");
+        let refresh = source
+            .split("fn run_live_runtime_refresh_attempt(")
+            .nth(1)
+            .and_then(|tail| tail.split("fn capture_until_review_complete(").next())
+            .expect("live Runtime Catalog Refresh adapter body");
+        assert!(refresh.contains("process_creation_identity(pid)"));
+        assert!(
+            refresh.contains("attach_capture_target(args, MemoryTuning::default(), Some(pid))")
+        );
+        assert!(refresh.contains("LiveRuntimeCapture::new_with_refresh_id"));
+        for forbidden in [
+            "select_process(",
+            "complete_gnames_stage",
+            "complete_gobjects_stage",
+            "emit_with_registries",
+            "SdkGenerator::new",
+            "LiveCapture::new",
+        ] {
+            assert!(
+                !refresh.contains(forbidden),
+                "runtime refresh crossed into forbidden SDK/registry work: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_process_module_catalog_and_handoff_failures_require_complete_recapture() {
+        for diagnostic in [
+            "revalidate captured PID process-lifetime identity: process exited",
+            "captured PID 42 now identifies a different process lifetime",
+            "runtime refresh module base changed",
+            "runtime refresh module identity changed",
+            "module does not match SDK build",
+            "decode the validated Pattern Catalog failed",
+            "retained Object Snapshot failed bounded live identity revalidation",
+            "runtime capture received an SDK index from a different root capture",
+            "reattach the captured PID failed",
+        ] {
+            assert!(
+                runtime_refresh_error_requires_recapture(diagnostic),
+                "{diagnostic}"
+            );
+        }
+        assert!(!runtime_refresh_error_requires_recapture(
+            "optional Camera Manager discovery was missing"
+        ));
     }
 
     #[test]

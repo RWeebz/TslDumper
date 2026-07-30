@@ -109,6 +109,67 @@ impl ObjectSnapshot {
             .and_then(|index| self.objects.get(*index))
     }
 
+    /// Revalidate one retained UObject identity without enumerating GObjects.
+    ///
+    /// Runtime Catalog Refresh uses this bounded check for the retained World
+    /// cohort after a PID-pinned reattachment. It rereads only the already
+    /// known object header and compares decoded identity fields; it neither
+    /// discovers objects nor starts another registry walk.
+    pub(crate) fn revalidate_object_identity(
+        &self,
+        memory: &impl MemoryReader,
+        decrypt: &impl PointerDecrypt,
+        expected: &ObjectInfo,
+        layout: &crate::engine::Ue4Layout,
+    ) -> anyhow::Result<()> {
+        let raw = memory
+            .read_bytes(expected.addr, layout.uobject_size)
+            .with_context(|| {
+                format!("reread retained UObject header at 0x{:016X}", expected.addr)
+            })?;
+        let raw_index = read_u32(&raw, layout.uobject_internal_index as usize)?;
+        let observed_index = layout
+            .uobject_decrypt
+            .internal_index
+            .map(|decoder| decoder.decrypt(raw_index))
+            .unwrap_or(raw_index) as i32;
+        let raw_class = read_u64(&raw, layout.uobject_class as usize)?;
+        let observed_class = if let Some(decoder) = layout.uobject_decrypt.class {
+            decoder.decrypt(raw_class)
+        } else if let (Some(low), Some(high)) = (
+            layout.uobject_decrypt.class_low,
+            layout.uobject_decrypt.class_high,
+        ) {
+            let low = u64::from(low.decrypt(raw_class as u32));
+            let high = u64::from(high.decrypt((raw_class >> 32) as u32));
+            (high << 32) | low
+        } else {
+            decrypt.decrypt_ptr(raw_class)
+        };
+        let raw_outer = read_u64(&raw, layout.uobject_outer as usize)?;
+        let observed_outer = layout
+            .uobject_decrypt
+            .outer
+            .map(|decoder| decoder.decrypt(raw_outer))
+            .unwrap_or_else(|| decrypt.decrypt_ptr(raw_outer));
+        if observed_index != expected.index
+            || observed_class != expected.class_ptr
+            || observed_outer != expected.outer_ptr
+        {
+            anyhow::bail!(
+                "retained UObject 0x{:016X} identity changed (index {} -> {}, class 0x{:016X} -> 0x{:016X}, outer 0x{:016X} -> 0x{:016X})",
+                expected.addr,
+                expected.index,
+                observed_index,
+                expected.class_ptr,
+                observed_class,
+                expected.outer_ptr,
+                observed_outer
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn max_link_walk_nodes(&self) -> usize {
         self.max_link_walk_nodes
     }

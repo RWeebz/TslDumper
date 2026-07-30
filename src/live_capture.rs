@@ -3,9 +3,11 @@
 //! Adapters attach to a process, capture its PE sections, parse/validate the
 //! catalog, and write detached artifacts. [`LiveCapture`] owns ordered
 //! bootstrap, exactly one complete registry walk each, and declarations.
-//! [`LiveRuntimeCapture`] consumes the verified durable SDK checkpoint while
-//! the same semantic attachment remains alive and owns eager runtime semantic
-//! discovery. Detached publication selection happens only after it returns.
+//! [`LiveRuntimeCapture`] consumes the verified durable SDK checkpoint and a
+//! private same-session handoff. Headless runs use it eagerly on the initial
+//! attachment; interactive runs invoke it behind the opaque Runtime Catalog
+//! Refresh capability after a validated PID-pinned reattachment. Neither form
+//! repeats the registry walks or exposes live memory to publication callers.
 
 use crate::capture_profile::CaptureRequest;
 use crate::memory::{MemoryReader, MemoryTuning};
@@ -41,6 +43,7 @@ pub struct RuntimeHandoff {
     decrypt_recipe: crate::bootstrap_discovery::DiscoveredDecrypt,
     decrypt: crate::decrypt::XeDecrypt,
     objects: crate::objects::ObjectSnapshot,
+    layout: crate::engine::Ue4Layout,
     request: CaptureRequest,
     debug_candidates: Vec<DiscoveryDebugCandidate>,
 }
@@ -51,9 +54,10 @@ impl std::fmt::Debug for RuntimeHandoff {
             .debug_struct("RuntimeHandoff")
             .field("provenance", &self.provenance)
             .field("decrypt_recipe", &self.decrypt_recipe)
-            .field("objects", &self.objects)
+            .field("retained_object_count", &self.objects.objects.len())
+            .field("layout", &self.layout)
             .field("request", &self.request)
-            .field("debug_candidates", &self.debug_candidates)
+            .field("debug_candidate_count", &self.debug_candidates.len())
             .finish_non_exhaustive()
     }
 }
@@ -238,6 +242,7 @@ where
             decrypt_recipe: completed.decrypt_recipe,
             decrypt,
             objects: completed.objects,
+            layout: completed.layout,
             request: self.request.clone(),
             debug_candidates,
         };
@@ -410,7 +415,7 @@ fn bootstrap_debug_candidates(
     candidates
 }
 
-/// The eager runtime phase. Its interface accepts only a verified durable SDK
+/// The runtime discovery phase. Its interface accepts only a verified durable SDK
 /// checkpoint and the private same-session handoff produced by [`LiveCapture`].
 /// The implementation owns every runtime detector and never reopens either
 /// registry walk or reinitializes XeDecrypt.
@@ -423,7 +428,8 @@ where
     module: &'a crate::bootstrap::CapturedModule,
     catalog: &'a crate::pattern_catalog::ValidatedPatternCatalog,
     snapshot: crate::sdk_snapshot::SdkSnapshot,
-    handoff: RuntimeHandoff,
+    handoff: &'a RuntimeHandoff,
+    refresh_id: crate::sdk_snapshot::RuntimeRefreshId,
 }
 
 impl<'a, M> LiveRuntimeCapture<'a, M>
@@ -436,7 +442,27 @@ where
         module: &'a crate::bootstrap::CapturedModule,
         catalog: &'a crate::pattern_catalog::ValidatedPatternCatalog,
         snapshot: crate::sdk_snapshot::SdkSnapshot,
-        handoff: RuntimeHandoff,
+        handoff: &'a RuntimeHandoff,
+    ) -> Self {
+        Self::new_with_refresh_id(
+            memory,
+            module_base,
+            module,
+            catalog,
+            snapshot,
+            handoff,
+            crate::sdk_snapshot::RuntimeRefreshId::for_current_attempt(),
+        )
+    }
+
+    pub fn new_with_refresh_id(
+        memory: &'a M,
+        module_base: u64,
+        module: &'a crate::bootstrap::CapturedModule,
+        catalog: &'a crate::pattern_catalog::ValidatedPatternCatalog,
+        snapshot: crate::sdk_snapshot::SdkSnapshot,
+        handoff: &'a RuntimeHandoff,
+        refresh_id: crate::sdk_snapshot::RuntimeRefreshId,
     ) -> Self {
         Self {
             memory,
@@ -445,6 +471,7 @@ where
             catalog,
             snapshot,
             handoff,
+            refresh_id,
         }
     }
 
@@ -462,38 +489,92 @@ where
         self.capture_with_core_failure_policy(true)
     }
 
+    pub fn capture_for_refresh(
+        self,
+        emit: &mut dyn FnMut(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent),
+        cancellation: &crate::runtime_catalog_refresh::RuntimeRefreshCancellation,
+    ) -> anyhow::Result<RuntimePublicationCapture> {
+        let request = self.handoff.request.clone();
+        let progress = RuntimeCaptureProgress::new(&request, emit, cancellation);
+        self.capture_with_core_failure_policy_observed(true, Some(progress))
+    }
+
     fn capture_with_core_failure_policy(
+        self,
+        retain_incomplete_core: bool,
+    ) -> anyhow::Result<RuntimePublicationCapture> {
+        self.capture_with_core_failure_policy_observed(retain_incomplete_core, None)
+    }
+
+    fn capture_with_core_failure_policy_observed(
         mut self,
         retain_incomplete_core: bool,
+        mut progress: Option<RuntimeCaptureProgress<'_>>,
     ) -> anyhow::Result<RuntimePublicationCapture> {
         let mut debug_candidates = self.handoff.debug_candidates.clone();
         self.handoff.request.runtime_sampling.validate()?;
         self.snapshot
             .verify()
-            .context("verify reloaded SDK JSON before same-attachment eager runtime discovery")?;
+            .context("verify reloaded SDK JSON before current-session runtime discovery")?;
         self.handoff.request.runtime_discovery.validate()?;
         self.snapshot.runtime_request = self.handoff.request.runtime_discovery.clone();
+        self.snapshot.runtime_discoveries.clear();
         self.snapshot.runtime_target_outcomes.clear();
+        self.snapshot.runtime_refresh_id = Some(self.refresh_id.clone());
+        if let Some(progress) = progress.as_mut() {
+            progress.inventory();
+            progress.running_stage(
+                crate::runtime_catalog_refresh::RuntimeRefreshStage::ValidatingSdkProvenance,
+                "validating root capture identity and SDK provenance",
+            )?;
+        }
         if self.snapshot.provenance != self.handoff.provenance {
-            anyhow::bail!("eager runtime capture received an SDK index from a different capture");
+            anyhow::bail!("runtime capture received an SDK index from a different root capture");
         }
         if self.module.identity != self.snapshot.provenance.build.module {
             anyhow::bail!(
-                "eager runtime module identity {} does not match SDK build {}",
+                "runtime capture module identity {} does not match SDK build {}",
                 self.module.identity,
                 self.snapshot.provenance.build.module
             );
         }
         self.catalog.require_capture_coverage()?;
-        let decoded_catalog = self.catalog.decode_all(self.module).context(
-            "decode validated Pattern Catalog for same-attachment eager runtime capture",
-        )?;
+        if let Some(progress) = progress.as_mut() {
+            progress.running_stage(
+                crate::runtime_catalog_refresh::RuntimeRefreshStage::ValidatingCatalog,
+                "validating Pattern Catalog compatibility for runtime discovery",
+            )?;
+        }
+        let decoded_catalog = self
+            .catalog
+            .decode_all(self.module)
+            .context("decode the validated Pattern Catalog for current-session runtime capture")?;
         let decrypt = &self.handoff.decrypt;
 
         if !self.handoff.request.should_run(RuntimeOffsetId::GWorld) {
             anyhow::bail!(
                 "the selected output profile does not request GWorld, but the runtime phase requires it"
             );
+        }
+        if let Some(progress) = progress.as_mut() {
+            progress.running_stage(
+                crate::runtime_catalog_refresh::RuntimeRefreshStage::ValidatingObjectSnapshot,
+                "revalidating retained Object Snapshot identities before GWorld discovery",
+            )?;
+            revalidate_retained_world_cohort(
+                self.memory,
+                &self.handoff.decrypt,
+                &self.handoff.objects,
+                &self.handoff.layout,
+            )
+            .context(
+                "retained Object Snapshot failed bounded live identity revalidation; perform a complete SDK recapture",
+            )?;
+            progress.checkpoint()?;
+            progress.running_discovery(
+                RuntimeOffsetId::GWorld,
+                "discovering GWorld from decoded catalog stores and retained exact UWorld identities",
+            )?;
         }
         let discovered_gworld = match crate::gworld::discover_from_catalog(
             self.memory,
@@ -510,32 +591,34 @@ where
             Err(failure) => {
                 debug_candidates.extend(failure.debug_candidates().iter().cloned());
                 let diagnostic = failure.diagnostic().to_owned();
-                self.snapshot
-                    .runtime_discoveries
-                    .push(gworld_failure_record(
-                        &self.snapshot.provenance,
-                        &decoded_catalog,
-                        &failure,
-                    ));
+                let record =
+                    gworld_failure_record(&self.snapshot.provenance, &decoded_catalog, &failure);
+                push_runtime_record(&mut self.snapshot, &mut progress, record)?;
                 if retain_incomplete_core {
                     for id in requested_runtime_ids(&self.handoff.request) {
-                        self.snapshot.runtime_discoveries.push(
-                            crate::capture_profile::unsupported_optional_record(
-                                id,
-                                self.snapshot.provenance.build.clone(),
-                                self.snapshot.provenance.capture_id.clone(),
-                                format!("blocked by unresolved GWorld discovery: {diagnostic}"),
-                            ),
+                        let record = crate::capture_profile::unsupported_optional_record(
+                            id,
+                            self.snapshot.provenance.build.clone(),
+                            self.snapshot.provenance.capture_id.clone(),
+                            format!("blocked by unresolved GWorld discovery: {diagnostic}"),
                         );
+                        push_runtime_record(&mut self.snapshot, &mut progress, record)?;
                     }
                     self.snapshot.runtime_target_outcomes =
                         blocked_target_outcomes(&self.snapshot, &diagnostic);
-                    self.snapshot.runtime_discoveries.extend(
-                        self.handoff
-                            .request
-                            .deferred_omissions(&self.snapshot.provenance),
-                    );
+                    let deferred = self
+                        .handoff
+                        .request
+                        .deferred_omissions(&self.snapshot.provenance);
+                    for record in deferred {
+                        push_runtime_record(&mut self.snapshot, &mut progress, record)?;
+                    }
                     bind_runtime_dependencies(&mut self.snapshot);
+                    if let Some(progress) = progress.as_mut() {
+                        for outcome in &self.snapshot.runtime_target_outcomes {
+                            progress.completed_target(outcome)?;
+                        }
+                    }
                     self.snapshot.verify().context(
                         "verify retained incomplete-core runtime outcomes before reporting",
                     )?;
@@ -550,12 +633,24 @@ where
                 return Err(RuntimeCaptureFailure::new(self.snapshot, error).into());
             }
         };
-        self.snapshot.runtime_discoveries.push(gworld_record(
+        let record = gworld_record(
             &self.snapshot.provenance,
             &decoded_catalog,
             &discovered_gworld,
-        ));
+        );
+        push_runtime_record(&mut self.snapshot, &mut progress, record)?;
 
+        if self
+            .handoff
+            .request
+            .should_run(RuntimeOffsetId::ActorsArray)
+            && let Some(progress) = progress.as_mut()
+        {
+            progress.running_discovery(
+                RuntimeOffsetId::ActorsArray,
+                "discovering the dependency-closed Actor List runtime path",
+            )?;
+        }
         let actor_array = self
             .handoff
             .request
@@ -571,39 +666,67 @@ where
             });
         if let Some(discovery) = &actor_array {
             debug_candidates.extend(discovery.debug_candidates.iter().cloned());
-            self.snapshot
-                .runtime_discoveries
-                .push(discovery.record.clone());
+            push_runtime_record(&mut self.snapshot, &mut progress, discovery.record.clone())?;
         }
         if self
             .handoff
             .request
             .should_run(RuntimeOffsetId::ActorsForGc)
         {
+            if let Some(progress) = progress.as_mut() {
+                progress.running_discovery(
+                    RuntimeOffsetId::ActorsForGc,
+                    "discovering the native-tail ActorsForGC array",
+                )?;
+            }
             if let Some(primary) = &actor_array {
-                let discovery = crate::runtime_offsets::discover_actor_gc_array_from_world(
-                    self.memory,
-                    decrypt,
-                    &self.handoff.objects,
-                    &self.snapshot,
-                    discovered_gworld.world_address.get(),
-                    primary,
-                    self.handoff.request.runtime_sampling,
-                );
+                let discovery =
+                    crate::runtime_offsets::discover_actor_gc_array_from_world_with_wait(
+                        self.memory,
+                        decrypt,
+                        &self.handoff.objects,
+                        &self.snapshot,
+                        discovered_gworld.world_address.get(),
+                        primary,
+                        self.handoff.request.runtime_sampling,
+                        |duration| match progress.as_mut() {
+                            Some(progress) => progress.cooperative_wait(duration),
+                            None => {
+                                std::thread::sleep(duration);
+                                Ok(())
+                            }
+                        },
+                    )?;
                 debug_candidates.extend(discovery.debug_candidates.iter().cloned());
-                self.snapshot.runtime_discoveries.push(discovery.record);
+                push_runtime_record(&mut self.snapshot, &mut progress, discovery.record)?;
             } else {
-                self.snapshot.runtime_discoveries.push(
-                    crate::capture_profile::unsupported_optional_record(
-                        RuntimeOffsetId::ActorsForGc,
-                        self.snapshot.provenance.build.clone(),
-                        self.snapshot.provenance.capture_id.clone(),
-                        "blocked by unresolved Actor List target prerequisite",
-                    ),
+                let record = crate::capture_profile::unsupported_optional_record(
+                    RuntimeOffsetId::ActorsForGc,
+                    self.snapshot.provenance.build.clone(),
+                    self.snapshot.provenance.capture_id.clone(),
+                    "blocked by unresolved Actor List target prerequisite",
                 );
+                push_runtime_record(&mut self.snapshot, &mut progress, record)?;
             }
         }
 
+        if self
+            .handoff
+            .request
+            .should_run(RuntimeOffsetId::PlayerController)
+            && let Some(progress) = progress.as_mut()
+        {
+            for id in [
+                RuntimeOffsetId::GameInstance,
+                RuntimeOffsetId::LocalPlayers,
+                RuntimeOffsetId::PlayerController,
+            ] {
+                progress.running_discovery(
+                    id,
+                    "discovering the UWorld ownership path to PlayerController",
+                )?;
+            }
+        }
         let ownership = self
             .handoff
             .request
@@ -619,11 +742,13 @@ where
             });
         if let Some(discovery) = &ownership {
             debug_candidates.extend(discovery.debug_candidates.iter().cloned());
-            self.snapshot.runtime_discoveries.extend([
+            for record in [
                 discovery.game_instance.clone(),
                 discovery.local_players.clone(),
                 discovery.player_controller.clone(),
-            ]);
+            ] {
+                push_runtime_record(&mut self.snapshot, &mut progress, record)?;
+            }
         }
 
         let sample_limit = self.handoff.request.runtime_sampling.component_sample_limit;
@@ -660,56 +785,44 @@ where
             .request
             .should_run(RuntimeOffsetId::AcknowledgedPawn)
         {
-            if ownership_ready {
-                for spec in [
-                    crate::runtime_offsets::SelectedPointerMemberSpec {
-                        id: RuntimeOffsetId::AcknowledgedPawn,
-                        declaration_owner: "PlayerController",
-                        property: "AcknowledgedPawn",
-                        source_class: "PlayerController",
-                        target_class: "Pawn",
-                        source_role: RuntimePathRole::PlayerController,
-                        destination_role: RuntimePathRole::AcknowledgedPawn,
-                        minimum_non_null_samples: 1,
-                        require_terminal_outer_reaches_source: false,
-                    },
-                    crate::runtime_offsets::SelectedPointerMemberSpec {
-                        id: RuntimeOffsetId::ControllerPawn,
-                        declaration_owner: "Controller",
-                        property: "Pawn",
-                        source_class: "PlayerController",
-                        target_class: "Pawn",
-                        source_role: RuntimePathRole::PlayerController,
-                        destination_role: RuntimePathRole::ControllerPawn,
-                        minimum_non_null_samples: 1,
-                        require_terminal_outer_reaches_source: false,
-                    },
-                ] {
-                    let discovery = crate::runtime_offsets::discover_selected_pointer_member(
-                        self.memory,
-                        decrypt,
-                        &self.handoff.objects,
-                        &self.snapshot,
-                        &player_controllers,
-                        spec,
-                    );
-                    debug_candidates.extend(discovery.debug_candidates);
-                    self.snapshot.runtime_discoveries.push(discovery.record);
-                }
-            } else {
+            if let Some(progress) = progress.as_mut() {
                 for id in [
                     RuntimeOffsetId::AcknowledgedPawn,
                     RuntimeOffsetId::ControllerPawn,
                 ] {
-                    self.snapshot.runtime_discoveries.push(
-                        crate::capture_profile::unsupported_optional_record(
-                            id,
-                            self.snapshot.provenance.build.clone(),
-                            self.snapshot.provenance.capture_id.clone(),
-                            "blocked by unresolved Player Controller target prerequisite",
-                        ),
-                    );
+                    progress.running_discovery(
+                        id,
+                        "resolving one exact reflected Local Pawn member alternative",
+                    )?;
                 }
+            }
+            for spec in [
+                crate::runtime_offsets::SelectedPointerMemberSpec {
+                    id: RuntimeOffsetId::AcknowledgedPawn,
+                    declaration_owner: "PlayerController",
+                    property: "AcknowledgedPawn",
+                    source_class: "PlayerController",
+                    target_class: "Pawn",
+                    source_role: RuntimePathRole::PlayerController,
+                    destination_role: RuntimePathRole::AcknowledgedPawn,
+                    minimum_non_null_samples: 1,
+                    require_terminal_outer_reaches_source: false,
+                },
+                crate::runtime_offsets::SelectedPointerMemberSpec {
+                    id: RuntimeOffsetId::ControllerPawn,
+                    declaration_owner: "Controller",
+                    property: "Pawn",
+                    source_class: "PlayerController",
+                    target_class: "Pawn",
+                    source_role: RuntimePathRole::PlayerController,
+                    destination_role: RuntimePathRole::ControllerPawn,
+                    minimum_non_null_samples: 1,
+                    require_terminal_outer_reaches_source: false,
+                },
+            ] {
+                let discovery =
+                    crate::runtime_offsets::discover_reflected_pointer_member(&self.snapshot, spec);
+                push_runtime_record(&mut self.snapshot, &mut progress, discovery.record)?;
             }
         }
         if self
@@ -717,6 +830,12 @@ where
             .request
             .should_run(RuntimeOffsetId::PlayerCameraManager)
         {
+            if let Some(progress) = progress.as_mut() {
+                progress.running_discovery(
+                    RuntimeOffsetId::PlayerCameraManager,
+                    "discovering PlayerCameraManager from the accepted controller cohort",
+                )?;
+            }
             if ownership_ready {
                 let discovery = crate::runtime_offsets::discover_selected_pointer_member(
                     self.memory,
@@ -737,16 +856,15 @@ where
                     },
                 );
                 debug_candidates.extend(discovery.debug_candidates);
-                self.snapshot.runtime_discoveries.push(discovery.record);
+                push_runtime_record(&mut self.snapshot, &mut progress, discovery.record)?;
             } else {
-                self.snapshot.runtime_discoveries.push(
-                    crate::capture_profile::unsupported_optional_record(
-                        RuntimeOffsetId::PlayerCameraManager,
-                        self.snapshot.provenance.build.clone(),
-                        self.snapshot.provenance.capture_id.clone(),
-                        "blocked by unresolved Player Controller target prerequisite",
-                    ),
+                let record = crate::capture_profile::unsupported_optional_record(
+                    RuntimeOffsetId::PlayerCameraManager,
+                    self.snapshot.provenance.build.clone(),
+                    self.snapshot.provenance.capture_id.clone(),
+                    "blocked by unresolved Player Controller target prerequisite",
                 );
+                push_runtime_record(&mut self.snapshot, &mut progress, record)?;
             }
         }
         if self
@@ -754,6 +872,12 @@ where
             .request
             .should_run(RuntimeOffsetId::RootComponent)
         {
+            if let Some(progress) = progress.as_mut() {
+                progress.running_discovery(
+                    RuntimeOffsetId::RootComponent,
+                    "discovering RootComponent across the retained Actor cohort",
+                )?;
+            }
             let actor_list_ready = actor_array
                 .as_ref()
                 .is_some_and(|discovery| discovery.record.outcome.value().is_some());
@@ -788,16 +912,15 @@ where
                     },
                 );
                 debug_candidates.extend(discovery.debug_candidates);
-                self.snapshot.runtime_discoveries.push(discovery.record);
+                push_runtime_record(&mut self.snapshot, &mut progress, discovery.record)?;
             } else {
-                self.snapshot.runtime_discoveries.push(
-                    crate::capture_profile::unsupported_optional_record(
-                        RuntimeOffsetId::RootComponent,
-                        self.snapshot.provenance.build.clone(),
-                        self.snapshot.provenance.capture_id.clone(),
-                        "blocked by unresolved Actor List target prerequisite",
-                    ),
+                let record = crate::capture_profile::unsupported_optional_record(
+                    RuntimeOffsetId::RootComponent,
+                    self.snapshot.provenance.build.clone(),
+                    self.snapshot.provenance.capture_id.clone(),
+                    "blocked by unresolved Actor List target prerequisite",
                 );
+                push_runtime_record(&mut self.snapshot, &mut progress, record)?;
             }
         }
         if self
@@ -809,6 +932,17 @@ where
                 .request
                 .should_run(RuntimeOffsetId::RootComponentTranslation)
         {
+            if let Some(progress) = progress.as_mut() {
+                for id in [
+                    RuntimeOffsetId::ComponentToWorld,
+                    RuntimeOffsetId::RootComponentTranslation,
+                ] {
+                    progress.running_discovery(
+                        id,
+                        "discovering and temporally validating component transform storage",
+                    )?;
+                }
+            }
             if let Some(primary) = actor_array
                 .as_ref()
                 .filter(|discovery| discovery.record.outcome.value().is_some())
@@ -822,39 +956,51 @@ where
                         &primary.actor_addresses,
                         self.handoff.request.runtime_sampling,
                     );
-                self.snapshot
-                    .runtime_discoveries
-                    .extend(discovery.into_records());
+                for record in discovery.into_records() {
+                    push_runtime_record(&mut self.snapshot, &mut progress, record)?;
+                }
             } else {
                 for id in [
                     RuntimeOffsetId::ComponentToWorld,
                     RuntimeOffsetId::RootComponentTranslation,
                 ] {
-                    self.snapshot.runtime_discoveries.push(
-                        crate::capture_profile::unsupported_optional_record(
-                            id,
-                            self.snapshot.provenance.build.clone(),
-                            self.snapshot.provenance.capture_id.clone(),
-                            "blocked by unresolved Actor List target prerequisite",
-                        ),
+                    let record = crate::capture_profile::unsupported_optional_record(
+                        id,
+                        self.snapshot.provenance.build.clone(),
+                        self.snapshot.provenance.capture_id.clone(),
+                        "blocked by unresolved Actor List target prerequisite",
                     );
+                    push_runtime_record(&mut self.snapshot, &mut progress, record)?;
                 }
             }
         }
 
-        self.snapshot.runtime_discoveries.extend(
-            self.handoff
-                .request
-                .deferred_omissions(&self.snapshot.provenance),
-        );
+        let deferred = self
+            .handoff
+            .request
+            .deferred_omissions(&self.snapshot.provenance);
+        for record in deferred {
+            push_runtime_record(&mut self.snapshot, &mut progress, record)?;
+        }
+        if let Some(progress) = progress.as_mut() {
+            progress.running_stage(
+                crate::runtime_catalog_refresh::RuntimeRefreshStage::ValidatingCatalog,
+                "cross-validating complete target accounting, recipes, provenance, and refresh identity",
+            )?;
+        }
         bind_runtime_dependencies(&mut self.snapshot);
         self.snapshot.runtime_target_outcomes = build_target_outcomes(&self.snapshot);
+        if let Some(progress) = progress.as_mut() {
+            for outcome in &self.snapshot.runtime_target_outcomes {
+                progress.completed_target(outcome)?;
+            }
+        }
         if let Err(error) = self
             .handoff
             .request
             .requirements()
             .require_accepted(&self.snapshot)
-            .context("eager runtime capture did not complete the selected output profile")
+            .context("runtime capture did not complete the selected output profile")
         {
             return Err(RuntimeCaptureFailure::new(self.snapshot, error).into());
         }
@@ -863,6 +1009,288 @@ where
             debug_candidates,
         })
     }
+}
+
+const MAX_RETAINED_WORLD_REVALIDATIONS: usize = 64;
+
+fn revalidate_retained_world_cohort(
+    memory: &impl MemoryReader,
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+    objects: &crate::objects::ObjectSnapshot,
+    layout: &crate::engine::Ue4Layout,
+) -> anyhow::Result<()> {
+    let world_class = objects
+        .objects
+        .iter()
+        .find(|object| objects.full_name(object) == "/Script/Engine.World")
+        .context("retained Object Snapshot has no exact /Script/Engine.World class")?;
+    let worlds = objects
+        .objects
+        .iter()
+        .filter(|object| object.class_ptr == world_class.addr)
+        .collect::<Vec<_>>();
+    if worlds.is_empty() {
+        anyhow::bail!("retained Object Snapshot has no exact World instance");
+    }
+    if worlds.len() > MAX_RETAINED_WORLD_REVALIDATIONS {
+        anyhow::bail!(
+            "retained Object Snapshot has {} World instances, exceeding the bounded refresh revalidation limit {}",
+            worlds.len(),
+            MAX_RETAINED_WORLD_REVALIDATIONS
+        );
+    }
+    objects.revalidate_object_identity(memory, decrypt, world_class, layout)?;
+    for world in worlds {
+        objects.revalidate_object_identity(memory, decrypt, world, layout)?;
+    }
+    Ok(())
+}
+
+struct RuntimeCaptureProgress<'a> {
+    emit: &'a mut dyn FnMut(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent),
+    cancellation: &'a crate::runtime_catalog_refresh::RuntimeRefreshCancellation,
+    discovery_ids: Vec<RuntimeOffsetId>,
+    target_ids: Vec<RuntimeDiscoveryTargetId>,
+    completed: u32,
+    total: u32,
+}
+
+impl<'a> RuntimeCaptureProgress<'a> {
+    fn new(
+        request: &CaptureRequest,
+        emit: &'a mut dyn FnMut(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent),
+        cancellation: &'a crate::runtime_catalog_refresh::RuntimeRefreshCancellation,
+    ) -> Self {
+        let mut discovery_ids = vec![RuntimeOffsetId::GWorld];
+        discovery_ids.extend(requested_runtime_ids(request));
+        discovery_ids.sort_unstable();
+        discovery_ids.dedup();
+        let target_ids = request
+            .runtime_discovery
+            .selected_targets
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        let total = u32::try_from(discovery_ids.len() + target_ids.len()).unwrap_or(u32::MAX);
+        Self {
+            emit,
+            cancellation,
+            discovery_ids,
+            target_ids,
+            completed: 0,
+            total: total.max(1),
+        }
+    }
+
+    fn inventory(&mut self) {
+        let progress = self.progress();
+        for id in self.discovery_ids.iter().copied() {
+            (self.emit)(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+                item: crate::runtime_catalog_refresh::RuntimeRefreshItem::Discovery(id),
+                status: crate::runtime_catalog_refresh::RuntimeRefreshStatus::Pending,
+                progress: Some(progress),
+                provisional_outcome: None,
+                diagnostic: format!("{} is pending", runtime_discovery_label(id)),
+            });
+        }
+        for target in self.target_ids.iter().copied() {
+            (self.emit)(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+                item: crate::runtime_catalog_refresh::RuntimeRefreshItem::Target(target),
+                status: crate::runtime_catalog_refresh::RuntimeRefreshStatus::Pending,
+                progress: Some(progress),
+                provisional_outcome: None,
+                diagnostic: format!("{} is pending", target.label()),
+            });
+        }
+    }
+
+    fn running_stage(
+        &mut self,
+        stage: crate::runtime_catalog_refresh::RuntimeRefreshStage,
+        diagnostic: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        self.checkpoint()?;
+        let progress = self.progress();
+        (self.emit)(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+            item: crate::runtime_catalog_refresh::RuntimeRefreshItem::Stage(stage),
+            status: crate::runtime_catalog_refresh::RuntimeRefreshStatus::Running,
+            progress: Some(progress),
+            provisional_outcome: None,
+            diagnostic: diagnostic.into(),
+        });
+        Ok(())
+    }
+
+    fn running_discovery(
+        &mut self,
+        id: RuntimeOffsetId,
+        diagnostic: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        self.checkpoint()?;
+        let progress = self.progress();
+        (self.emit)(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+            item: crate::runtime_catalog_refresh::RuntimeRefreshItem::Discovery(id),
+            status: crate::runtime_catalog_refresh::RuntimeRefreshStatus::Running,
+            progress: Some(progress),
+            provisional_outcome: None,
+            diagnostic: diagnostic.into(),
+        });
+        Ok(())
+    }
+
+    fn completed_discovery(&mut self, record: &RuntimeDiscoveryRecord) -> anyhow::Result<()> {
+        self.checkpoint()?;
+        self.completed = self.completed.saturating_add(1).min(self.total);
+        let status =
+            crate::runtime_catalog_refresh::RuntimeRefreshStatus::from(record.outcome.status());
+        let status = if status == crate::runtime_catalog_refresh::RuntimeRefreshStatus::Unsupported
+            && runtime_outcome_diagnostic(&record.outcome)
+                .is_some_and(|diagnostic| diagnostic.starts_with("blocked by"))
+        {
+            crate::runtime_catalog_refresh::RuntimeRefreshStatus::Blocked
+        } else {
+            status
+        };
+        let progress = self.progress();
+        (self.emit)(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+            item: crate::runtime_catalog_refresh::RuntimeRefreshItem::Discovery(record.id),
+            status,
+            progress: Some(progress),
+            provisional_outcome: Some(
+                crate::runtime_catalog_refresh::ProvisionalRuntimeOutcome::Discovery(
+                    record.clone(),
+                ),
+            ),
+            diagnostic: runtime_outcome_diagnostic(&record.outcome)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} selected one validated candidate",
+                        runtime_discovery_label(record.id)
+                    )
+                }),
+        });
+        Ok(())
+    }
+
+    fn completed_target(&mut self, record: &RuntimeTargetOutcomeRecord) -> anyhow::Result<()> {
+        self.checkpoint()?;
+        self.completed = self.completed.saturating_add(1).min(self.total);
+        let status =
+            crate::runtime_catalog_refresh::RuntimeRefreshStatus::from(record.outcome.status());
+        let status = if !record.blocked_by.is_empty()
+            && status == crate::runtime_catalog_refresh::RuntimeRefreshStatus::Unsupported
+        {
+            crate::runtime_catalog_refresh::RuntimeRefreshStatus::Blocked
+        } else {
+            status
+        };
+        let diagnostic = match &record.outcome {
+            DiscoveryOutcome::Unique { .. } => {
+                format!(
+                    "{} produced one complete typed recipe",
+                    record.target.label()
+                )
+            }
+            DiscoveryOutcome::Missing { diagnostic }
+            | DiscoveryOutcome::Ambiguous { diagnostic }
+            | DiscoveryOutcome::Unsupported { diagnostic }
+            | DiscoveryOutcome::ReadFailed { diagnostic } => diagnostic.clone(),
+        };
+        let progress = self.progress();
+        (self.emit)(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+            item: crate::runtime_catalog_refresh::RuntimeRefreshItem::Target(record.target),
+            status,
+            progress: Some(progress),
+            provisional_outcome: Some(
+                crate::runtime_catalog_refresh::ProvisionalRuntimeOutcome::Target(record.clone()),
+            ),
+            diagnostic,
+        });
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) -> anyhow::Result<()> {
+        if !self.cancellation.is_requested() {
+            return Ok(());
+        }
+        let progress = self.progress();
+        (self.emit)(crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+            item: crate::runtime_catalog_refresh::RuntimeRefreshItem::Stage(
+                crate::runtime_catalog_refresh::RuntimeRefreshStage::Detaching,
+            ),
+            status: crate::runtime_catalog_refresh::RuntimeRefreshStatus::Cancelling,
+            progress: Some(progress),
+            provisional_outcome: None,
+            diagnostic: "cancellation acknowledged at a safe runtime discovery checkpoint".into(),
+        });
+        anyhow::bail!("Runtime Catalog Refresh cancelled at a safe checkpoint")
+    }
+
+    fn cooperative_wait(&mut self, duration: std::time::Duration) -> anyhow::Result<()> {
+        const CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+        let started = std::time::Instant::now();
+        loop {
+            self.checkpoint()?;
+            let elapsed = started.elapsed();
+            if elapsed >= duration {
+                return Ok(());
+            }
+            std::thread::sleep((duration - elapsed).min(CHECKPOINT_INTERVAL));
+        }
+    }
+
+    fn progress(&self) -> crate::runtime_catalog_refresh::RuntimeRefreshProgress {
+        crate::runtime_catalog_refresh::RuntimeRefreshProgress {
+            completed: self.completed,
+            total: self.total,
+        }
+    }
+}
+
+fn runtime_outcome_diagnostic(
+    outcome: &crate::sdk_snapshot::RuntimeDiscoveryOutcome,
+) -> Option<&str> {
+    match outcome {
+        DiscoveryOutcome::Unique { .. } => None,
+        DiscoveryOutcome::Missing { diagnostic }
+        | DiscoveryOutcome::Ambiguous { diagnostic }
+        | DiscoveryOutcome::Unsupported { diagnostic }
+        | DiscoveryOutcome::ReadFailed { diagnostic } => Some(diagnostic),
+    }
+}
+
+fn runtime_discovery_label(id: RuntimeOffsetId) -> &'static str {
+    match id {
+        RuntimeOffsetId::GWorld => "GWorld",
+        RuntimeOffsetId::ActorsArray => "Actor List",
+        RuntimeOffsetId::ActorsForGc => "ActorsForGC",
+        RuntimeOffsetId::GameInstance => "GameInstance",
+        RuntimeOffsetId::LocalPlayers => "LocalPlayers",
+        RuntimeOffsetId::PlayerController => "PlayerController",
+        RuntimeOffsetId::AcknowledgedPawn => "AcknowledgedPawn",
+        RuntimeOffsetId::ControllerPawn => "Controller::Pawn",
+        RuntimeOffsetId::PlayerCameraManager => "PlayerCameraManager",
+        RuntimeOffsetId::RootComponent => "RootComponent",
+        RuntimeOffsetId::ComponentToWorld => "ComponentToWorld",
+        RuntimeOffsetId::RootComponentTranslation => "RootComponent translation",
+        RuntimeOffsetId::ComponentVelocity => "ComponentVelocity",
+        RuntimeOffsetId::BoneArray => "BoneArray",
+        RuntimeOffsetId::TrajectoryGravityZ => "TrajectoryGravityZ",
+    }
+}
+
+fn push_runtime_record(
+    snapshot: &mut crate::sdk_snapshot::SdkSnapshot,
+    progress: &mut Option<RuntimeCaptureProgress<'_>>,
+    mut record: RuntimeDiscoveryRecord,
+) -> anyhow::Result<()> {
+    record.runtime_refresh_id = snapshot.runtime_refresh_id.clone();
+    if let Some(progress) = progress.as_mut() {
+        progress.completed_discovery(&record)?;
+    }
+    snapshot.runtime_discoveries.push(record);
+    Ok(())
 }
 
 fn requested_runtime_ids(request: &CaptureRequest) -> Vec<RuntimeOffsetId> {
@@ -878,6 +1306,9 @@ fn requested_runtime_ids(request: &CaptureRequest) -> Vec<RuntimeOffsetId> {
         RuntimeOffsetId::RootComponent,
         RuntimeOffsetId::ComponentToWorld,
         RuntimeOffsetId::RootComponentTranslation,
+        RuntimeOffsetId::ComponentVelocity,
+        RuntimeOffsetId::BoneArray,
+        RuntimeOffsetId::TrajectoryGravityZ,
     ]
     .into_iter()
     .filter(|id| request.should_run(*id))
@@ -903,6 +1334,7 @@ fn blocked_target_outcomes(
             },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: snapshot.runtime_refresh_id.clone(),
             accounting: CandidateAccounting {
                 examined: 0,
                 viable: 0,
@@ -977,6 +1409,7 @@ fn build_target_outcome(
             },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: snapshot.runtime_refresh_id.clone(),
             accounting: CandidateAccounting {
                 examined: 0,
                 viable: 0,
@@ -1117,6 +1550,7 @@ fn build_target_outcome(
         outcome,
         build: snapshot.provenance.build.clone(),
         capture_id: snapshot.provenance.capture_id.clone(),
+        runtime_refresh_id: snapshot.runtime_refresh_id.clone(),
         accounting,
         anchors,
         validations,
@@ -1160,6 +1594,7 @@ fn gworld_record(
         },
         build: provenance.build.clone(),
         capture_id: provenance.capture_id.clone(),
+        runtime_refresh_id: None,
         accounting: CandidateAccounting {
             examined: discovery.candidates_examined,
             viable: 1,
@@ -1213,6 +1648,7 @@ fn gworld_failure_record(
         },
         build: provenance.build.clone(),
         capture_id: provenance.capture_id.clone(),
+        runtime_refresh_id: None,
         accounting,
         anchors: catalog
             .entries_for(PatternTargetKind::GWorld)
@@ -1272,9 +1708,8 @@ fn bind_runtime_dependencies(snapshot: &mut crate::sdk_snapshot::SdkSnapshot) {
             RuntimeOffsetId::PlayerController => {
                 vec![DiscoveryReference::Runtime(RuntimeOffsetId::LocalPlayers)]
             }
-            RuntimeOffsetId::AcknowledgedPawn
-            | RuntimeOffsetId::ControllerPawn
-            | RuntimeOffsetId::PlayerCameraManager => {
+            RuntimeOffsetId::AcknowledgedPawn | RuntimeOffsetId::ControllerPawn => Vec::new(),
+            RuntimeOffsetId::PlayerCameraManager => {
                 vec![DiscoveryReference::Runtime(
                     RuntimeOffsetId::PlayerController,
                 )]
@@ -1323,6 +1758,51 @@ mod tests {
             self.reads.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("the malformed catalog seam must not issue a live read")
         }
+    }
+
+    #[test]
+    fn reflected_pawn_members_do_not_bind_a_live_player_controller_dependency() {
+        let mut snapshot = crate::sdk_snapshot::SdkSnapshot::default();
+        for id in [
+            RuntimeOffsetId::AcknowledgedPawn,
+            RuntimeOffsetId::ControllerPawn,
+            RuntimeOffsetId::PlayerCameraManager,
+        ] {
+            snapshot
+                .runtime_discoveries
+                .push(crate::capture_profile::unsupported_optional_record(
+                    id,
+                    snapshot.provenance.build.clone(),
+                    snapshot.provenance.capture_id.clone(),
+                    "fixture omission",
+                ));
+        }
+
+        bind_runtime_dependencies(&mut snapshot);
+
+        for id in [
+            RuntimeOffsetId::AcknowledgedPawn,
+            RuntimeOffsetId::ControllerPawn,
+        ] {
+            let record = snapshot
+                .runtime_discoveries
+                .iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert!(record.dependencies.iter().all(|dependency| !matches!(
+                dependency.discovery,
+                DiscoveryReference::Runtime(RuntimeOffsetId::PlayerController)
+            )));
+        }
+        let camera = snapshot
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == RuntimeOffsetId::PlayerCameraManager)
+            .unwrap();
+        assert!(camera.dependencies.iter().any(|dependency| matches!(
+            dependency.discovery,
+            DiscoveryReference::Runtime(RuntimeOffsetId::PlayerController)
+        )));
     }
 
     #[test]
@@ -2611,7 +3091,7 @@ mod tests {
             &replay.module,
             &replay.catalog,
             result.capture.snapshot,
-            result.runtime_handoff,
+            &result.runtime_handoff,
         )
         .capture_for_publication()
         .unwrap();
@@ -2639,6 +3119,125 @@ mod tests {
             .find(|outcome| outcome.target == RuntimeDiscoveryTargetId::ComponentTransform)
             .expect("Component Transform target outcome");
         assert!(matches!(target.outcome, DiscoveryOutcome::Unique { .. }));
+    }
+
+    #[test]
+    fn refresh_revalidates_the_retained_world_cohort_without_another_registry_walk() {
+        let replay = current_schema_replay();
+        let mut result = LiveCapture::new(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            CaptureRequest::eager_runtime(),
+            "retained-world-refresh-replay".into(),
+            MemoryTuning::new(Some(1), Some(1), Some(16)).unwrap(),
+        )
+        .capture()
+        .unwrap();
+        let baseline = result.capture.snapshot;
+        replay.memory.registry_reads.store(0, Ordering::Relaxed);
+        let refresh_id =
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-retained-world-success")
+                .unwrap();
+        let mut events = Vec::new();
+        let refreshed = LiveRuntimeCapture::new_with_refresh_id(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            baseline.clone(),
+            &result.runtime_handoff,
+            refresh_id.clone(),
+        )
+        .capture_for_refresh(
+            &mut |event| events.push(event),
+            &crate::runtime_catalog_refresh::RuntimeRefreshCancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            refreshed.snapshot.runtime_refresh_id.as_ref(),
+            Some(&refresh_id)
+        );
+        assert!(events.iter().any(|event| {
+            event.item
+                == crate::runtime_catalog_refresh::RuntimeRefreshItem::Stage(
+                    crate::runtime_catalog_refresh::RuntimeRefreshStage::ValidatingObjectSnapshot,
+                )
+        }));
+        assert_eq!(
+            replay.memory.registry_reads.load(Ordering::Relaxed),
+            0,
+            "bounded retained-object validation must not repeat the GObjects Walk"
+        );
+
+        let world_class = result
+            .runtime_handoff
+            .objects
+            .objects
+            .iter()
+            .find(|object| {
+                result.runtime_handoff.objects.full_name(object) == "/Script/Engine.World"
+            })
+            .unwrap()
+            .addr;
+        let retained_world = result
+            .runtime_handoff
+            .objects
+            .objects
+            .iter_mut()
+            .find(|object| object.class_ptr == world_class)
+            .unwrap();
+        retained_world.outer_ptr ^= 0x1000;
+        let error = LiveRuntimeCapture::new_with_refresh_id(
+            &replay.memory,
+            REPLAY_MODULE_BASE,
+            &replay.module,
+            &replay.catalog,
+            baseline,
+            &result.runtime_handoff,
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-retained-world-stale")
+                .unwrap(),
+        )
+        .capture_for_refresh(
+            &mut |_| {},
+            &crate::runtime_catalog_refresh::RuntimeRefreshCancellation::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("retained Object Snapshot"),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("complete SDK recapture"));
+    }
+
+    #[test]
+    fn temporal_wait_acknowledges_cancellation_at_a_bounded_checkpoint() {
+        let request = CaptureRequest::eager_runtime();
+        let cancellation = crate::runtime_catalog_refresh::RuntimeRefreshCancellation::default();
+        let trigger = cancellation.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            trigger.request();
+        });
+        let mut events = Vec::new();
+        let mut emit = |event| events.push(event);
+        let mut progress = RuntimeCaptureProgress::new(&request, &mut emit, &cancellation);
+        let started = std::time::Instant::now();
+        let error = progress
+            .cooperative_wait(std::time::Duration::from_secs(1))
+            .unwrap_err();
+        drop(progress);
+        worker.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(error.to_string().contains("safe checkpoint"));
+        assert!(events.iter().any(|event| {
+            event.item
+                == crate::runtime_catalog_refresh::RuntimeRefreshItem::Stage(
+                    crate::runtime_catalog_refresh::RuntimeRefreshStage::Detaching,
+                )
+                && event.status == crate::runtime_catalog_refresh::RuntimeRefreshStatus::Cancelling
+        }));
     }
 
     #[test]
@@ -2815,7 +3414,7 @@ mod tests {
             &replay.module,
             &replay.catalog,
             detached,
-            result.runtime_handoff,
+            &result.runtime_handoff,
         )
         .capture()
         .unwrap_or_else(|error| panic!("current-schema eager runtime capture failed: {error:#}"));
@@ -3037,7 +3636,7 @@ mod tests {
             &wrong_module,
             &replay.catalog,
             result.capture.snapshot,
-            result.runtime_handoff,
+            &result.runtime_handoff,
         )
         .capture()
         .expect_err("a different module identity must invalidate retained object addresses");
@@ -3063,11 +3662,11 @@ mod tests {
             &replay.module,
             &replay.catalog,
             result.capture.snapshot,
-            result.runtime_handoff,
+            &result.runtime_handoff,
         )
         .capture()
         .expect_err("a different capture provenance must fail before runtime discovery");
-        assert!(error.to_string().contains("different capture"));
+        assert!(error.to_string().contains("different root capture"));
     }
 
     #[test]
@@ -3102,7 +3701,7 @@ mod tests {
             &replay.module,
             &replay.catalog,
             result.capture.snapshot,
-            result.runtime_handoff,
+            &result.runtime_handoff,
         )
         .capture()
         .expect_err("a GWorld store without a retained World must fail with typed evidence");
@@ -3157,7 +3756,7 @@ mod tests {
             &replay.module,
             &replay.catalog,
             result.capture.snapshot,
-            result.runtime_handoff,
+            &result.runtime_handoff,
         )
         .capture_for_publication()
         .expect("publication mode retains diagnostic outcomes");
@@ -3339,7 +3938,7 @@ mod tests {
             &replay.module,
             &replay.catalog,
             result.capture.snapshot,
-            result.runtime_handoff,
+            &result.runtime_handoff,
         )
         .capture()
         .expect_err("two authorized GWorld stores must fail with typed ambiguity");

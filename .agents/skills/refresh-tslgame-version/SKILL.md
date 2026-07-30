@@ -1,6 +1,6 @@
 ---
 name: refresh-tslgame-version
-description: Rediscover and refresh this repository for a newly updated TslGame build by walking Ghidra MCP static analysis and read-only Cheat Engine MCP live validation, then updating Reviewed Build-Pinned SDK Authority, the semantic Pattern Catalog, non-AOB discovery envelopes, canonical names, selectors, fixtures, tests, and research evidence. Use when a TslGame update causes a pinned identity mismatch, stale or ambiguous AOBs, semantic capture failures, changed reflection/runtime layouts, or a request to recover, onboard, or certify a complete new game version rather than copy old offsets or refresh one locator family.
+description: Rediscover and refresh this repository for a newly updated TslGame build by walking Ghidra MCP static analysis and read-only Cheat Engine MCP live validation, then updating Reviewed Build-Pinned SDK Authority, the semantic Pattern Catalog, non-AOB discovery envelopes including unreflected native fields and compatibility mirrors, canonical names, selectors, fixtures, tests, and research evidence. Use when a TslGame update causes a pinned identity mismatch, stale or ambiguous AOBs, semantic capture failures, changed reflection/runtime layouts, uncertain native fields or mirrors, or a request to recover, onboard, or certify a complete new game version rather than copy old offsets or refresh one locator family.
 ---
 
 # Refresh TslGame Version
@@ -171,14 +171,28 @@ Exercise every relevant envelope in the version-surface reference, including:
    `inner_storage_rva` checkpoint.
 2. GObjects count relationships and FUObjectItem geometry.
 3. Coherent UObject and reflection layouts, transforms, flags, and traversal.
-4. Raw/current-Xe pointer recipes, array geometry, ownership paths, SDK gaps,
-   code windows, and native tail scans.
-5. Capture-safety cardinality, payload, depth, and sampling limits.
+4. Exact reflected aggregate bounds and occupied intervals, aligned SDK-gap and
+   native-tail candidates, Raw/current-Xe pointer recipes, array geometry,
+   ownership paths, and code windows.
+5. Reflected-primary versus compatibility-mirror classification. Keep a
+   reflected declaration authoritative for its role; treat an unreflected
+   coordinate as a mirror only after bounded samples decode to the same exact
+   retained identity. Require travel, streaming, teardown, and recreation
+   observations before claiming lifecycle equivalence, and record untested
+   states rather than upgrading build/session evidence.
+6. Independent closure for downstream native roles. Equality between a
+   reflected field and a candidate mirror may nominate a bounded comparison,
+   but it cannot prove another edge such as the Level-to-Actor-Container path;
+   re-derive that edge from its own pointer recipe, container grammar, exact
+   retained identities, ownership/order invariants, and exactly-one result.
+7. Capture-safety cardinality, payload, depth, and sampling limits.
 
 Widen a bound or add an ABI adapter only with positive and negative fixtures.
 Do not widen a search until an old value happens to match. Prove ordinary
 gameplay values remain derived from captured declarations and live semantics;
-do not add numeric or AOB fallbacks for them.
+do not add numeric or AOB fallbacks for them. Do not collapse two coordinates
+merely because their current encrypted payloads are equal; preserve their
+primary/mirror classification and lifecycle evidence separately.
 
 ## Promote reviewed build-pinned authority
 

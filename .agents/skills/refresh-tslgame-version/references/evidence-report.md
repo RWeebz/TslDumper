@@ -126,6 +126,42 @@ Record `inner_storage_rva` and its resume operation separately as root-walk
 evidence. Cite the padding-poison replay that proves detached count reads do not
 depend on adjacent bytes.
 
+For every unreflected native field or candidate compatibility mirror, include:
+
+| Role | Owner-relative coordinate | Reflected status | Raw/Xe recipe | Decoded identity or structure | Samples/states | Classification |
+| --- | ---: | --- | --- | --- | --- | --- |
+| | | | | | | |
+
+Keep the reflected declaration primary when it exists. Classify another
+coordinate as a compatibility mirror only when its complete typed recipe and
+decoded retained identity agree; encrypted-qword equality alone is insufficient.
+Use `primary`, `compatibility mirror`, `independent native role`, `rejected`, or
+`ambiguous` rather than calling two currently equal coordinates interchangeable.
+
+When claiming fallback equivalence, record temporal coverage explicitly:
+
+| Transition/state | Primary before/after | Candidate before/after | Identity/recipe equality | Divergence | Result |
+| --- | --- | --- | --- | --- | --- |
+| Stable repeated frames | | | | | |
+| Map travel | | | | | |
+| Level streaming | | | | | |
+| Teardown | | | | | |
+| World/level recreation | | | | | |
+
+Write `not tested` for missing lifecycle observations. Stable-frame equality
+authorizes only build-and-observed-state compatibility, not lifecycle-equivalent
+fallback behavior.
+
+Record downstream native edges independently of any mirror result:
+
+| Edge/role | Candidate envelope | Pointer recipe | Container grammar | Exact identity and ownership/order proof | Decision |
+| --- | --- | --- | --- | --- | --- |
+| | | | | | |
+
+For an Actor path, show separately how the Level-to-Actor-Container edge, array
+header geometry, element recipe, retained Actor identities, and ownership/order
+predicates close. Never cite CurrentLevel mirror equality as proof of that edge.
+
 ## Build-pinned promotion
 
 Record the new complete identity conjunction, three pinned locators, extraction
@@ -143,7 +179,10 @@ that no resolved numeric result entered the manifest.
 
 List each pattern or build-sensitive fact duplicated across source, YAML, tests,
 fixtures, or documentation. State whether it is intentionally equal,
-intentionally authority-specific, updated, or an unresolved conflict.
+intentionally authority-specific, updated, or an unresolved conflict. Include
+generated outputs and any user-scoped external consumer that retains a
+compatibility coordinate; label it confirmation/output evidence and never a
+discovery input.
 
 ## Verification
 

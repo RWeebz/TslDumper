@@ -4,7 +4,7 @@ This document is the normative domain and production-authority guide for the
 Dumper workspace. ADRs record why the architecture changed; this document states
 the rules contributors must apply now. If historical documentation conflicts
 with this guide, follow ADR 0009 as scoped by ADRs 0014, 0021, 0022, 0023, 0026,
-0027, and 0028 and this guide.
+0027, 0028, and 0031 and this guide.
 
 ## Production authority models
 
@@ -18,7 +18,7 @@ Production has two explicit, non-fallback authority models:
    mapped state varies by invocation.
    It may supply the reviewed XeDecrypt, GNames, GObjects, UObject, and V3
    reflection recipes needed to emit C++ SDK headers, NamesDump, ObjectsDump,
-   and a schema-18 SDK index with a distinct pinned authority binding. It
+   and a schema-19 SDK index with a distinct pinned authority binding. It
    performs no Runtime Semantic Discovery and stops after transactional SDK
    publication. A later explicit detached Offset Generator session may consume
    the pinned index only for exact reflected-property workflows.
@@ -110,9 +110,11 @@ _Avoid_: starting the application from GNames, UWorld initialization entry point
 The Dumper's dependency order for obtaining semantic reflection data: validate
 GNames, perform one complete GNames Walk, validate GObjects plus the core UObject
 tuple, perform one complete GObjects Walk, capture Reflected Declarations into
-an SDK Snapshot, durably verify its SDK index, and only then discover GWorld
-Storage and UWorld-rooted Runtime Path Recipes. This ordering describes the
-tool's evidence dependencies, not Unreal application startup.
+an SDK Snapshot, and durably verify its SDK index. An interactive run then
+detaches, opens the TUI, and may reattach through its opaque capability before
+discovering GWorld Storage and UWorld-rooted Runtime Path Recipes. A headless
+run performs the same runtime graph eagerly before detachment. This ordering
+describes the tool's evidence dependencies, not Unreal application startup.
 
 _Avoid_: Unreal startup sequence, executable initialization order.
 
@@ -510,10 +512,13 @@ _Avoid_: LocalPlayer offset, LocalPlayer field.
 ### Actor GC List
 
 The optional Actor GC List target discovers an inline native `TArray` in the
-bounded `ULevel` tail beginning at aligned reflected `PropertiesSize`. It is
-distinct from the primary Actor Array reached through the native Actor
-Container. A numeric `ActorsForGC` offset is never supplied to or ranked by the
-detector.
+bounded `ULevel` tail beginning at aligned reflected `PropertiesSize`, or one
+qword earlier only when that adjoining slot is independently proved outside
+every reflected property. The one-qword overlap permits a 16-byte native header
+to straddle the reflected/native boundary without opening earlier reflected
+storage to the detector. It is distinct from the primary Actor Array reached
+through the native Actor Container. A numeric `ActorsForGC` offset is never
+supplied to or ranked by the detector.
 
 Acceptance requires exactly one readable bounded array whose non-null elements
 are exact retained Actor identities directly owned by the current Level. The
@@ -527,7 +532,8 @@ The selected publisher retains the field in the complete typed Actor GC List
 recipe and renders `ActorsForGC` from that recipe in a provenance-bound runtime
 SDK companion header. It does not add a selected-Rust compatibility flat alias.
 The header is separate from raw and canonical reflected SDK headers because a
-field at or beyond `PropertiesSize` is not a reflected `UProperty`.
+field at, beyond, or straddling `PropertiesSize` is not a reflected
+`UProperty`.
 
 _Avoid_: reflected ActorsForGC property, primary Actors Array alias, known tail
 offset.
@@ -547,7 +553,7 @@ Rust uses hexadecimal integer literals for the same memory-derived values.
 Top-level provenance keys use the exact generated Rust symbol names
 `XENUINE_DECRYPT`, `UWORLD`, `GNAMES`, `CHUNK_SIZE`, `GOBJECTS`, and
 `RUNTIME_ENRICHMENT`; nested recipe fields use `snake_case`.
-`RUNTIME_ENRICHMENT` is mandatory in schema 6 and is either the complete typed
+`RUNTIME_ENRICHMENT` is mandatory in schema 7 and is either the complete typed
 tree or explicit `null`, matching Rust's `Some(...)` or `None`. Omitting the key
 is invalid; diagnostic reasons for `null` remain in the Discovery Report.
 
@@ -559,11 +565,21 @@ from the same UWorld through CurrentLevel, Actor Container, and Actor Array.
 Each recipe names the live role from which its relative traversal continues.
 
 For this fixed tree, the SDK supplies candidates for reflected CurrentLevel,
-GameInstance, LocalPlayers, and PlayerController members, but a declaration is
-never publication authority without current live non-null semantic validation.
-Reviewed GWorld candidates locate UWorld, while reviewed pattern/native
-detectors recover unreflected Actor Container and Actor Array edges. Every
-accepted edge records whether its pointer transition proved Raw or Xe-decoded.
+GameInstance, LocalPlayers, and PlayerController members, but those ownership
+declarations are never publication authority without current live non-null
+semantic validation. Reviewed GWorld candidates locate UWorld, while reviewed
+pattern/native detectors recover unreflected Actor Container and Actor Array
+edges. Every accepted edge records whether its pointer transition proved Raw or
+Xe-decoded.
+
+The two nullable Local Pawn member alternatives are the explicit exception.
+`PlayerController::AcknowledgedPawn` and `Controller::Pawn` use one exact
+reflected UObject-reference declaration as their member-offset authority. Their
+Raw or Xe pointer recipe is derived from consistent reflected property-class
+and C++ storage metadata, so a lobby with no live Pawn does not make either
+coordinate missing. The complete Local Pawn target still requires the accepted
+World-to-PlayerController ownership path before the detached alternatives can
+be consumed.
 
 The World-to-Level role is canonicalized as `ActorLevel`. SDK declarations
 named CurrentLevel and PersistentLevel collapse into one candidate only when
@@ -601,9 +617,11 @@ _Avoid_: runtime-validated alias, complete traversal.
 ### Runtime Publication Selection
 
 A detached collection of already-attempted Runtime Discovery Targets a consumer
-wants published. It names semantic paths rather than numeric locations. Capture
-always attempts the complete supported dependency graph before detachment; this
-selection cannot trigger live work, process attachment, or detector reruns.
+wants published. It names semantic paths rather than numeric locations. An
+interactive Runtime Catalog Refresh or a headless eager capture always attempts
+the complete supported dependency graph before its outcomes become accepted;
+this selection cannot suppress discovery work, trigger an individual live
+read, or choose which detector runs.
 
 _Avoid_: Runtime Discovery Request, offset checklist, interactive live traversal.
 
@@ -628,9 +646,9 @@ Runtime Discovery Target. Alternatives may have an explicit consumption order,
 but success or numeric equality on one path is never evidence for another.
 
 For the Local Pawn target, `PlayerController::AcknowledgedPawn` is preferred and
-`Controller::Pawn` is the fallback only when both paths have their own accepted
-recipes. A null preferred terminal may select the fallback at consumption time;
-it does not weaken discovery of either path.
+`Controller::Pawn` is the fallback only when both paths have their own accepted,
+reflection-bound recipes. A null preferred terminal may select the fallback at
+consumption time; it does not weaken either reflected member coordinate.
 
 _Avoid_: discovery fallback, copied alias.
 
@@ -649,10 +667,10 @@ predicates, dependency failures, and ephemeral live addresses using canonical
 authoritative provenance artifact.
 
 The selected Discovery Report also contains a **Live Runtime Capture Catalog**.
-Its eager-target inventory exactly matches the capture request and records each
+Its attempted-target inventory exactly matches the capture request and records each
 target outcome, its dependency-closed publication-selection state, and the
 status of every required Runtime Discovery ID. Absence from this inventory
-means the discovery is not part of eager live capture; it must not be inferred
+means the discovery is not part of the accepted live capture epoch; it must not be inferred
 from an unrelated reflected item or external-coverage placeholder.
 
 For the full production pipeline, `--output <directory>` is the single artifact
@@ -1055,69 +1073,94 @@ _Avoid_: SDK Snapshot, SDK index, offsets dump.
 ### SDK index
 
 The detached, versioned, machine-readable representation of an admissible SDK
-Snapshot. Schema 18 has a
+Snapshot. Schema 19 has a
 required closed `authority_model`: `current_invocation_semantic` carries the
 existing complete typed discovery-evidence contract, while
 `reviewed_build_pinned` carries a reviewed definition ID/version and the exact
 timestamp, `SizeOfImage`, and `.text` name/RVA/size/SHA-256 binding. Pinned
 indexes retain declarations and relationships but contain no bootstrap/runtime
-    records, eager runtime capture plans, or runtime outcomes.
+records, runtime capture plans, runtime outcomes, or Runtime Refresh ID.
 
 A number loaded from an index is not independently authoritative. Semantic
 records must be admissible, internally complete, and bound to the root build
-and capture. Pinned reflected values must resolve uniquely through their exact
-raw selector and retain the root pinned binding and capture ID. Schema 18 also
-records registry roles and layouts, bounded-probe scope, complete-walk
-accounting, and coordinate kinds explicitly. Schema-17 and earlier,
-missing-authority, unknown-authority, stale-definition, and old-build documents
-cannot be promoted or relabeled; they require recapture.
+and Capture ID. Every accepted runtime record and typed omission belongs to one
+complete runtime epoch identified by the index's distinct Runtime Refresh ID;
+a base SDK index without runtime outcomes has no such ID. Schema validation
+requires the top-level ID, every Runtime Discovery record, and every Runtime
+Discovery Target outcome to agree, so records from two refresh attempts cannot
+be composed. Pinned reflected
+values must resolve uniquely through their exact raw selector and retain the
+root pinned binding and Capture ID. Schema 19 also records registry roles and
+layouts, bounded-probe scope, complete-walk accounting, coordinate kinds, and
+the two-level capture/refresh identity explicitly. Schema 18 and earlier,
+missing-authority, missing-refresh-identity, unknown-authority,
+stale-definition, and old-build documents cannot be promoted or relabeled;
+they require recapture or regeneration.
+
+### Runtime Refresh ID
+
+The identity of one complete Runtime Catalog Refresh epoch under a root SDK
+Capture ID. It changes for every attempt while the root build, Capture ID,
+retained registries, and Reflected Declarations remain fixed. All accepted
+Runtime Semantic Discovery outcomes and omissions in one snapshot and its
+publication artifacts carry that same identity. It is not a PID, process
+handle, timestamp oracle, or serialized refresh capability.
+
+_Avoid_: Capture ID, retry number, process identity.
 
 ## Semantic-discovery stages and dependencies
 
-The semantic-discovery pipeline has two deep live operations on one attachment,
-with a durable SDK checkpoint between them. Callers do not invoke bootstrap
-typestates, registry walks, reflection traversal, or individual runtime
-detectors; each deep module owns its dependency ordering, bounded probes,
-accounting, and evidence construction.
+The interactive semantic-discovery pipeline has two deep live operations
+separated by a durable SDK checkpoint and detachment. Callers do not invoke
+bootstrap typestates, registry walks, reflection traversal, or individual
+runtime detectors; each deep module owns its dependency ordering, bounded
+probes, accounting, and evidence construction.
 
 `LiveCapture` accepts the first attached Memory Reader, captured module,
 validated Pattern Catalog, and Capture Request. It owns bootstrap, the one
 complete walk of each registry, and reflection declaration capture, then
 returns a Capture Result plus a private same-session runtime handoff. The base
-SDK and SDK index are verified, written, and reloaded while that attachment
-remains alive.
+SDK and SDK index are verified, written, and reloaded before the first
+attachment and module session are dropped.
 
-`LiveRuntimeCapture` then consumes the same attachment, captured module, reloaded
-SDK index, validated Pattern Catalog, and private handoff. It owns GWorld and
-attempts every supported Runtime Discovery Target exactly once in dependency
-order. The handoff retains the initialized XeDecrypt and Object Snapshot, so
-this phase neither initializes XeDecrypt again nor repeats a registry walk.
+The TUI receives only an opaque Runtime Catalog Refresh capability. On
+`Attach & Refresh All`, its deep module reattaches to the captured PID,
+revalidates process lifetime, module and SDK provenance, retained Object
+Snapshot usability, and Pattern Catalog authority, then delegates detector work
+to `LiveRuntimeCapture`. That detector layer owns GWorld and attempts every
+supported Runtime Discovery Target exactly once in dependency order. The
+private handoff retains the initialized XeDecrypt and Object Snapshot, so no
+refresh initializes XeDecrypt again, repeats a registry walk, captures
+reflection, or renders the SDK.
 
-Only after the enriched index is verified and written are the module session
-and process/driver attachment dropped. The TUI then edits a Runtime Publication
-Selection over typed outcomes already in that index. Saving or publishing from
-the TUI performs no live reads and cannot attach to a process.
+Semantic progress and typed provisional outcomes remain in a separate overlay.
+The refresh validates complete accounting, one root Capture ID, one Runtime
+Refresh ID, and all recipes before dropping its module and process attachment.
+Only confirmed detachment permits the TUI to accept the complete epoch as an
+unsaved in-memory candidate.
 
-The TUI must make this boundary visible: its header reports TslGame as detached,
-does not claim live-process availability without a probe, and shows the loaded
-capture/build identity. Lowercase `s` saves and uppercase `X` publishes only from
-that detached evidence. In an interactive semantic workflow, uppercase `R` may
-save, close the TUI, run a new complete validated capture, and reopen detached
-review; it never keeps the TUI open across attachment or turns save/publish into
-an implicit live operation. A standalone detached Offset Generator has no
-recapture authority or configuration and must report that `R` is unavailable.
+The TUI must make this boundary visible: its header reports whether the bounded
+refresh is attached or detached and shows the root Capture ID, current Runtime
+Refresh ID, and build. Lowercase `s` atomically saves the enriched index and
+manifest; uppercase `X` saves first and publishes only after detachment.
+Uppercase `R` closes the TUI before a new complete SDK capture and reopens
+review only after its new baseline is durable. A standalone detached Offset
+Generator has neither refresh nor recapture authority and reports both as
+unavailable.
 
-Process attachment, YAML/file parsing, the durable JSON handoff, and final
-artifact writes remain outside both deep modules. This keeps transport and
-filesystem adapters replaceable while making the exactly-once registry
-operation enforceable at their interfaces.
+Process attachment stays behind the live Runtime Catalog Refresh adapter; YAML
+parsing and final artifact writes stay outside the live detector layer. This
+keeps transport, UI, and filesystem adapters replaceable while making the
+exactly-once registry operation enforceable at module interfaces.
 
 For Windows production semantic discovery, process selection means resolving
 the `UnrealWindow` class with `FindWindowW`, obtaining its PID with
 `GetWindowThreadProcessId`, and validating the readable `TslGame.exe` module
-and PE identity. That validation creates the sole semantic attachment. Missing
-or invalid window selection fails closed; process-name enumeration and
-resident-memory ranking are not fallbacks.
+and PE identity. That validation creates the initial semantic attachment.
+Runtime refresh may later reattach only to that captured PID and verified
+process lifetime; process-name enumeration and resident-memory ranking are
+never refresh fallbacks. Missing or invalid initial window selection fails
+closed.
 
 ### 1. Bootstrap Semantic Discovery
 
@@ -1159,7 +1202,9 @@ required live World/Level/Actor and component relationships, and completes every
 requested runtime detector before returning. Absolute live object addresses are
 traversal state, not generated offsets and not detached authority.
 
-A production capture attempts every supported runtime detector once. A missing,
+Each production runtime epoch attempts every supported runtime detector once.
+For interactive semantic work, that epoch begins only when the operator invokes
+`Attach & Refresh All`; for headless semantic work it remains eager. A missing,
 ambiguous, unsupported, or read-failed optional detector becomes a typed
 omission; it does not invalidate an otherwise complete SDK Snapshot. Detector
 failures never substitute an old or default value.
@@ -1169,11 +1214,15 @@ GNames or GObjects. Fields such as historical `OBJECT_ID` aliases that describe
 core UObject/FName layout remain bootstrap facts; they are not ordinary runtime
 offsets merely because consumers expose them.
 
-The detached Offset Generator does not attach to a process or perform Runtime
-Semantic Discovery. It resolves Property Offsets from exact SDK declarations and
-consumes already accepted Runtime Discovery records for Native Offsets. It may
-publish any selected accepted subset; unavailable targets retain typed outcomes
-and layout positions without emitting stale/default Rust symbols.
+A standalone detached Offset Generator does not attach to a process or perform
+Runtime Semantic Discovery. The SDK-first interactive semantic TUI is distinct:
+it may hold an opaque, invocation-local Runtime Catalog Refresh capability, but
+it never receives a Memory Reader, process handle, Live Address, or
+individual-read command. Both surfaces resolve Property Offsets from exact SDK
+declarations and consume only accepted Runtime Discovery records for Native
+Offsets. They may publish any selected accepted subset; unavailable targets
+retain typed outcomes and layout positions without emitting stale/default Rust
+symbols.
 
 ## The bootstrap circular dependency
 
@@ -1194,13 +1243,23 @@ current module and live memory
   -> one complete GObjects Walk
   -> reflection-layout discovery and declaration capture
   -> verify and emit the SDK and SDK index
-  -> GWorld discovery from the retained Object Snapshot on the same attachment
+  -> detach the initial attachment
+  -> open the interactive TUI with an opaque refresh capability
+  -> operator requests Attach & Refresh All
+  -> reattach to the captured PID and validate process/module/SDK identity
+  -> GWorld discovery from the retained Object Snapshot
   -> attempt every supported runtime target once in dependency order
-  -> verify and emit the enriched SDK index
+  -> validate one complete runtime-refresh epoch
   -> detach
-  -> detached Runtime Publication Selection
+  -> accept a coherent unsaved candidate
+  -> atomically save the enriched SDK index and Runtime Publication Selection
   -> transactional combined artifacts
 ```
+
+The headless route keeps the same detector order but performs the runtime epoch
+eagerly on its initial attachment before detaching. Neither route repeats the
+complete GNames Walk, complete GObjects Walk, reflection capture, or SDK
+rendering during runtime work.
 
 Some stages constrain one another and may use bounded candidate probes, but a
 candidate is accepted only by current-invocation evidence with explicit
@@ -1316,7 +1375,7 @@ the module interface.
 Build-pinned tests additionally cover the complete identity conjunction before
 memory reads, bounded locator cardinality/extraction, fixed corruption cases,
 one complete walk per registry, the reviewed V3 address-selected decoder,
-retained-only rendering, transactional publication of the schema-18 index and
+retained-only rendering, transactional publication of the schema-19 index and
 canonical companion set, the absence of semantic and post-SDK work, and
 byte-identical output across Memory Transports. Detached tests bind the sibling
 overlay, derive TUI capabilities from authority, preserve unsupported manifest
@@ -1347,14 +1406,24 @@ copied routine, old output, or static fallback. Property Offset resolution and
 ordinary post-walk Runtime Semantic Discovery do not introduce additional
 Signature Scanning dependencies.
 
-### Single-attachment eager capture and detached publication
+### SDK-first interactive refresh and headless eager capture
 
-Tests prove one attachment, one XeDecrypt initialization, one complete GNames
-Walk, one complete GObjects Walk, a durable JSON checkpoint, one GWorld discovery,
-and one attempt per supported target in dependency order. They prove blocked
-targets perform no reads, detachment precedes TUI selection, reject build or
-capture mismatches, and enforce the complete Rust/provenance symbol bijection
-and four-file rollback.
+Tests prove the SDK Dump and base index are durable and the initial attachment
+is closed before the first interactive input. They prove one XeDecrypt
+initialization, one complete GNames Walk, and one complete GObjects Walk across
+the logical invocation, regardless of refresh retries. Refresh tests cover the
+captured PID and process-lifetime identity, module and SDK provenance, retained
+Object Snapshot, Pattern Catalog, one attempt per supported target in
+dependency order, blocked-target zero-read behavior, cooperative cancellation,
+monotonic events, confirmed detachment, and whole-epoch replacement. The
+retained-snapshot check rereads only the bounded already-known World cohort and
+compares decoded UObject identity; it performs no registry enumeration. Opt-in
+debug tests also prove candidate Live Addresses are visibly diagnostic and are
+removed at the deep refresh seam when debug discovery is disabled. Save and
+publication tests cover the root Capture ID plus distinct Runtime Refresh ID,
+the atomic index/manifest pair, complete Rust/C++/provenance agreement, and
+four-file rollback. Separate tests preserve the noninteractive eager route and
+prove detached and pinned TUI sessions cannot acquire live capability.
 
 Architecture-policy tests inspect production structure and configuration rather
 than banning words repository-wide. Historical ADR text, diagnostics, and

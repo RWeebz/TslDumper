@@ -389,6 +389,7 @@ impl SelectedOffsetLayout {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn rename_item(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
         if is_locked_item(old) {
             anyhow::bail!("locked Core item '{old}' cannot be renamed");

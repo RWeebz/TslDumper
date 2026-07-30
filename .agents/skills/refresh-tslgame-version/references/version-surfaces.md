@@ -12,6 +12,7 @@ ADRs as normative when a path or category changes.
 | Semantic Pattern Catalog | `pattern-catalog.yaml`, `src/pattern_catalog.rs` | AOBs enumerate typed candidates; closed decoders and live semantics establish authority. |
 | Live capture orchestration | `src/live_capture.rs` | Catalog-only bootstrap entry points, retained walks, transactional publication. |
 | Runtime publication | `src/runtime_publication.rs` | Evidence completeness, provenance, and no partial publication. |
+| Native runtime members and mirrors | `src/runtime_offsets.rs`, `src/runtime_publication.rs`, `src/selected_publication.rs` | Bounded reflected-gap/tail discovery, typed recipes, independent downstream closure, and reflected-primary versus compatibility-mirror publication. |
 | Refresh capture handoff | `.agents/skills/refresh-tslgame-version/scripts/run_refresh_capture.ps1` | Keeps pinned/semantic CLI contracts separate, records elevation state, and validates route-specific artifacts. |
 | Surface inventory/diff | `.agents/skills/refresh-tslgame-version/scripts/snapshot_version_surfaces.py`, `compare_version_surfaces.py` | Deterministic before/after accounting for version-sensitive changes. |
 
@@ -41,8 +42,13 @@ Audit these as admissibility rules, not as accepted numeric results:
 - `src/reflection_layout.rs`: member/search windows, SetupOffset grammar,
   property/function flags, and program-step limits.
 - `src/names.rs`: name-entry header/payload geometry and chunk pointer slots.
-- `src/runtime_offsets.rs`: aggregate sizes, SDK-gap/tail windows, pointer recipe
-  families, TArray geometry, sample limits, and ownership/member role specs.
+- `src/runtime_offsets.rs`: exact aggregate bounds and reflected occupied
+  intervals, their aligned SDK-gap/tail complement, pointer recipe families,
+  TArray geometry, sample limits, ownership/member role specs, and independent
+  native-edge closure.
+- `src/runtime_publication.rs` and `src/selected_publication.rs`: typed
+  primary/mirror classification, candidate accounting, lifecycle evidence, and
+  no partial or ambiguous publication.
 - `src/live_capture.rs`: exact semantic member roles and capture-stage closure.
 - `src/capture_profile.rs`: registry counts, payload/read bounds, link depth,
   batching, and sampling policy.
@@ -58,6 +64,10 @@ shape and tests that reject neighboring false shapes.
 - `offset-selections.yaml`: exact/hashed declaration selectors, runtime targets,
   compatibility, aliases, and selected layout. It must not store resolved
   numeric offsets.
+- Generated selected-offset/provenance outputs and user-scoped external
+  consumers: audit reflected-primary versus compatibility coordinates and
+  record lifecycle coverage. Treat them as confirmation or publication outputs,
+  never as discovery, ranking, or tie-breaking inputs.
 - `src/sdk_dump.rs`: Unreal property-class to emitted C++ vocabulary. Revalidate
   when the reflection ABI or property classes change.
 

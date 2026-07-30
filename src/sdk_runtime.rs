@@ -559,6 +559,7 @@ where
             },
             build: build.clone(),
             capture_id: capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: discovery.candidates_examined,
                 viable: 1,

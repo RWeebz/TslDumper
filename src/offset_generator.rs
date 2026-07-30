@@ -712,7 +712,7 @@ fn deserialize_manifest(contents: &str) -> anyhow::Result<SelectionManifest> {
         .context("deserialize selection manifest YAML")
 }
 
-fn serialize_manifest(manifest: &SelectionManifest) -> anyhow::Result<String> {
+pub(crate) fn serialize_manifest(manifest: &SelectionManifest) -> anyhow::Result<String> {
     let options = serde_saphyr::ser_options! {
         indent_step: 2,
         compact_list_indent: false,
@@ -1077,6 +1077,28 @@ pub fn save_manifest(path: &Path, manifest: &SelectionManifest) -> anyhow::Resul
     let contents = serialize_manifest(manifest)?;
     crate::sdk_snapshot::atomic_write(path, contents.as_bytes())
         .with_context(|| format!("write selection manifest {}", path.display()))
+}
+
+pub fn save_runtime_review_pair(
+    index_path: &Path,
+    index: &SdkSnapshot,
+    manifest_path: &Path,
+    manifest: &SelectionManifest,
+) -> anyhow::Result<()> {
+    index
+        .verify_eager_runtime_accounting()
+        .context("validate the accepted Runtime Catalog Refresh epoch before saving")?;
+    validate_manifest(manifest)?;
+    let index_contents =
+        serde_json::to_vec_pretty(index).context("serialize the enriched SDK index")?;
+    let manifest_contents = serialize_manifest(manifest)?;
+    crate::sdk_snapshot::atomic_write_bundle(
+        &[
+            (index_path, index_contents.as_slice()),
+            (manifest_path, manifest_contents.as_bytes()),
+        ],
+        "runtime review index/manifest pair",
+    )
 }
 
 pub fn resolve_catalog(
@@ -1934,6 +1956,9 @@ mod tests {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
+            runtime_refresh_id: Some(
+                crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-generator-v1").unwrap(),
+            ),
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -1976,6 +2001,9 @@ mod tests {
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
         };
+        snapshot.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-generator-v1").unwrap(),
+        );
         snapshot.populate_test_declaration_relationships();
         snapshot
     }
@@ -2659,6 +2687,83 @@ mod tests {
         assert!(generate_artifacts(&fixture(), &SelectionManifest::default(), &output).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), b"old rust\n");
         assert!(provenance.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn runtime_review_pair_validates_first_and_rolls_back_the_index_on_manifest_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "runtime_review_pair_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let index_path = root.join("sdk-index.json");
+        let manifest_path = root.join("manifest.yaml");
+        let mut accepted = fixture();
+        accepted.runtime_request =
+            crate::runtime_selection::RuntimeDiscoveryRequest::all_supported();
+        for discovery in crate::runtime_selection::RuntimeDiscoveryTargetId::ALL
+            .into_iter()
+            .flat_map(crate::runtime_selection::RuntimeDiscoveryTargetId::required_discoveries)
+            .copied()
+            .collect::<BTreeSet<_>>()
+        {
+            if accepted
+                .runtime_discoveries
+                .iter()
+                .all(|record| record.id != discovery)
+            {
+                accepted.runtime_discoveries.push(
+                    crate::capture_profile::unsupported_optional_record(
+                        discovery,
+                        accepted.provenance.build.clone(),
+                        accepted.provenance.capture_id.clone(),
+                        "runtime review pair fixture omission",
+                    ),
+                );
+            }
+        }
+        accepted.bind_runtime_refresh_epoch(
+            accepted
+                .runtime_refresh_id
+                .clone()
+                .expect("fixture has a refresh identity"),
+        );
+        accepted.runtime_target_outcomes = crate::live_capture::build_target_outcomes(&accepted);
+        accepted.verify_eager_runtime_accounting().unwrap();
+        let manifest = SelectionManifest::default();
+        save_runtime_review_pair(&index_path, &accepted, &manifest_path, &manifest).unwrap();
+        let loaded = SdkSnapshot::load(&index_path).unwrap();
+        assert_eq!(loaded.provenance, accepted.provenance);
+        assert_eq!(loaded.runtime_refresh_id, accepted.runtime_refresh_id);
+        assert_eq!(loaded.runtime_request, accepted.runtime_request);
+        assert_eq!(
+            loaded.runtime_target_outcomes,
+            accepted.runtime_target_outcomes
+        );
+        assert_eq!(load_manifest(&manifest_path).unwrap(), manifest);
+
+        let prior_index = std::fs::read(&index_path).unwrap();
+        let mut invalid = accepted.clone();
+        invalid.runtime_refresh_id = None;
+        assert!(
+            save_runtime_review_pair(&index_path, &invalid, &manifest_path, &manifest).is_err()
+        );
+        assert_eq!(std::fs::read(&index_path).unwrap(), prior_index);
+
+        std::fs::remove_file(&manifest_path).unwrap();
+        std::fs::create_dir(&manifest_path).unwrap();
+        let mut next = accepted;
+        next.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-pair-next").unwrap(),
+        );
+        assert!(save_runtime_review_pair(&index_path, &next, &manifest_path, &manifest).is_err());
+        assert_eq!(std::fs::read(&index_path).unwrap(), prior_index);
+        assert!(manifest_path.is_dir());
         let _ = std::fs::remove_dir_all(root);
     }
 

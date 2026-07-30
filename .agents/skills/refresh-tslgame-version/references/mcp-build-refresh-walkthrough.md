@@ -384,7 +384,48 @@ equality, or familiar string is insufficient.
    Require the result to be the exact retained `World` identity.
 4. Close World-to-Level ownership and the downstream actor-container/array
    invariants. Reject readable globals, stale worlds, and pointer-shaped values
-   that do not close the retained graph.
+   that do not close the retained graph. Apply the native-field procedure below
+   when reflection leaves a gap or a second coordinate currently mirrors a
+   reflected World member.
+
+### 8.7 Unreflected native fields and compatibility mirrors
+
+1. State the semantic role before searching. Recover the exact aggregate size
+   and every reflected occupied interval, then enumerate only aligned qwords in
+   their complement and any separately bounded native tail. Treat a generated
+   padding region as a finite candidate envelope, never as proof of either
+   uselessness or meaning.
+2. Probe each bounded candidate with only the repository-supported Raw and
+   current-Xe recipes. Preserve unreadable, noncanonical, decode-rejected, and
+   structurally rejected candidates in the accounting.
+3. Close the candidate through its role-specific grammar: exact retained
+   GObjects identities where applicable, array Data/Count/Capacity bounds,
+   pointer-element recipes, ownership, ordering, and required head or class
+   identities. Use Ghidra consumers to prove width, recipe, and downstream use
+   when such code evidence exists; a readable Cheat Engine value is not a role
+   proof by itself.
+4. When reflection already declares the role, keep that coordinate primary. An
+   unreflected coordinate holding the same encrypted qword or decoded pointer is
+   only a mirror candidate until the complete typed identity and recipe agree.
+   Do not relabel the reflected field as stale from a same-state comparison.
+5. Sample repeated stable frames and record state transitions separately. Test
+   map travel, level streaming, teardown, and world/level recreation when the
+   workflow claims an equivalent fallback. Until those transitions pass,
+   publish only build-and-observed-state compatibility and label the remaining
+   lifecycle states untested. Any divergence rejects equivalence and remains
+   evidence rather than being normalized away.
+6. Derive every downstream native edge independently. In particular, equality
+   between primary and mirrored CurrentLevel payloads does not derive a
+   Level-to-Actor-Container member. Require that edge to close its own bounded
+   candidate envelope, pointer recipe, Actor-array grammar, exact retained Actor
+   identities, and ownership/order predicates.
+7. Require exactly one complete path after equivalent recipe aliases are
+   normalized. Return missing when none closes and ambiguous when distinct paths
+   remain. A familiar offset, equal qword, canonical pointer, or readable array
+   is never sufficient alone.
+8. Keep this procedure outside the Pattern Catalog unless an actual catalog
+   locator family changed. Never add a member-offset AOB, numeric selector
+   fallback, or external-consumer value as a semantic discovery input.
 
 ## 9. Promote or stop
 

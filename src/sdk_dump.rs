@@ -3196,6 +3196,9 @@ mod tests {
             0x1266_EF70,
             0x126A_E4A8,
         );
+        serializable_snapshot.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-sdk-dump-v1").unwrap(),
+        );
         serializable_snapshot.write_index(&index_path).unwrap();
         let reloaded = SdkSnapshot::load(&index_path).unwrap();
         reloaded.verify().unwrap();

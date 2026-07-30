@@ -2601,6 +2601,9 @@ mod tests {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             authority_model: SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
+            runtime_refresh_id: Some(
+                crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-browser-v1").unwrap(),
+            ),
             packages: names
                 .iter()
                 .map(|name| ((*name).to_owned(), SdkPackage::default()))
@@ -2613,6 +2616,9 @@ mod tests {
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
         };
+        snapshot.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-browser-v1").unwrap(),
+        );
         snapshot.populate_test_declaration_relationships();
         snapshot.verify().unwrap();
         snapshot

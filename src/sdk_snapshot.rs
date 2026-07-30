@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 /// Schema 18 makes registry roles/layouts, coordinate kinds, probe scope, and
 /// complete-walk accounting explicit. Earlier schemas cannot express those
 /// independent dimensions and are never promoted by inference.
-pub const SDK_INDEX_SCHEMA_VERSION: u32 = 18;
+pub const SDK_INDEX_SCHEMA_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdkLoadStage {
@@ -72,6 +72,49 @@ impl CaptureId {
 impl Default for CaptureId {
     fn default() -> Self {
         Self("unbound".into())
+    }
+}
+
+/// Identifies one complete Runtime Catalog Refresh attempt within a root SDK
+/// capture. Unlike [`CaptureId`], this identity changes on every refresh and
+/// binds the complete runtime outcome epoch that replaces prior runtime data.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RuntimeRefreshId(String);
+
+impl RuntimeRefreshId {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new(value: impl Into<String>) -> anyhow::Result<Self> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            anyhow::bail!("runtime refresh ID cannot be empty");
+        }
+        Ok(Self(value))
+    }
+
+    pub fn for_current_attempt() -> Self {
+        static ATTEMPT_SEQUENCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sequence = ATTEMPT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(format!(
+            "runtime-refresh-{}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.0.trim().is_empty() {
+            anyhow::bail!("SDK index runtime refresh ID is empty");
+        }
+        Ok(())
     }
 }
 
@@ -1760,6 +1803,11 @@ pub struct RuntimeDiscoveryRecord {
     pub outcome: RuntimeDiscoveryOutcome,
     pub build: BuildIdentity,
     pub capture_id: CaptureId,
+    /// Identifies the Runtime Catalog Refresh attempt that produced this
+    /// outcome. Schema-19 validation requires every accepted runtime record to
+    /// match the snapshot's single runtime refresh epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_refresh_id: Option<RuntimeRefreshId>,
     pub accounting: CandidateAccounting,
     pub anchors: Vec<SemanticAnchor>,
     pub validations: Vec<ValidationEvidence>,
@@ -2947,6 +2995,10 @@ pub struct SdkSnapshot {
     pub schema_version: u32,
     pub authority_model: SdkAuthorityModel,
     pub provenance: SdkProvenance,
+    /// The accepted runtime epoch. Base SDK checkpoints and reviewed pinned
+    /// indexes have no runtime refresh identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_refresh_id: Option<RuntimeRefreshId>,
     pub packages: BTreeMap<String, SdkPackage>,
     pub declaration_relationships: Vec<SdkDeclarationRelationship>,
     #[serde(default)]
@@ -2970,6 +3022,8 @@ struct SdkSnapshotWire {
     authority_model: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     provenance: SdkProvenance,
+    #[serde(default)]
+    runtime_refresh_id: Option<RuntimeRefreshId>,
     #[serde(default)]
     packages: BTreeMap<String, SdkPackage>,
     #[serde(default)]
@@ -3048,6 +3102,7 @@ impl Default for SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: SdkAuthorityModel::default(),
             provenance: SdkProvenance::default(),
+            runtime_refresh_id: None,
             packages: BTreeMap::new(),
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
@@ -3117,6 +3172,22 @@ pub struct SdkDeclarationSection<'a> {
 }
 
 impl SdkSnapshot {
+    /// Atomically binds every in-memory runtime outcome to one refresh epoch.
+    ///
+    /// Capture code normally stamps records as they are produced. This helper
+    /// is also used when a complete scripted/test candidate is adopted as one
+    /// refresh attempt.
+    #[cfg(test)]
+    pub(crate) fn bind_runtime_refresh_epoch(&mut self, refresh_id: RuntimeRefreshId) {
+        self.runtime_refresh_id = Some(refresh_id.clone());
+        for discovery in &mut self.runtime_discoveries {
+            discovery.runtime_refresh_id = Some(refresh_id.clone());
+        }
+        for outcome in &mut self.runtime_target_outcomes {
+            outcome.runtime_refresh_id = Some(refresh_id.clone());
+        }
+    }
+
     /// Verify the enriched same-attachment checkpoint used by detached
     /// Runtime Publication Selection. The durable base SDK checkpoint remains
     /// valid with an empty request before eager runtime work begins.
@@ -3174,6 +3245,7 @@ impl SdkSnapshot {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: input.provenance,
+            runtime_refresh_id: None,
             packages: input.packages,
             declaration_relationships,
             enum_references: Vec::new(),
@@ -3595,6 +3667,9 @@ impl SdkSnapshot {
                 "SDK index schema {} cannot express the required registry roles/layouts, coordinate kinds, bounded-probe scope, and complete-walk accounting; recapture with the current Dumper before offline generation",
                 wire.schema_version
             ),
+            18 => anyhow::bail!(
+                "SDK index schema 18 cannot distinguish the root SDK capture from one coherent Runtime Catalog Refresh epoch; recapture or regenerate with the current Dumper before offline generation"
+            ),
             SDK_INDEX_SCHEMA_VERSION => {}
             schema => anyhow::bail!(
                 "unsupported SDK index schema {schema} (expected {SDK_INDEX_SCHEMA_VERSION})"
@@ -3615,6 +3690,7 @@ impl SdkSnapshot {
             schema_version: wire.schema_version,
             authority_model,
             provenance: wire.provenance,
+            runtime_refresh_id: wire.runtime_refresh_id,
             packages: wire.packages,
             declaration_relationships: wire.declaration_relationships,
             enum_references: wire.enum_references,
@@ -3658,6 +3734,11 @@ impl SdkSnapshot {
                 self.schema_version
             );
         }
+        if self.schema_version == 18 {
+            anyhow::bail!(
+                "SDK index schema 18 cannot distinguish the root SDK capture from one coherent Runtime Catalog Refresh epoch; it cannot be promoted and a new capture is required"
+            );
+        }
         if self.schema_version != SDK_INDEX_SCHEMA_VERSION {
             anyhow::bail!(
                 "unsupported SDK index schema {} (expected {})",
@@ -3669,9 +3750,20 @@ impl SdkSnapshot {
         self.verify_enum_references()?;
         self.provenance.build.validate()?;
         self.provenance.capture_id.validate()?;
+        if let Some(refresh_id) = &self.runtime_refresh_id {
+            refresh_id.validate()?;
+        }
         self.verify_registry_walks()?;
         match &self.authority_model {
-            SdkAuthorityModel::CurrentInvocationSemantic => {}
+            SdkAuthorityModel::CurrentInvocationSemantic => {
+                let has_runtime_epoch = !self.runtime_discoveries.is_empty()
+                    || !self.runtime_target_outcomes.is_empty();
+                if has_runtime_epoch != self.runtime_refresh_id.is_some() {
+                    anyhow::bail!(
+                        "current-invocation SDK index must bind all accepted runtime records to exactly one runtime refresh identity"
+                    );
+                }
+            }
             SdkAuthorityModel::ReviewedBuildPinned { binding } => {
                 crate::pinned_sdk::validate_index_authority_binding(binding, &self.provenance)?;
                 if !self.bootstrap_discoveries.is_empty()
@@ -3679,9 +3771,10 @@ impl SdkSnapshot {
                     || self.runtime_request
                         != crate::runtime_selection::RuntimeDiscoveryRequest::empty()
                     || !self.runtime_target_outcomes.is_empty()
+                    || self.runtime_refresh_id.is_some()
                 {
                     anyhow::bail!(
-                        "reviewed_build_pinned SDK index contains forbidden Bootstrap Discovery, Runtime Discovery, runtime request, or runtime outcome records; recapture the pinned managed artifact set"
+                        "reviewed_build_pinned SDK index contains forbidden Bootstrap Discovery, Runtime Discovery, runtime refresh identity, runtime request, or runtime outcome records; recapture the pinned managed artifact set"
                     );
                 }
             }
@@ -3709,6 +3802,12 @@ impl SdkSnapshot {
         }
         let mut runtime_ids = BTreeSet::new();
         for discovery in &self.runtime_discoveries {
+            if discovery.runtime_refresh_id.as_ref() != self.runtime_refresh_id.as_ref() {
+                anyhow::bail!(
+                    "runtime discovery {:?} has a stale or mismatched runtime refresh identity",
+                    discovery.id
+                );
+            }
             if runtime_ids.contains(&discovery.id) {
                 anyhow::bail!(
                     "SDK index contains duplicate runtime discovery {:?}",
@@ -3761,6 +3860,12 @@ impl SdkSnapshot {
         self.runtime_request.validate()?;
         let mut target_ids = BTreeSet::new();
         for outcome in &self.runtime_target_outcomes {
+            if outcome.runtime_refresh_id.as_ref() != self.runtime_refresh_id.as_ref() {
+                anyhow::bail!(
+                    "Runtime Discovery Target {} has a stale or mismatched runtime refresh identity",
+                    outcome.target.label()
+                );
+            }
             if !target_ids.insert(outcome.target) {
                 anyhow::bail!(
                     "SDK index contains duplicate Runtime Discovery Target outcome {:?}",
@@ -4350,6 +4455,42 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     result
 }
 
+pub(crate) fn atomic_write_bundle(artifacts: &[(&Path, &[u8])], label: &str) -> anyhow::Result<()> {
+    let previous = artifacts
+        .iter()
+        .map(|(path, _)| std::fs::read(path).ok())
+        .collect::<Vec<_>>();
+    for (written, (path, bytes)) in artifacts.iter().enumerate() {
+        if let Err(error) = atomic_write(path, bytes) {
+            let mut rollback_errors = Vec::new();
+            for index in (0..written).rev() {
+                let rollback = match &previous[index] {
+                    Some(contents) => atomic_write(artifacts[index].0, contents),
+                    None => match std::fs::remove_file(artifacts[index].0) {
+                        Ok(()) => Ok(()),
+                        Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(remove) => Err(remove.into()),
+                    },
+                };
+                if let Err(rollback) = rollback {
+                    rollback_errors.push(format!(
+                        "restore {}: {rollback:#}",
+                        artifacts[index].0.display()
+                    ));
+                }
+            }
+            if rollback_errors.is_empty() {
+                return Err(error).context(format!("{label} rolled back cleanly"));
+            }
+            return Err(error).context(format!(
+                "{label} rollback was incomplete: {}",
+                rollback_errors.join("; ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -4649,6 +4790,7 @@ pub(crate) fn test_required_discoveries(
             outcome: DiscoveryOutcome::Unique { value },
             build: provenance.build.clone(),
             capture_id: provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: common,
             anchors: record_anchors,
             validations: vec![validation(ValidationPredicate::CrossCandidateConsistency)],
@@ -4776,6 +4918,7 @@ mod tests {
             outcome,
             build: provenance.build.clone(),
             capture_id: provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting,
             anchors: vec![SemanticAnchor::RuntimeValueInvariant {
                 description: "fixture semantic invariant".into(),
@@ -4817,7 +4960,7 @@ mod tests {
             functions: vec![],
         };
         let provenance = provenance();
-        SdkSnapshot::capture(CaptureInput {
+        let mut snapshot = SdkSnapshot::capture(CaptureInput {
             provenance: provenance.clone(),
             packages: BTreeMap::from([
                 (
@@ -4850,7 +4993,9 @@ mod tests {
             )],
             registries: CapturedRegistries::default(),
         })
-        .snapshot
+        .snapshot;
+        snapshot.bind_runtime_refresh_epoch(RuntimeRefreshId::new("runtime-refresh-v1").unwrap());
+        snapshot
     }
 
     #[test]
@@ -5079,6 +5224,7 @@ mod tests {
                 },
                 build: snapshot.provenance.build.clone(),
                 capture_id: snapshot.provenance.capture_id.clone(),
+                runtime_refresh_id: snapshot.runtime_refresh_id.clone(),
                 accounting: CandidateAccounting {
                     examined: 1,
                     viable: 1,
@@ -5091,6 +5237,12 @@ mod tests {
                 dependencies: vec![crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList],
                 blocked_by: vec![],
             }];
+        snapshot.bind_runtime_refresh_epoch(
+            snapshot
+                .runtime_refresh_id
+                .clone()
+                .expect("fixture has a refresh identity"),
+        );
         snapshot.verify().unwrap();
         let loaded: SdkSnapshot =
             serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -5525,6 +5677,12 @@ mod tests {
                 test_required_discoveries(&snapshot.provenance, 0x1000, 0x2000, 0x3000, 0x4000);
             snapshot.bootstrap_discoveries = bootstrap;
             snapshot.runtime_discoveries = runtime;
+            snapshot.bind_runtime_refresh_epoch(
+                snapshot
+                    .runtime_refresh_id
+                    .clone()
+                    .expect("fixture has a refresh identity"),
+            );
             snapshot.verify().unwrap();
             snapshot
         }
@@ -5937,16 +6095,21 @@ mod tests {
         snapshot.runtime_discoveries.clear();
         snapshot.runtime_request = crate::runtime_selection::RuntimeDiscoveryRequest::empty();
         snapshot.runtime_target_outcomes.clear();
+        snapshot.runtime_refresh_id = None;
         snapshot
     }
 
     #[test]
-    fn schema_eighteen_round_trips_both_closed_authority_variants() {
+    fn schema_nineteen_round_trips_both_closed_authority_variants_and_refresh_identity() {
         let semantic = fixture();
         let semantic_json = serde_json::to_value(&semantic).unwrap();
         assert_eq!(
             semantic_json["authority_model"]["kind"],
             "current_invocation_semantic"
+        );
+        assert_eq!(
+            semantic_json["runtime_refresh_id"],
+            semantic.runtime_refresh_id.as_ref().unwrap().as_str()
         );
 
         let pinned = pinned_fixture();
@@ -5965,7 +6128,45 @@ mod tests {
     }
 
     #[test]
-    fn schema_eighteen_rejects_missing_unknown_and_legacy_authority() {
+    fn runtime_refresh_identity_is_distinct_for_every_attempt() {
+        let ids = (0..256)
+            .map(|_| RuntimeRefreshId::for_current_attempt())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), 256);
+    }
+
+    #[test]
+    fn schema_nineteen_rejects_runtime_records_mixed_across_refresh_epochs() {
+        let mut mixed_discovery = fixture();
+        mixed_discovery.runtime_discoveries[0].runtime_refresh_id =
+            Some(RuntimeRefreshId::new("runtime-refresh-stale-discovery").unwrap());
+        let error = mixed_discovery.verify().unwrap_err().to_string();
+        assert!(
+            error.contains("mismatched runtime refresh identity"),
+            "{error}"
+        );
+
+        let mut mixed_target = fixture();
+        mixed_target.runtime_request = crate::runtime_selection::RuntimeDiscoveryRequest::compile(
+            [crate::runtime_selection::RuntimeDiscoveryTargetId::ActorList]
+                .into_iter()
+                .collect(),
+            crate::runtime_selection::RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+        mixed_target.runtime_target_outcomes =
+            crate::live_capture::build_target_outcomes(&mixed_target);
+        mixed_target.runtime_target_outcomes[0].runtime_refresh_id =
+            Some(RuntimeRefreshId::new("runtime-refresh-stale-target").unwrap());
+        let error = mixed_target.verify().unwrap_err().to_string();
+        assert!(
+            error.contains("mismatched runtime refresh identity"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn schema_nineteen_rejects_missing_unknown_and_legacy_authority() {
         let snapshot = fixture();
         let mut document = serde_json::to_value(&snapshot).unwrap();
         document.as_object_mut().unwrap().remove("authority_model");
@@ -5997,6 +6198,26 @@ mod tests {
         for path in [path, unknown, schema_thirteen, legacy] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn schema_eighteen_requires_recapture_instead_of_defaulting_a_refresh_identity() {
+        let snapshot = fixture();
+        let mut document = serde_json::to_value(&snapshot).unwrap();
+        document["schema_version"] = serde_json::json!(18);
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_refresh_id");
+        let path = write_temp(
+            "schema_eighteen_missing_refresh_identity",
+            &serde_json::to_vec(&document).unwrap(),
+        );
+        let error = SdkSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("schema 18"), "{error}");
+        assert!(error.contains("Runtime Catalog Refresh epoch"), "{error}");
+        assert!(error.contains("recapture"), "{error}");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

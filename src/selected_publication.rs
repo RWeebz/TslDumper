@@ -26,8 +26,8 @@ use crate::sdk_snapshot::{
     BoundaryKind, BuildIdentity, CaptureId, CoordinateKind, DiscoveryStatus,
     ReviewedBuildPinnedAuthority, RuntimeArrayOwner, RuntimeDiscoveryValue, RuntimeOffsetId,
     RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
-    RuntimeTargetRecipe, RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector,
-    SdkSnapshot, SemanticAnchor, ValidationEvidence,
+    RuntimeRefreshId, RuntimeTargetRecipe, RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance,
+    SdkSelector, SdkSnapshot, SemanticAnchor, ValidationEvidence,
 };
 use crate::selected_layout::{
     CORE_ITEMS, DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, SelectedOffsetLayout,
@@ -38,8 +38,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 13;
-pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 5;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 14;
+pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +49,8 @@ pub struct SelectedOffsetCatalog {
     pub authority_model: SdkAuthorityModel,
     pub build: PublishedBuildIdentity,
     pub capture_id: CaptureId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_refresh_id: Option<RuntimeRefreshId>,
     pub request: RuntimeDiscoveryRequest,
     pub availability: Vec<SelectedTargetAvailability>,
     pub layout: SelectedOffsetLayout,
@@ -398,6 +400,8 @@ pub struct SelectedDiscoveryReport {
     pub schema_version: u32,
     pub build: PublishedBuildIdentity,
     pub capture_id: CaptureId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_refresh_id: Option<RuntimeRefreshId>,
     pub core_complete: bool,
     pub core_detectors: Vec<SelectedCoreDetectorReport>,
     pub capture_request: RuntimeDiscoveryRequest,
@@ -510,6 +514,7 @@ pub fn generate_artifacts(
         schema_version: SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION,
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
+        runtime_refresh_id: snapshot.runtime_refresh_id.clone(),
         core_complete: catalog.core.is_some(),
         core_detectors: fixed_report
             .detectors
@@ -583,12 +588,15 @@ pub fn generate_artifacts(
         .context("serialize selected Offset Catalog provenance")?;
     let provenance_path = provenance_path_for(rust_path);
     let runtime_sdk_path = runtime_sdk_path_for(rust_path);
-    write_bundle(&[
-        (rust_path, rust.as_slice()),
-        (&provenance_path, provenance.as_slice()),
-        (&report_path, report_bytes.as_slice()),
-        (&runtime_sdk_path, runtime_sdk.as_slice()),
-    ])?;
+    crate::sdk_snapshot::atomic_write_bundle(
+        &[
+            (rust_path, rust.as_slice()),
+            (&provenance_path, provenance.as_slice()),
+            (&report_path, report_bytes.as_slice()),
+            (&runtime_sdk_path, runtime_sdk.as_slice()),
+        ],
+        "selected artifact bundle",
+    )?;
     Ok((provenance_path, report_path))
 }
 
@@ -828,6 +836,7 @@ pub fn resolve_catalog(
         authority_model: snapshot.authority_model.clone(),
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
+        runtime_refresh_id: snapshot.runtime_refresh_id.clone(),
         request,
         availability,
         layout,
@@ -942,6 +951,7 @@ fn resolve_pinned_catalog(
         authority_model: snapshot.authority_model.clone(),
         build: selected_build(snapshot),
         capture_id: snapshot.provenance.capture_id.clone(),
+        runtime_refresh_id: None,
         request: RuntimeDiscoveryRequest::empty(),
         availability: Vec::new(),
         layout,
@@ -1067,7 +1077,7 @@ fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyho
         .with_context(|| format!("{label} has no numeric schema_version"))?;
     if version != u64::from(expected) {
         anyhow::bail!(
-            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-18 SDK index and reviewed schema-11 manifest"
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-19 SDK index and reviewed schema-11 manifest"
         );
     }
     Ok(())
@@ -1082,6 +1092,21 @@ fn validate_report(report: &SelectedDiscoveryReport) -> anyhow::Result<()> {
         || report.build.image_size.0 == 0
     {
         anyhow::bail!("selected Discovery Report build identity is incomplete");
+    }
+    if report.core_complete || !report.capture_request.selected_targets.is_empty() {
+        if report
+            .runtime_refresh_id
+            .as_ref()
+            .is_none_or(|identity| identity.as_str().trim().is_empty())
+        {
+            anyhow::bail!(
+                "current-invocation selected Discovery Report lacks a runtime refresh identity"
+            );
+        }
+    } else if report.runtime_refresh_id.is_some() {
+        anyhow::bail!(
+            "selected Discovery Report without runtime evidence cannot carry a runtime refresh identity"
+        );
     }
     let core_detectors = report
         .core_detectors
@@ -1922,10 +1947,24 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     }
     let pinned_binding = match &catalog.authority_model {
         SdkAuthorityModel::CurrentInvocationSemantic => {
+            if catalog
+                .runtime_refresh_id
+                .as_ref()
+                .is_none_or(|identity| identity.as_str().trim().is_empty())
+            {
+                anyhow::bail!(
+                    "current-invocation selected catalog lacks a runtime refresh identity"
+                );
+            }
             validate_combined_core(catalog)?;
             None
         }
         SdkAuthorityModel::ReviewedBuildPinned { binding } => {
+            if catalog.runtime_refresh_id.is_some() {
+                anyhow::bail!(
+                    "reviewed_build_pinned selected catalog cannot carry a runtime refresh identity"
+                );
+            }
             crate::pinned_sdk::validate_index_authority_binding(
                 binding,
                 &SdkProvenance {
@@ -2820,6 +2859,10 @@ fn validate_combined_core(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()>
         schema_version: OFFSETS_PROVENANCE_SCHEMA_VERSION,
         build: catalog.build.clone(),
         capture_id: catalog.capture_id.as_str().to_owned(),
+        runtime_refresh_id: catalog
+            .runtime_refresh_id
+            .clone()
+            .context("combined Core lacks its runtime refresh identity")?,
         xenuine_decrypt: core.xenuine_decrypt.clone(),
         uworld: core.uworld.clone(),
         gnames: core.gnames.clone(),
@@ -3450,6 +3493,7 @@ pub fn render_runtime_sdk(
     validate_catalog(catalog)?;
     if selected_build(snapshot) != catalog.build
         || snapshot.provenance.capture_id != catalog.capture_id
+        || snapshot.runtime_refresh_id != catalog.runtime_refresh_id
     {
         anyhow::bail!("runtime SDK companion snapshot does not match selected catalog provenance");
     }
@@ -3980,44 +4024,6 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{stem}{suffix}"))
 }
 
-fn write_bundle(artifacts: &[(&Path, &[u8])]) -> anyhow::Result<()> {
-    let previous = artifacts
-        .iter()
-        .map(|(path, _)| std::fs::read(path).ok())
-        .collect::<Vec<_>>();
-    for (written, (path, bytes)) in artifacts.iter().enumerate() {
-        if let Err(error) = crate::sdk_snapshot::atomic_write(path, bytes) {
-            let mut rollback_errors = Vec::new();
-            for index in (0..written).rev() {
-                let rollback = match &previous[index] {
-                    Some(contents) => {
-                        crate::sdk_snapshot::atomic_write(artifacts[index].0, contents)
-                    }
-                    None => match std::fs::remove_file(artifacts[index].0) {
-                        Ok(()) => Ok(()),
-                        Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(remove) => Err(remove.into()),
-                    },
-                };
-                if let Err(rollback) = rollback {
-                    rollback_errors.push(format!(
-                        "restore {}: {rollback:#}",
-                        artifacts[index].0.display()
-                    ));
-                }
-            }
-            if rollback_errors.is_empty() {
-                return Err(error).context("selected artifact bundle rolled back cleanly");
-            }
-            return Err(error).context(format!(
-                "selected artifact bundle rollback was incomplete: {}",
-                rollback_errors.join("; ")
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4076,6 +4082,7 @@ mod tests {
             },
             build: provenance.build.clone(),
             capture_id: provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: actor.accounting.examined.max(1),
                 viable: 1,
@@ -4122,6 +4129,9 @@ mod tests {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
+            runtime_refresh_id: Some(
+                RuntimeRefreshId::new("runtime-refresh-selected-publication-v1").unwrap(),
+            ),
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -4173,6 +4183,9 @@ mod tests {
                     ),
                 );
             }
+        }
+        if let Some(refresh_id) = snapshot.runtime_refresh_id.clone() {
+            snapshot.bind_runtime_refresh_epoch(refresh_id);
         }
         snapshot.runtime_target_outcomes = crate::live_capture::build_target_outcomes(snapshot);
         snapshot.verify_eager_runtime_accounting().unwrap();
@@ -4382,6 +4395,7 @@ mod tests {
                 },
                 build: snapshot.provenance.build.clone(),
                 capture_id: snapshot.provenance.capture_id.clone(),
+                runtime_refresh_id: None,
                 accounting: template.accounting,
                 anchors: template.anchors.clone(),
                 validations: template.validations.clone(),
@@ -4571,6 +4585,7 @@ mod tests {
             outcome: DiscoveryOutcome::Unique { value },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: 8,
                 viable: 1,
@@ -4617,6 +4632,7 @@ mod tests {
             },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: 8,
                 viable: 1,
@@ -4759,6 +4775,7 @@ mod tests {
         snapshot.provenance.build.module.image_size = binding.module.image_size;
         snapshot.bootstrap_discoveries.clear();
         snapshot.runtime_discoveries.clear();
+        snapshot.runtime_refresh_id = None;
         snapshot.runtime_request = RuntimeDiscoveryRequest::empty();
         snapshot.runtime_target_outcomes.clear();
         manifest.runtime_targets.clear();
@@ -5388,7 +5405,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_sdk_rejects_build_or_capture_mismatches() {
+    fn runtime_sdk_rejects_build_capture_or_refresh_mismatches() {
         let (snapshot, manifest) = fixture();
         let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
 
@@ -5396,6 +5413,16 @@ mod tests {
         wrong_capture.provenance.capture_id = CaptureId::new("other-capture").unwrap();
         assert!(
             render_runtime_sdk(&wrong_capture, &catalog)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match selected catalog provenance")
+        );
+
+        let mut wrong_refresh = snapshot.clone();
+        wrong_refresh.runtime_refresh_id =
+            Some(RuntimeRefreshId::new("runtime-refresh-other").unwrap());
+        assert!(
+            render_runtime_sdk(&wrong_refresh, &catalog)
                 .unwrap_err()
                 .to_string()
                 .contains("does not match selected catalog provenance")
@@ -5927,6 +5954,7 @@ mod tests {
             },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: 3,
                 viable: 1,
@@ -6067,6 +6095,7 @@ mod tests {
             },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: 0,
                 viable: 0,
@@ -6180,6 +6209,7 @@ mod tests {
                 outcome: DiscoveryOutcome::Unique { value: root_value },
                 build: snapshot.provenance.build.clone(),
                 capture_id: snapshot.provenance.capture_id.clone(),
+                runtime_refresh_id: None,
                 accounting: CandidateAccounting {
                     examined: 2,
                     viable: 1,
@@ -6221,6 +6251,7 @@ mod tests {
             },
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: 3,
                 viable: 1,

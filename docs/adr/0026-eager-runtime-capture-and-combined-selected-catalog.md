@@ -6,6 +6,11 @@ implementation: pending
 
 # Capture runtime eagerly before detached selection and publish one combined selected catalog
 
+> ADR 0031 supersedes this decision only for the interactive route's initial
+> attachment lifetime and TUI-observed bounded reattachment. Headless eager
+> capture, complete all-target accounting, Runtime Publication Selection, and
+> the combined transactional publication contract remain in force.
+
 ## Context
 
 The semantic selector workflow currently emits the SDK, detaches, asks the TUI

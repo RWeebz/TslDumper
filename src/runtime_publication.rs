@@ -11,15 +11,15 @@ use crate::sdk_snapshot::{
     DiscoveryStatus, NameRegistryLayout, ObjectRegistryInstance, ObjectRegistryItemLayout,
     ObjectRegistryLayout, RegistryRole, RuntimeDiscoveryRecord, RuntimeDiscoveryValue,
     RuntimeOffsetId, RuntimePathEdge, RuntimePathLocation, RuntimePathRole, RuntimePointerRecipe,
-    RuntimeTransitionKind, SdkSnapshot, SemanticAnchor, ValidationEvidence,
+    RuntimeRefreshId, RuntimeTransitionKind, SdkSnapshot, SemanticAnchor, ValidationEvidence,
 };
 use anyhow::Context;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 6;
-pub const DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 1;
+pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 7;
+pub const DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HexU32(pub u32);
@@ -365,6 +365,7 @@ pub struct OffsetsProvenance {
     pub schema_version: u32,
     pub build: PublishedBuildIdentity,
     pub capture_id: String,
+    pub runtime_refresh_id: RuntimeRefreshId,
     #[serde(rename = "XENUINE_DECRYPT")]
     pub xenuine_decrypt: Published<HexU32>,
     #[serde(rename = "UWORLD")]
@@ -390,6 +391,7 @@ impl<'de> Deserialize<'de> for OffsetsProvenance {
             schema_version: u32,
             build: PublishedBuildIdentity,
             capture_id: String,
+            runtime_refresh_id: RuntimeRefreshId,
             #[serde(rename = "XENUINE_DECRYPT")]
             xenuine_decrypt: Published<HexU32>,
             #[serde(rename = "UWORLD")]
@@ -417,6 +419,7 @@ impl<'de> Deserialize<'de> for OffsetsProvenance {
             schema_version: wire.schema_version,
             build: wire.build,
             capture_id: wire.capture_id,
+            runtime_refresh_id: wire.runtime_refresh_id,
             xenuine_decrypt: wire.xenuine_decrypt,
             uworld: wire.uworld,
             gnames: wire.gnames,
@@ -444,6 +447,8 @@ pub struct DiscoveryReport {
     pub schema_version: u32,
     pub build: PublishedBuildIdentity,
     pub capture_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_refresh_id: Option<RuntimeRefreshId>,
     pub core_complete: bool,
     pub runtime_enrichment_complete: bool,
     pub detectors: Vec<DetectorReport>,
@@ -584,6 +589,10 @@ pub fn resolve_catalog(snapshot: &SdkSnapshot) -> anyhow::Result<CoreCatalog> {
         schema_version: OFFSETS_PROVENANCE_SCHEMA_VERSION,
         build,
         capture_id: snapshot.provenance.capture_id.as_str().to_owned(),
+        runtime_refresh_id: snapshot
+            .runtime_refresh_id
+            .clone()
+            .context("fixed Offset Catalog requires one accepted runtime refresh identity")?,
         xenuine_decrypt: Published {
             representation: DetachedRepresentation::StorageRva,
             coordinate: Some(CoordinateKind::StorageRva),
@@ -704,7 +713,7 @@ fn require_unique<'a, T>(outcome: &'a DiscoveryOutcome<T>, label: &str) -> anyho
 fn gnames_recipe(value: &crate::sdk_snapshot::GNamesValue) -> anyhow::Result<GNamesRootRecipe> {
     if !value.root_steps.is_empty() {
         anyhow::bail!(
-            "GNAMES uses an unpublishable custom root transform; schema 6 accepts only explicit Raw/Xe operations"
+            "GNAMES uses an unpublishable custom root transform; schema 7 accepts only explicit Raw/Xe operations"
         );
     }
     let mut operations = Vec::new();
@@ -1147,6 +1156,9 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
     }
     if document.capture_id.trim().is_empty() || document.build.game_version.trim().is_empty() {
         anyhow::bail!("offsets provenance identity is incomplete");
+    }
+    if document.runtime_refresh_id.as_str().trim().is_empty() {
+        anyhow::bail!("offsets provenance runtime refresh identity is incomplete");
     }
     if document.build.image_size.0 == 0 {
         anyhow::bail!("offsets provenance build image size cannot be zero");
@@ -1707,7 +1719,7 @@ pub fn load_provenance(path: &Path) -> anyhow::Result<OffsetsProvenance> {
         .context("offsets provenance lacks a decimal schema_version")?;
     if schema <= 5 {
         anyhow::bail!(
-            "offsets-provenance schema {schema} cannot express explicit registry layouts, coordinate kinds, representation kinds, and top-level authority; run a new semantic capture and schema-6 typed generation"
+            "offsets-provenance schema {schema} cannot express explicit registry layouts, coordinate kinds, representation kinds, top-level authority, and runtime refresh identity; run a new semantic capture and schema-7 typed generation"
         );
     }
     if schema != u64::from(OFFSETS_PROVENANCE_SCHEMA_VERSION) {
@@ -1721,7 +1733,7 @@ pub fn load_provenance(path: &Path) -> anyhow::Result<OffsetsProvenance> {
 
 pub fn render_provenance(catalog: &CoreCatalog) -> anyhow::Result<Vec<u8>> {
     validate_provenance(&catalog.provenance)?;
-    serde_json::to_vec_pretty(&catalog.provenance).context("serialize schema-6 offsets provenance")
+    serde_json::to_vec_pretty(&catalog.provenance).context("serialize schema-7 offsets provenance")
 }
 
 pub fn render_rust(catalog: &CoreCatalog) -> anyhow::Result<String> {
@@ -2087,6 +2099,7 @@ pub fn discovery_report_with_candidates(
         schema_version: DISCOVERY_REPORT_SCHEMA_VERSION,
         build: published_build(snapshot),
         capture_id: snapshot.provenance.capture_id.as_str().to_owned(),
+        runtime_refresh_id: snapshot.runtime_refresh_id.clone(),
         core_complete,
         runtime_enrichment_complete,
         detectors,
@@ -2524,10 +2537,14 @@ mod tests {
                     .push(validation(ValidationPredicate::ExactClassMembership));
             }
         }
-        SdkSnapshot {
+        let mut snapshot = SdkSnapshot {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
+            runtime_refresh_id: Some(
+                crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-publication-v1")
+                    .unwrap(),
+            ),
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -2536,7 +2553,11 @@ mod tests {
             runtime_discoveries,
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
-        }
+        };
+        snapshot.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-publication-v1").unwrap(),
+        );
+        snapshot
     }
 
     fn unique_temp(name: &str) -> PathBuf {
@@ -2551,7 +2572,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_fixture_publishes_fixed_schema_six_catalog_and_compilable_rust() {
+    fn complete_fixture_publishes_fixed_schema_seven_catalog_and_compilable_rust() {
         let snapshot = fixture();
         let catalog = resolve_catalog(&snapshot).unwrap();
         let enrichment = catalog
@@ -2568,7 +2589,7 @@ mod tests {
         let round_trip: OffsetsProvenance = serde_json::from_slice(&json).unwrap();
         assert_eq!(round_trip, catalog.provenance);
         let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        assert_eq!(document["schema_version"], 6);
+        assert_eq!(document["schema_version"], 7);
         assert!(document["schema_version"].is_number());
         for symbol in [
             "XENUINE_DECRYPT",
@@ -2679,12 +2700,12 @@ mod tests {
         let path = root.join("offsets-provenance.json");
         std::fs::write(&path, br#"{"schema_version":4,"constants":[]}"#).unwrap();
         let error = load_provenance(&path).expect_err("schema 4 must fail closed");
-        assert!(format!("{error:#}").contains("schema-6"));
+        assert!(format!("{error:#}").contains("schema-7"));
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn schema_six_loader_rejects_malformed_storage_alias_recipe_and_enrichment_shapes() {
+    fn schema_seven_loader_rejects_malformed_storage_alias_recipe_and_enrichment_shapes() {
         let catalog = resolve_catalog(&fixture()).unwrap();
 
         let mut malformed = catalog.provenance.clone();
@@ -2832,7 +2853,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_six_uses_exact_top_level_symbols_and_canonical_hex_for_memory_values() {
+    fn schema_seven_uses_exact_top_level_symbols_and_canonical_hex_for_memory_values() {
         fn assert_canonical_hex(value: &serde_json::Value) {
             match value {
                 serde_json::Value::Array(values) => {
@@ -2855,7 +2876,7 @@ mod tests {
         }
 
         let document = serde_json::to_value(resolve_catalog(&fixture()).unwrap().provenance)
-            .expect("serialize schema-five provenance");
+            .expect("serialize schema-seven provenance");
         let keys = document
             .as_object()
             .unwrap()
@@ -2873,6 +2894,7 @@ mod tests {
                 "XENUINE_DECRYPT",
                 "build",
                 "capture_id",
+                "runtime_refresh_id",
                 "schema_version",
             ])
         );

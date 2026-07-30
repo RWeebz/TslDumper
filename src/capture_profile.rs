@@ -396,6 +396,7 @@ pub fn unsupported_optional_record(
         },
         build,
         capture_id,
+        runtime_refresh_id: None,
         accounting: CandidateAccounting {
             examined: 0,
             viable: 0,
@@ -540,6 +541,9 @@ mod tests {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
+            runtime_refresh_id: Some(
+                crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-profile-v1").unwrap(),
+            ),
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -549,6 +553,9 @@ mod tests {
             runtime_request: RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
         };
+        snapshot.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-profile-v1").unwrap(),
+        );
         CaptureRequest::first_milestone()
             .requirements()
             .require_accepted(&snapshot)

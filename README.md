@@ -34,10 +34,16 @@ $output = ".\output-selected-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
   --output $output
 ```
 
-The base SDK checkpoint and all supported runtime outcomes are captured through
-one attachment, then the attachment is dropped before the Selected Offset
-Layout TUI opens. The TUI chooses publication from recorded outcomes and performs
-no live reads. Generation is blocked while any item remains in `Unassigned`.
+The base SDK checkpoint is captured and transactionally published first, then
+the initial attachment is dropped before the Selected Offset Layout TUI opens.
+Press `A` to run `Attach & Refresh All`: the TUI stays responsive while a
+bounded worker reattaches to the captured PID, validates the current process
+and SDK identity plus the bounded retained World cohort, refreshes every
+supported runtime target, and detaches before the coherent result becomes an
+unsaved candidate. Add `--debug-discovery` to an interactive semantic run only
+when the detached summary should expose explicitly labeled diagnostic candidate
+addresses; those values are never persisted. Generation is blocked while any
+item remains in `Unassigned`.
 
 Useful TUI keys (the focused pane has independent vertical and horizontal viewports):
 
@@ -51,10 +57,15 @@ Useful TUI keys (the focused pane has independent vertical and horizontal viewpo
 - `m` moves an item to another Layout Group.
 - `Space` grabs an item or group for reordering; `Enter` commits and `Escape`
   cancels.
-- `s` saves the manifest without generating; a progress popup remains visible
-  until the save finishes.
-- `X` saves and generates, or saves and publishes in Runtime Publication review;
-  the popup shows manifest and generation progress before the TUI resumes.
+- `A` attaches and refreshes the complete live Runtime Capture Catalog when the
+  interactive semantic session still has a valid capability; `Escape` requests
+  cooperative cancellation from its progress modal.
+- `s` atomically saves the enriched SDK index and manifest after a refresh.
+- `X` saves the accepted refresh epoch and transactionally publishes the
+  selected Rust, provenance, Discovery Report, and runtime SDK companion.
+- `D` discards an unsaved refreshed epoch and restores the exact last saved
+  index and layout; `R` performs a complete SDK recapture for stale capability
+  recovery.
 - `q`, `Escape`, or `Ctrl+C` quits immediately when clean. Unsaved edits open a
   visible discard confirmation.
 
@@ -105,7 +116,7 @@ are replaced.
 ## Dump the build-pinned SDK
 
 This route produces the raw and canonical C++ SDKs, Canonical Name Overlay,
-schema-18 pinned SDK index, and text dumps without semantic discovery or runtime
+schema-19 pinned SDK index, and text dumps without semantic discovery or runtime
 offset generation. It fails unless the complete target identity matches the
 reviewed build pinned in the source.
 
@@ -143,9 +154,10 @@ mixed manifest publishes nothing.
 
 ## Generate selected offsets from an existing capture
 
-The SDK index must use schema 18. Earlier schemas cannot express the required
+The SDK index must use schema 19. Earlier schemas cannot express both the root
+SDK Capture ID and one coherent Runtime Refresh ID in addition to the required
 registry roles/layouts, coordinate kinds, bounded-probe scope, and complete-walk
-accounting and are rejected rather than promoted.
+accounting, so they are rejected rather than promoted.
 A semantic index must contain complete eager outcomes for all supported runtime
 targets; `offset-selections.yaml` chooses only which outcomes to publish. A pinned index instead
 requires its capture-bound sibling Canonical Name Overlay and supports only

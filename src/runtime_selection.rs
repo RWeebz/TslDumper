@@ -6,7 +6,7 @@
 
 use crate::sdk_snapshot::{
     BuildIdentity, CandidateAccounting, CaptureId, DiscoveryOutcome, RuntimeOffsetId,
-    RuntimeTargetRecipe, SemanticAnchor, ValidationEvidence,
+    RuntimeRefreshId, RuntimeTargetRecipe, SemanticAnchor, ValidationEvidence,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -284,6 +284,9 @@ pub struct RuntimeTargetOutcomeRecord {
     pub outcome: DiscoveryOutcome<RuntimeTargetRecipe>,
     pub build: BuildIdentity,
     pub capture_id: CaptureId,
+    /// The Runtime Catalog Refresh attempt that produced this target outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_refresh_id: Option<RuntimeRefreshId>,
     pub accounting: CandidateAccounting,
     pub anchors: Vec<SemanticAnchor>,
     pub validations: Vec<ValidationEvidence>,

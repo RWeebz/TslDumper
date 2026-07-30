@@ -940,11 +940,11 @@ pub fn discover_actor_array_from_world(
     }
 }
 
-/// Discovers the Level-owned native actor array that begins after the reflected
-/// `UStruct.PropertiesSize` span. The accepted primary Actor List is an explicit
-/// prerequisite: it supplies the already validated World-to-Level edge and a
-/// same-invocation Actor cohort for comparison evidence that never ranks or
-/// selects the ActorsForGC candidate.
+/// Discovers the Level-owned native actor array at the reflected/native
+/// `UStruct.PropertiesSize` boundary. The accepted primary Actor List is an
+/// explicit prerequisite: it supplies the already validated World-to-Level
+/// edge and a same-invocation Actor cohort for comparison evidence that never
+/// ranks or selects the ActorsForGC candidate.
 pub fn discover_actor_gc_array_from_world(
     memory: &impl MemoryReader,
     decrypt: &impl PointerDecrypt,
@@ -954,13 +954,40 @@ pub fn discover_actor_gc_array_from_world(
     primary: &ActorArrayDiscovery,
     sampling: crate::capture_profile::RuntimeSampling,
 ) -> ActorArrayDiscovery {
+    discover_actor_gc_array_from_world_with_wait(
+        memory,
+        decrypt,
+        objects,
+        snapshot,
+        world_address,
+        primary,
+        sampling,
+        |duration| {
+            std::thread::sleep(duration);
+            Ok(())
+        },
+    )
+    .expect("the default temporal wait is infallible")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_actor_gc_array_from_world_with_wait(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    world_address: u64,
+    primary: &ActorArrayDiscovery,
+    sampling: crate::capture_profile::RuntimeSampling,
+    mut wait: impl FnMut(std::time::Duration) -> anyhow::Result<()>,
+) -> anyhow::Result<ActorArrayDiscovery> {
     if let Err(error) = sampling.validate() {
-        return unresolved_actor_gc_array_discovery(
+        return Ok(unresolved_actor_gc_array_discovery(
             snapshot,
             DiscoveryOutcome::Unsupported {
                 diagnostic: format!("ActorsForGC temporal sampling is invalid: {error:#}"),
             },
-        );
+        ));
     }
     let epoch_one = discover_actor_gc_array_epoch_from_world(
         memory,
@@ -971,11 +998,11 @@ pub fn discover_actor_gc_array_from_world(
         primary,
     );
     if primary.record.outcome.value().is_none() {
-        return epoch_one;
+        return Ok(epoch_one);
     }
-    std::thread::sleep(std::time::Duration::from_millis(
+    wait(std::time::Duration::from_millis(
         sampling.temporal_interval_millis,
-    ));
+    ))?;
     let primary_epoch_two =
         discover_actor_array_from_world(memory, decrypt, objects, snapshot, world_address);
     let epoch_two = discover_actor_gc_array_epoch_from_world(
@@ -986,7 +1013,13 @@ pub fn discover_actor_gc_array_from_world(
         world_address,
         &primary_epoch_two,
     );
-    reconcile_actor_gc_epochs(snapshot, primary, &primary_epoch_two, epoch_one, epoch_two)
+    Ok(reconcile_actor_gc_epochs(
+        snapshot,
+        primary,
+        &primary_epoch_two,
+        epoch_one,
+        epoch_two,
+    ))
 }
 
 fn discover_actor_gc_array_epoch_from_world(
@@ -1105,8 +1138,13 @@ fn discover_actor_gc_array_epoch_from_world(
             },
         );
     }
-    let tail_start = align_up(level_aggregate.size, 8);
-    let Some(tail_end) = tail_start.checked_add(MAX_NATIVE_LEVEL_TAIL_SCAN_BYTES) else {
+    let tail_boundary = align_up(level_aggregate.size, 8);
+    let unreflected_slots = unreflected_qword_offsets(level_aggregate);
+    let tail_start = tail_boundary
+        .checked_sub(8)
+        .filter(|offset| unreflected_slots.binary_search(offset).is_ok())
+        .unwrap_or(tail_boundary);
+    let Some(tail_end) = tail_boundary.checked_add(MAX_NATIVE_LEVEL_TAIL_SCAN_BYTES) else {
         return unresolved_actor_gc_array_discovery(
             snapshot,
             DiscoveryOutcome::Unsupported {
@@ -1692,6 +1730,7 @@ fn discover_level_native_tail_actor_array(
             outcome,
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined,
                 viable: viable_count,
@@ -1706,8 +1745,9 @@ fn discover_level_native_tail_actor_array(
                 },
                 SemanticAnchor::RuntimeValueInvariant {
                     description: format!(
-                        "candidate offsets were derived only from aligned Engine.Level PropertiesSize 0x{:X} plus a source-owned 0x{:X}-byte native-tail safety window",
-                        window.start, MAX_NATIVE_LEVEL_TAIL_SCAN_BYTES
+                        "candidate envelope begins at 0x{:X}, no earlier than the final independently unreflected qword adjoining Engine.Level PropertiesSize, and extends through a source-owned 0x{:X}-byte native-tail safety window",
+                        window.start,
+                        MAX_NATIVE_LEVEL_TAIL_SCAN_BYTES
                     ),
                 },
             ],
@@ -2518,6 +2558,7 @@ fn component_transform_discovery(
         outcome: projected_outcome.clone(),
         build: probe.build.clone(),
         capture_id: probe.capture_id.clone(),
+        runtime_refresh_id: None,
         accounting: CandidateAccounting {
             examined,
             viable,
@@ -3172,6 +3213,7 @@ fn component_velocity_record(
         outcome,
         build: probe.build.clone(),
         capture_id: probe.capture_id.clone(),
+        runtime_refresh_id: None,
         accounting: CandidateAccounting {
             examined: examined.max(viable),
             viable,
@@ -3349,7 +3391,11 @@ pub fn discover_world_ownership_from_world(
         world_window: nominated["GameInstance"].windows[0],
         game_instance_window: nominated["LocalPlayers"].windows[0],
         local_player_window: nominated["PlayerController"].windows[0],
-        array_layout_span: 32,
+        // LocalPlayers is a native TArray header. Its ABI boundary is 16
+        // bytes even when reflection nominates a wider unreflected gap; bytes
+        // after that header belong to adjacent GameInstance fields and must
+        // not become alternate Count/Capacity candidates.
+        array_layout_span: 16,
         build: snapshot.provenance.build.clone(),
         capture_id: snapshot.provenance.capture_id.clone(),
     };
@@ -3422,14 +3468,10 @@ pub fn discover_world_ownership_from_world(
     discovery
 }
 
-pub fn discover_selected_pointer_member(
-    memory: &impl MemoryReader,
-    decrypt: &impl PointerDecrypt,
-    objects: &ObjectSnapshot,
-    snapshot: &SdkSnapshot,
-    source_addresses: &[u64],
+fn selected_pointer_member_declarations<'a>(
+    snapshot: &'a SdkSnapshot,
     spec: SelectedPointerMemberSpec<'_>,
-) -> SelectedPointerMemberDiscovery {
+) -> (SdkSelector, Vec<ResolvedProperty<'a>>, bool) {
     let mut selector = SdkSelector {
         package: "Engine".into(),
         owner_kind: AggregateKind::Class,
@@ -3478,12 +3520,194 @@ pub fn discover_selected_pointer_member(
             selector.property = resolved.property.name.clone();
         }
     }
+    (selector, matches, used_acknowledged_pawn_fingerprint)
+}
+
+/// Resolves a pointer-member coordinate and decoding recipe solely from one
+/// exact reflected declaration. This authority is intentionally narrower than
+/// live terminal validation: it is used for nullable pawn alternatives whose
+/// member coordinate remains valid even when the current lobby has no Pawn.
+pub fn discover_reflected_pointer_member(
+    snapshot: &SdkSnapshot,
+    spec: SelectedPointerMemberSpec<'_>,
+) -> SelectedPointerMemberDiscovery {
+    let (selector, matches, used_acknowledged_pawn_fingerprint) =
+        selected_pointer_member_declarations(snapshot, spec);
     let unresolved = |outcome| SelectedPointerMemberDiscovery {
         record: RuntimeDiscoveryRecord {
             id: spec.id,
             outcome,
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
+            accounting: CandidateAccounting {
+                examined: 0,
+                viable: 0,
+                accepted: 0,
+            },
+            anchors: vec![SemanticAnchor::ExactClassName {
+                full_name: format!("/Script/Engine.{}", spec.target_class),
+            }],
+            validations: Vec::new(),
+            dependencies: (matches.len() == 1)
+                .then(|| exact_declaration_dependency(snapshot, selector.clone()))
+                .into_iter()
+                .collect(),
+            path: None,
+        },
+        terminal_addresses: Vec::new(),
+        debug_candidates: Vec::new(),
+    };
+    if matches.len() != 1 {
+        let diagnostic = format!(
+            "selected pointer role Engine.{}::{} resolved to {} exact directly declaring SDK declarations{}",
+            spec.declaration_owner,
+            spec.property,
+            matches.len(),
+            if used_acknowledged_pawn_fingerprint {
+                " after the canonical name was absent and the complete encrypted Engine.Pawn-reference fingerprint was applied"
+            } else {
+                ""
+            }
+        );
+        if matches.is_empty() {
+            return unresolved(DiscoveryOutcome::Missing { diagnostic });
+        }
+        let mut discovery = unresolved(DiscoveryOutcome::Ambiguous { diagnostic });
+        let count = matches.len().try_into().unwrap_or(u32::MAX);
+        discovery.record.accounting = CandidateAccounting {
+            examined: count,
+            viable: count,
+            accepted: 0,
+        };
+        return discovery;
+    }
+    let property = matches[0].property;
+    if property.normalized_type.boundary != BoundaryKind::UObjectReference
+        || property
+            .normalized_type
+            .target
+            .as_ref()
+            .is_none_or(|target| {
+                target.package != "Engine"
+                    || target.owner_kind != AggregateKind::Class
+                    || target.owner != spec.target_class
+            })
+        || property.size < 8
+        || property.size > MAX_ROOT_COMPONENT_STORAGE_SIZE
+        || !property.offset.is_multiple_of(8)
+    {
+        return unresolved(DiscoveryOutcome::Unsupported {
+            diagnostic: format!(
+                "exact Engine.{}::{} declaration is not a bounded, aligned UObject reference to Engine.{}",
+                spec.declaration_owner, spec.property, spec.target_class
+            ),
+        });
+    }
+    let encrypted_property_class = property.property_class == "EncryptedObjectProperty";
+    let encrypted_cpp_type = property.cpp_type.starts_with("TEncryptedObjectPtr<");
+    let pointer_recipe = match (encrypted_property_class, encrypted_cpp_type) {
+        (true, true) => RuntimePointerRecipe::CurrentInvocationXe,
+        (false, false) => RuntimePointerRecipe::Raw,
+        _ => {
+            return unresolved(DiscoveryOutcome::Unsupported {
+                diagnostic: format!(
+                    "exact Engine.{}::{} declaration has inconsistent reflected pointer-storage metadata",
+                    spec.declaration_owner, spec.property
+                ),
+            });
+        }
+    };
+    let owner = AggregateIdentity {
+        package: "Engine".into(),
+        owner_kind: AggregateKind::Class,
+        owner: spec.declaration_owner.into(),
+    };
+    let Some(aggregate) = snapshot.aggregate(&owner) else {
+        return unresolved(DiscoveryOutcome::Missing {
+            diagnostic: format!(
+                "exact Engine.{} aggregate disappeared while resolving {}",
+                spec.declaration_owner, spec.property
+            ),
+        });
+    };
+    let property_inside_aggregate = property
+        .offset
+        .checked_add(property.size)
+        .is_some_and(|end| end <= aggregate.size);
+    if !property_inside_aggregate {
+        return unresolved(DiscoveryOutcome::Unsupported {
+            diagnostic: format!(
+                "exact Engine.{}::{} declaration exceeds its reflected aggregate boundary",
+                spec.declaration_owner, spec.property
+            ),
+        });
+    }
+    SelectedPointerMemberDiscovery {
+        record: RuntimeDiscoveryRecord {
+            id: spec.id,
+            outcome: DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::MemberOffset {
+                    offset: property.offset,
+                },
+            },
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
+            accounting: CandidateAccounting {
+                examined: 1,
+                viable: 1,
+                accepted: 1,
+            },
+            anchors: vec![
+                SemanticAnchor::ExactClassName {
+                    full_name: format!("/Script/Engine.{}", spec.target_class),
+                },
+                SemanticAnchor::PropertyBoundaryConsistency,
+            ],
+            validations: vec![ValidationEvidence {
+                predicate: ValidationPredicate::PropertyInsideAggregate,
+                sample_count: 1,
+                passed_count: 1,
+                detail: format!(
+                    "one exact reflected Engine.{}::{} declaration supplies bounded member offset 0x{:X} and {:?} pointer storage independently of nullable live terminals",
+                    spec.declaration_owner, spec.property, property.offset, pointer_recipe
+                ),
+            }],
+            dependencies: vec![exact_declaration_dependency(snapshot, selector)],
+            path: Some(RuntimePathRecipe {
+                edges: vec![RuntimePathEdge {
+                    source: spec.source_role,
+                    destination: spec.destination_role,
+                    location: RuntimePathLocation::MemberOffset(property.offset),
+                    pointer_recipe,
+                    transition: RuntimeTransitionKind::UObject,
+                }],
+                array: None,
+            }),
+        },
+        terminal_addresses: Vec::new(),
+        debug_candidates: Vec::new(),
+    }
+}
+
+pub fn discover_selected_pointer_member(
+    memory: &impl MemoryReader,
+    decrypt: &impl PointerDecrypt,
+    objects: &ObjectSnapshot,
+    snapshot: &SdkSnapshot,
+    source_addresses: &[u64],
+    spec: SelectedPointerMemberSpec<'_>,
+) -> SelectedPointerMemberDiscovery {
+    let (selector, matches, used_acknowledged_pawn_fingerprint) =
+        selected_pointer_member_declarations(snapshot, spec);
+    let unresolved = |outcome| SelectedPointerMemberDiscovery {
+        record: RuntimeDiscoveryRecord {
+            id: spec.id,
+            outcome,
+            build: snapshot.provenance.build.clone(),
+            capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: 0,
                 viable: 0,
@@ -3778,6 +4002,7 @@ pub fn discover_selected_pointer_member(
             outcome,
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined,
                 viable,
@@ -4622,6 +4847,7 @@ fn ownership_discovery(
             outcome: outcome_for(id),
             build: probe.build.clone(),
             capture_id: probe.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting,
             anchors: anchors(ownership_class_name(id)),
             validations: common_validations.clone(),
@@ -4990,6 +5216,7 @@ fn unresolved_actor_array(
         outcome,
         build: snapshot.provenance.build.clone(),
         capture_id: snapshot.provenance.capture_id.clone(),
+        runtime_refresh_id: None,
         accounting: CandidateAccounting {
             examined: 0,
             viable: 0,
@@ -5025,6 +5252,7 @@ fn unresolved_actor_gc_array_discovery(
             outcome,
             build: snapshot.provenance.build.clone(),
             capture_id: snapshot.provenance.capture_id.clone(),
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined: 0,
                 viable: 0,
@@ -5472,6 +5700,7 @@ fn discover_actor_array_candidate(
             outcome,
             build: probe.build,
             capture_id: probe.capture_id,
+            runtime_refresh_id: None,
             accounting: CandidateAccounting {
                 examined,
                 viable,
@@ -5747,6 +5976,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -6206,6 +6436,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -6682,6 +6913,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -6816,6 +7048,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -7032,6 +7265,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -7135,7 +7369,7 @@ mod tests {
     }
 
     #[test]
-    fn actor_gc_array_discovers_a_relocated_inline_native_tail_after_properties_size() {
+    fn actor_gc_array_discovers_a_relocated_inline_native_tail_at_properties_size_boundary() {
         let package = object(0x1_0000, 0, "/Script/Engine");
         let class_object = |addr, name| ObjectInfo {
             outer_ptr: package.addr,
@@ -7179,6 +7413,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -7350,6 +7585,40 @@ mod tests {
             dependency.discovery == DiscoveryReference::Runtime(RuntimeOffsetId::ActorsArray)
         }));
 
+        memory.write_u64(level.addr + 0x2F8, 0);
+        memory.write_u32(level.addr + 0x300, 0);
+        memory.write_u32(level.addr + 0x304, 0);
+        memory.write_u64(level.addr + 0x2E8, gc_data);
+        memory.write_u32(level.addr + 0x2F0, 1);
+        memory.write_u32(level.addr + 0x2F4, 1);
+        let boundary_straddling = discover_actor_gc_array_from_world(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &snapshot,
+            world.addr,
+            &primary,
+            crate::capture_profile::RuntimeSampling::default(),
+        );
+        assert_eq!(
+            boundary_straddling.record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x2E8,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            }),
+            "{:?}",
+            boundary_straddling.record.outcome
+        );
+
+        memory.write_u64(level.addr + 0x2E8, 0);
+        memory.write_u32(level.addr + 0x2F0, 0);
+        memory.write_u32(level.addr + 0x2F4, 0);
+        memory.write_u64(level.addr + 0x2F8, gc_data);
+        memory.write_u32(level.addr + 0x300, 1);
+        memory.write_u32(level.addr + 0x304, 1);
+
         memory.write_u64(level.addr + 0x308, gc_data);
         memory.write_u32(level.addr + 0x310, 1);
         memory.write_u32(level.addr + 0x314, 1);
@@ -7484,6 +7753,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -7856,6 +8126,40 @@ mod tests {
                     if description.contains("GameInstance, LocalPlayers, PlayerController")
             )));
         }
+    }
+
+    #[test]
+    fn ownership_chain_does_not_treat_fields_after_tarray_header_as_array_geometry() {
+        let mut fixture = ownership_fixture(0x38, 0x50, 0x38);
+        let snapshot = ownership_snapshot_without_reflected_members();
+
+        // LocalPlayers is one 16-byte TArray header. Unrelated fields that
+        // follow it may contain plausible counts, but they are not alternate
+        // Count/Capacity members of the array.
+        fixture
+            .memory
+            .write_u32(fixture.game_instance + 0x50 + 0x14, 3);
+
+        let discovery = discover_world_ownership_from_world(
+            &fixture.memory,
+            &IdentityDecrypt,
+            &fixture.objects,
+            &snapshot,
+            fixture.world,
+        );
+
+        let (_, local_players, _) = discovery.records();
+        assert_eq!(
+            local_players.outcome.value(),
+            Some(&RuntimeDiscoveryValue::ArrayField {
+                field_offset: 0x50,
+                data_member_offset: 0,
+                count_member_offset: 8,
+                capacity_member_offset: 12,
+            }),
+            "{:?}",
+            local_players.outcome
+        );
     }
 
     #[test]
@@ -8699,6 +9003,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -8772,6 +9077,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -8822,6 +9128,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -8883,6 +9190,7 @@ mod tests {
             schema_version: SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance: SdkProvenance { build, capture_id },
+            runtime_refresh_id: None,
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -8929,6 +9237,82 @@ mod tests {
             destination_role: RuntimePathRole::AcknowledgedPawn,
             minimum_non_null_samples: 1,
             require_terminal_outer_reaches_source: false,
+        }
+    }
+
+    fn controller_pawn_spec() -> SelectedPointerMemberSpec<'static> {
+        SelectedPointerMemberSpec {
+            id: RuntimeOffsetId::ControllerPawn,
+            declaration_owner: "Controller",
+            property: "Pawn",
+            source_class: "PlayerController",
+            target_class: "Pawn",
+            source_role: RuntimePathRole::PlayerController,
+            destination_role: RuntimePathRole::ControllerPawn,
+            minimum_non_null_samples: 1,
+            require_terminal_outer_reaches_source: false,
+        }
+    }
+
+    #[test]
+    fn reflected_pawn_member_offsets_do_not_require_live_terminal_samples() {
+        let (_, _, mut snapshot, _, _) = selected_pointer_fixture(0x40);
+        let engine = snapshot.packages.get_mut("Engine").unwrap();
+        let acknowledged = &mut engine.classes[0].properties[0];
+        acknowledged.name = "*f354dd8dab".into();
+        acknowledged.property_class = "EncryptedObjectProperty".into();
+        acknowledged.cpp_type = "TEncryptedObjectPtr<APawn>".into();
+        acknowledged.element_size = 16;
+        acknowledged.size = 16;
+
+        let mut controller = engine.classes[0].clone();
+        controller.name = "Controller".into();
+        controller.cpp_name = "AController".into();
+        controller.properties[0].name = "Pawn".into();
+        controller.properties[0].offset = 0x58;
+        engine.classes.push(controller);
+
+        for (spec, expected_offset) in [
+            (acknowledged_pawn_spec(), 0x40),
+            (controller_pawn_spec(), 0x58),
+        ] {
+            let discovery = discover_reflected_pointer_member(&snapshot, spec);
+            assert_eq!(
+                discovery.record.outcome.value(),
+                Some(&RuntimeDiscoveryValue::MemberOffset {
+                    offset: expected_offset,
+                })
+            );
+            assert!(discovery.terminal_addresses.is_empty());
+            assert!(discovery.debug_candidates.is_empty());
+            assert_eq!(
+                discovery.record.path.as_ref().unwrap().edges[0].pointer_recipe,
+                RuntimePointerRecipe::CurrentInvocationXe
+            );
+            assert!(
+                discovery
+                    .record
+                    .dependencies
+                    .iter()
+                    .any(|dependency| matches!(
+                        &dependency.discovery,
+                        DiscoveryReference::ExactDeclaration(selector)
+                            if selector.owner == spec.declaration_owner
+                                && (selector.property == spec.property
+                                    || (spec.id == RuntimeOffsetId::AcknowledgedPawn
+                                        && selector.property == "*f354dd8dab"))
+                    ))
+            );
+            assert!(
+                discovery
+                    .record
+                    .dependencies
+                    .iter()
+                    .all(|dependency| !matches!(
+                        dependency.discovery,
+                        DiscoveryReference::Runtime(RuntimeOffsetId::PlayerController)
+                    ))
+            );
         }
     }
 
@@ -9090,7 +9474,10 @@ mod tests {
             DiscoveryOutcome::Ambiguous { .. }
         ));
         assert_eq!(discovery.record.accounting.viable, 2);
+        let refresh_id =
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-offset-test-v1").unwrap();
         snapshot.runtime_discoveries.push(discovery.record);
+        snapshot.bind_runtime_refresh_epoch(refresh_id);
         snapshot.populate_test_declaration_relationships();
         snapshot.verify().unwrap();
     }
@@ -9135,6 +9522,7 @@ mod tests {
                 schema_version: SDK_INDEX_SCHEMA_VERSION,
                 authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
                 provenance: SdkProvenance { build, capture_id },
+                runtime_refresh_id: None,
                 declaration_relationships: Vec::new(),
                 enum_references: Vec::new(),
                 registry_walks: SdkSnapshot::default().registry_walks,

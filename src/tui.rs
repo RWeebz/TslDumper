@@ -3,7 +3,12 @@ use crate::canonical_names::CanonicalDisplayProjection;
 use crate::canonical_names::CanonicalIdentity;
 use crate::offset_generator::{
     ReflectionSelection, ReflectionSelector, SelectionManifest, SelectionResolution,
-    classify_manifest, save_manifest, suggested_alias, validate_alias,
+    classify_manifest, save_manifest, suggested_alias, validate_alias, validate_manifest,
+};
+use crate::runtime_catalog_refresh::{
+    RuntimeCatalogRefresh, RuntimeCatalogRefreshMessage, RuntimeCatalogRefreshOutcome,
+    RuntimeCatalogRefreshRun, RuntimeRefreshCapability, RuntimeRefreshEvent, RuntimeRefreshItem,
+    RuntimeRefreshStatus, RuntimeRefreshTerminal,
 };
 use crate::runtime_selection::{RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId};
 use crate::sdk_browser::{
@@ -32,15 +37,20 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
-use std::collections::BTreeSet;
+use ratatui::widgets::{
+    Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
@@ -59,12 +69,149 @@ enum SavedView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LayoutSort {
-    Layout,
-    Name,
+enum CatalogSortField {
+    LayoutOrder,
+    EmittedName,
+    CatalogIdentity,
+    EmissionState,
+    Kind,
     Value,
-    Source,
-    Status,
+    Issue,
+    OffsetSource,
+}
+
+impl CatalogSortField {
+    const ALL: [Self; 8] = [
+        Self::LayoutOrder,
+        Self::EmittedName,
+        Self::CatalogIdentity,
+        Self::EmissionState,
+        Self::Kind,
+        Self::Value,
+        Self::Issue,
+        Self::OffsetSource,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LayoutOrder => "Layout order",
+            Self::EmittedName => "Emitted name",
+            Self::CatalogIdentity => "Catalog identity",
+            Self::EmissionState => "Emission state",
+            Self::Kind => "Kind",
+            Self::Value => "Value",
+            Self::Issue => "Issue/status",
+            Self::OffsetSource => "Offset Source",
+        }
+    }
+
+    fn direction_labels(self) -> [&'static str; 2] {
+        match self {
+            Self::LayoutOrder => ["Forward", "Reverse"],
+            Self::EmittedName | Self::CatalogIdentity => ["A-to-Z", "Z-to-A"],
+            Self::EmissionState => ["Enabled-first", "Disabled-first"],
+            Self::Kind => ["const-first", "fn-first"],
+            Self::Value => ["Low-to-High", "High-to-Low"],
+            Self::Issue => ["Healthy-to-Severe", "Severe-to-Healthy"],
+            Self::OffsetSource => ["source A-to-Z", "source Z-to-A"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogSortDirection {
+    Primary,
+    Secondary,
+}
+
+impl CatalogSortDirection {
+    fn index(self) -> usize {
+        match self {
+            Self::Primary => 0,
+            Self::Secondary => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CatalogSortScope {
+    CurrentGroup(String),
+    AllGroups,
+}
+
+impl CatalogSortScope {
+    fn label(&self) -> String {
+        match self {
+            Self::CurrentGroup(group) => format!("Current group [{group}]"),
+            Self::AllGroups => "All groups".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogSortPreview {
+    field: CatalogSortField,
+    direction: CatalogSortDirection,
+    scope: CatalogSortScope,
+}
+
+impl CatalogSortPreview {
+    fn label(&self) -> String {
+        format!(
+            "{} · {} · {}",
+            self.field.label(),
+            self.field.direction_labels()[self.direction.index()],
+            self.scope.label()
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogSortPopupState {
+    field_index: usize,
+    direction: CatalogSortDirection,
+    all_groups: bool,
+    current_group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogSortConfirmation {
+    preview: CatalogSortPreview,
+    affected_groups: usize,
+    affected_rows: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogFilterEditorState {
+    buffer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogFilterRestore {
+    selection: Option<LayoutSelectionAnchor>,
+    top: usize,
+    collapsed_groups: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LayoutIssue {
+    Normal,
+    Unsupported,
+    Missing,
+    Ambiguous,
+    Invalid,
+}
+
+impl LayoutIssue {
+    fn badge(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            Self::Unsupported => "UNSUP",
+            Self::Missing => "MISS",
+            Self::Ambiguous => "AMB",
+            Self::Invalid => "INVALID",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,13 +233,6 @@ impl SaveAction {
         }
     }
 
-    fn total_steps(self) -> usize {
-        match self {
-            Self::Generate => 2,
-            Self::Only | Self::Stop | Self::Publish | Self::Recapture => 1,
-        }
-    }
-
     fn attachment_note(self) -> &'static str {
         match self {
             Self::Recapture => "TUI closes before locating and attaching to TslGame.",
@@ -107,27 +247,27 @@ impl SaveAction {
 struct SaveProgress {
     action: SaveAction,
     completed_steps: usize,
+    total_steps: usize,
 }
 
 impl SaveProgress {
     fn stage(self) -> &'static str {
         match (self.action, self.completed_steps) {
-            (action, completed) if completed == action.total_steps() => "Complete",
+            (_, completed) if completed == self.total_steps => "Complete",
             (_, 0) => "Saving manifest",
-            (SaveAction::Generate, 1) => "Generating artifacts",
+            (SaveAction::Generate | SaveAction::Publish, 1) => "Generating artifacts",
             _ => "Finalizing",
         }
     }
 
     fn ratio(self) -> f64 {
-        self.completed_steps as f64 / self.action.total_steps() as f64
+        self.completed_steps as f64 / self.total_steps as f64
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AliasAction {
     Add(Vec<SdkSelector>),
-    Rename(usize),
     RenameOutput(String),
 }
 
@@ -143,6 +283,9 @@ struct AliasEditorState {
 enum InputMode {
     Normal,
     Search(String),
+    CatalogFilter(CatalogFilterEditorState),
+    CatalogSort(CatalogSortPopupState),
+    ConfirmCatalogSort(CatalogSortConfirmation),
     Alias(AliasEditorState),
     GroupName {
         buffer: String,
@@ -187,6 +330,65 @@ struct GroupPickerState {
 struct NoticeState {
     title: String,
     message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeRefreshModalPhase {
+    Progress,
+    Summary,
+}
+
+struct RuntimeRefreshModalState {
+    refresh_id: crate::sdk_snapshot::RuntimeRefreshId,
+    phase: RuntimeRefreshModalPhase,
+    latest_sequence: u64,
+    events: BTreeMap<RuntimeRefreshItem, RuntimeRefreshEvent>,
+    event_order: Vec<RuntimeRefreshItem>,
+    selected: usize,
+    outcome: Option<RuntimeCatalogRefreshOutcome>,
+}
+
+impl RuntimeRefreshModalState {
+    fn new(refresh_id: crate::sdk_snapshot::RuntimeRefreshId) -> Self {
+        Self {
+            refresh_id,
+            phase: RuntimeRefreshModalPhase::Progress,
+            latest_sequence: 0,
+            events: BTreeMap::new(),
+            event_order: Vec::new(),
+            selected: 0,
+            outcome: None,
+        }
+    }
+
+    fn accept_event(&mut self, event: RuntimeRefreshEvent) -> bool {
+        if event.refresh_id != self.refresh_id || event.sequence <= self.latest_sequence {
+            return false;
+        }
+        self.latest_sequence = event.sequence;
+        if !self.events.contains_key(&event.item) {
+            self.event_order.push(event.item);
+        }
+        self.events.insert(event.item, event);
+        true
+    }
+
+    fn selected_event(&self) -> Option<&RuntimeRefreshEvent> {
+        self.event_order
+            .get(self.selected)
+            .and_then(|item| self.events.get(item))
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.event_order.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.event_order.len() - 1);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +585,8 @@ enum LayoutRow {
     Group {
         group_index: usize,
         name: String,
+        visible_items: usize,
+        total_items: usize,
     },
     Item {
         group_index: usize,
@@ -402,10 +606,12 @@ impl LayoutRow {
 
 pub struct TuiState {
     index: Arc<SdkSnapshot>,
+    saved_index: Arc<SdkSnapshot>,
     presentation: Arc<CanonicalDisplayProjection>,
     browser: SdkDeclarationBrowser,
     capabilities: SdkCapabilities,
     pub manifest: SelectionManifest,
+    saved_manifest: SelectionManifest,
     pub resolutions: Vec<SelectionResolution>,
     pub browser_rows: Vec<BrowserTreeRow>,
     filtered_rows: Vec<usize>,
@@ -434,7 +640,10 @@ pub struct TuiState {
     details_area: Rect,
     browser_sort: BrowserSort,
     saved_view: SavedView,
-    layout_sort: LayoutSort,
+    catalog_filter: String,
+    catalog_filter_restore: Option<CatalogFilterRestore>,
+    catalog_sort_preview: Option<CatalogSortPreview>,
+    zoomed_pane: Option<Pane>,
     active_pane: Pane,
     input_mode: InputMode,
     vim_g_pending: bool,
@@ -447,6 +656,12 @@ pub struct TuiState {
     output_path: PathBuf,
     runtime_selection_mode: bool,
     exit_action: Option<RuntimeSelectionAction>,
+    sdk_index_path: Option<PathBuf>,
+    runtime_refresh_capability: Option<RuntimeRefreshCapability>,
+    runtime_refresh_run: Option<RuntimeCatalogRefreshRun>,
+    runtime_refresh_modal: Option<RuntimeRefreshModalState>,
+    runtime_candidate_unsaved: bool,
+    runtime_debug_candidates: Vec<crate::sdk_snapshot::DiscoveryDebugCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,14 +720,17 @@ impl TuiState {
             .first()
             .map(|group| LayoutSelectionAnchor::Group(group.name.clone()));
         let index = Arc::new(index);
+        let saved_index = index.clone();
         let presentation = Arc::new(presentation);
         let mut browser = SdkDeclarationBrowser::new(index.clone(), presentation.clone());
         browser.set_kind_scope(kind_scope);
         let mut state = Self {
             index,
+            saved_index,
             presentation,
             browser,
             capabilities,
+            saved_manifest: manifest.clone(),
             manifest,
             resolutions,
             browser_rows: Vec::new(),
@@ -542,7 +760,10 @@ impl TuiState {
             details_area: Rect::default(),
             browser_sort: BrowserSort::Declaration,
             saved_view: SavedView::Layout,
-            layout_sort: LayoutSort::Layout,
+            catalog_filter: String::new(),
+            catalog_filter_restore: None,
+            catalog_sort_preview: None,
+            zoomed_pane: None,
             active_pane: Pane::Browser,
             input_mode: InputMode::Normal,
             vim_g_pending: false,
@@ -555,6 +776,12 @@ impl TuiState {
             output_path,
             runtime_selection_mode: false,
             exit_action: None,
+            sdk_index_path: None,
+            runtime_refresh_capability: None,
+            runtime_refresh_run: None,
+            runtime_refresh_modal: None,
+            runtime_candidate_unsaved: false,
+            runtime_debug_candidates: Vec::new(),
         };
         state.rebuild_browser();
         state.message = format!("loaded {}", state.index.authority_model.label());
@@ -569,6 +796,228 @@ impl TuiState {
         let mut state = Self::new(index, manifest, manifest_path, PathBuf::new());
         state.runtime_selection_mode = true;
         state
+    }
+
+    pub fn new_for_runtime_selection_with_refresh(
+        index: SdkSnapshot,
+        manifest: SelectionManifest,
+        manifest_path: PathBuf,
+        sdk_index_path: PathBuf,
+        output_path: PathBuf,
+        capability: RuntimeRefreshCapability,
+    ) -> Self {
+        let mut state = Self::new(index, manifest, manifest_path, output_path);
+        state.runtime_selection_mode = true;
+        state.sdk_index_path = Some(sdk_index_path);
+        state.runtime_refresh_capability = Some(capability);
+        state.message =
+            "SDK baseline loaded and detached; Attach & Refresh All is available with A".into();
+        state
+    }
+
+    fn begin_runtime_catalog_refresh(&mut self) {
+        let Some(capability) = self.runtime_refresh_capability.clone() else {
+            self.show_notice(
+                "Attach & Refresh All unavailable",
+                "This detached Offset Generator has no private current-session runtime-refresh capability. Run a complete semantic SDK capture to create one.",
+            );
+            return;
+        };
+        if self.runtime_refresh_run.is_some() {
+            self.message = "a Runtime Catalog Refresh is already active".into();
+            return;
+        }
+        if self.runtime_candidate_unsaved {
+            self.show_notice(
+                "Save or discard refreshed evidence",
+                "The current refreshed catalog is unsaved. Press s to save it or D to discard it before starting another complete refresh.",
+            );
+            return;
+        }
+        match RuntimeCatalogRefresh::start((*self.index).clone(), capability) {
+            Ok(run) => {
+                let refresh_id = run.refresh_id().clone();
+                self.runtime_refresh_modal =
+                    Some(RuntimeRefreshModalState::new(refresh_id.clone()));
+                self.runtime_refresh_run = Some(run);
+                self.quit_confirmation = false;
+                self.message = format!(
+                    "Attach & Refresh All started as {}; catalog editing is locked until detachment",
+                    refresh_id.as_str()
+                );
+            }
+            Err(error) => {
+                self.show_notice(
+                    "Runtime refresh unavailable",
+                    format!(
+                        "{error:#}\n\nRun a complete SDK recapture if the captured process or handoff is stale."
+                    ),
+                );
+            }
+        }
+    }
+
+    fn poll_runtime_catalog_refresh(&mut self) -> bool {
+        let mut messages = Vec::new();
+        if let Some(run) = &self.runtime_refresh_run {
+            loop {
+                match run.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if !messages.iter().any(|message| {
+                            matches!(message, RuntimeCatalogRefreshMessage::Finished(_))
+                        }) {
+                            self.message =
+                                "Runtime Catalog Refresh worker disconnected unexpectedly".into();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if messages.is_empty() {
+            return false;
+        }
+
+        let mut finished = false;
+        for message in messages {
+            match message {
+                RuntimeCatalogRefreshMessage::Event(event) => {
+                    if let Some(modal) = &mut self.runtime_refresh_modal
+                        && !modal.accept_event(*event)
+                    {
+                        self.message =
+                            "ignored a stale or non-monotonic runtime refresh event".into();
+                    }
+                }
+                RuntimeCatalogRefreshMessage::Finished(outcome) => {
+                    let active_id = self
+                        .runtime_refresh_modal
+                        .as_ref()
+                        .map(|modal| modal.refresh_id.clone());
+                    if active_id.as_ref() != Some(&outcome.refresh_id) {
+                        self.message =
+                            "ignored a terminal outcome from a superseded runtime refresh".into();
+                        continue;
+                    }
+                    match &outcome.terminal {
+                        RuntimeRefreshTerminal::Completed {
+                            candidate,
+                            debug_candidates,
+                        } if outcome.detached => {
+                            self.runtime_debug_candidates = debug_candidates.clone();
+                            self.replace_runtime_index(candidate.as_ref().clone());
+                            self.runtime_candidate_unsaved = true;
+                            self.message = format!(
+                                "runtime refresh {} completed detached; the coherent candidate is unsaved",
+                                outcome.refresh_id.as_str()
+                            );
+                        }
+                        RuntimeRefreshTerminal::Completed { .. } => {
+                            self.message =
+                                "runtime refresh completion was rejected because detachment was not confirmed"
+                                    .into();
+                        }
+                        RuntimeRefreshTerminal::Cancelled { diagnostic } => {
+                            self.message = format!(
+                                "runtime refresh cancelled; prior accepted catalog preserved: {diagnostic}"
+                            );
+                        }
+                        RuntimeRefreshTerminal::Failed {
+                            diagnostic,
+                            recapture_required,
+                        } => {
+                            if *recapture_required {
+                                self.runtime_refresh_capability = None;
+                            }
+                            self.message = if *recapture_required {
+                                format!(
+                                    "runtime refresh failed; complete SDK recapture required: {diagnostic}"
+                                )
+                            } else {
+                                format!(
+                                    "runtime refresh failed; prior accepted catalog preserved: {diagnostic}"
+                                )
+                            };
+                        }
+                    }
+                    if let Some(modal) = &mut self.runtime_refresh_modal {
+                        modal.phase = RuntimeRefreshModalPhase::Summary;
+                        modal.outcome = Some(outcome);
+                    }
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.runtime_refresh_run = None;
+        }
+        true
+    }
+
+    fn handle_runtime_refresh_modal_key(&mut self, code: KeyCode) -> bool {
+        let Some(modal) = &mut self.runtime_refresh_modal else {
+            return false;
+        };
+        match modal.phase {
+            RuntimeRefreshModalPhase::Progress => {
+                if code == KeyCode::Esc
+                    && let Some(run) = &self.runtime_refresh_run
+                {
+                    run.request_cancellation();
+                    self.message =
+                        "cancellation requested; waiting for a safe checkpoint and detachment"
+                            .into();
+                }
+            }
+            RuntimeRefreshModalPhase::Summary => match code {
+                KeyCode::Up | KeyCode::Char('k') => modal.move_selection(-1),
+                KeyCode::Down | KeyCode::Char('j') => modal.move_selection(1),
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => {
+                    self.runtime_refresh_modal = None;
+                    self.message = if self.runtime_candidate_unsaved {
+                        "refreshed candidate loaded and unsaved; s saves, X publishes, D discards"
+                            .into()
+                    } else {
+                        "runtime refresh summary closed; prior accepted catalog remains current"
+                            .into()
+                    };
+                }
+                _ => {}
+            },
+        }
+        true
+    }
+
+    fn replace_runtime_index(&mut self, snapshot: SdkSnapshot) {
+        self.index = Arc::new(snapshot);
+        self.capabilities = self.index.capabilities();
+        self.presentation = Arc::new(CanonicalDisplayProjection::raw());
+        self.browser = SdkDeclarationBrowser::new(self.index.clone(), self.presentation.clone());
+        self.traversal = SdkTraversalSession::default();
+        self.refresh_resolutions();
+        self.rebuild_browser();
+    }
+
+    fn discard_runtime_candidate(&mut self) {
+        if self.runtime_refresh_run.is_some() {
+            self.message =
+                "cannot discard while attached; cancel and wait for confirmed detachment".into();
+            return;
+        }
+        if !self.runtime_candidate_unsaved {
+            self.message = "there is no unsaved refreshed candidate to discard".into();
+            return;
+        }
+        self.manifest = self.saved_manifest.clone();
+        self.replace_runtime_index((*self.saved_index).clone());
+        self.runtime_candidate_unsaved = false;
+        self.runtime_debug_candidates.clear();
+        self.dirty = false;
+        self.message =
+            "discarded the refreshed candidate and restored the last saved catalog and layout"
+                .into();
     }
 
     pub fn selected_browser_row(&self) -> Option<&BrowserRow> {
@@ -713,13 +1162,14 @@ impl TuiState {
         self.manifest = candidate;
         self.collapsed_layout_groups.remove(destination);
         self.saved_view = SavedView::Layout;
-        self.layout_sort = LayoutSort::Layout;
+        self.catalog_sort_preview = None;
         self.layout_selection = Some(LayoutSelectionAnchor::Item(alias));
         self.dirty = true;
         self.refresh_resolutions();
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn rename_saved(&mut self, index: usize, alias: String) -> anyhow::Result<()> {
         self.validate_unique_alias(&alias, Some(index))?;
         let old = self
@@ -747,6 +1197,7 @@ impl TuiState {
         {
             self.dirty = true;
             self.message = format!("{item} will be emitted as {output_name}");
+            self.restore_layout_selection();
         }
         Ok(())
     }
@@ -800,7 +1251,6 @@ impl TuiState {
     fn alias_validation_error(&self, alias: &str, action: &AliasAction) -> Option<String> {
         match action {
             AliasAction::Add(_) => self.validate_unique_alias(alias, None),
-            AliasAction::Rename(index) => self.validate_unique_alias(alias, Some(*index)),
             AliasAction::RenameOutput(item) => {
                 let mut layout = self.manifest.layout.clone();
                 layout.set_output_name(item, alias.to_owned()).map(|_| ())
@@ -1113,6 +1563,19 @@ impl TuiState {
         Some(SEARCH_DEBOUNCE.saturating_sub(now.saturating_duration_since(changed_at)))
     }
 
+    fn event_poll_timeout(&self, now: Instant) -> Option<Duration> {
+        let search = self.search_debounce_remaining(now);
+        if self.runtime_refresh_run.is_some() {
+            Some(
+                search
+                    .unwrap_or(Duration::from_millis(50))
+                    .min(Duration::from_millis(50)),
+            )
+        } else {
+            search
+        }
+    }
+
     #[cfg(test)]
     pub fn save_only(&mut self) -> anyhow::Result<()> {
         save_manifest(&self.manifest_path, &self.manifest)?;
@@ -1129,6 +1592,13 @@ impl TuiState {
         self.save_progress = Some(SaveProgress {
             action,
             completed_steps: 0,
+            total_steps: if matches!(action, SaveAction::Generate)
+                || (action == SaveAction::Publish && self.sdk_index_path.is_some())
+            {
+                2
+            } else {
+                1
+            },
         });
     }
 
@@ -1136,7 +1606,7 @@ impl TuiState {
         let Some(progress) = self.save_progress else {
             return false;
         };
-        if progress.completed_steps == progress.action.total_steps() {
+        if progress.completed_steps == progress.total_steps {
             self.save_progress = None;
             let result = self.complete_save_action(progress.action);
             self.report(result);
@@ -1144,8 +1614,8 @@ impl TuiState {
         }
 
         let result = match progress.completed_steps {
-            0 => save_manifest(&self.manifest_path, &self.manifest),
-            1 if progress.action == SaveAction::Generate => {
+            0 => self.persist_current_review(),
+            1 if matches!(progress.action, SaveAction::Generate | SaveAction::Publish) => {
                 crate::selected_publication::generate_artifacts(
                     &self.index,
                     &self.manifest,
@@ -1169,6 +1639,27 @@ impl TuiState {
         true
     }
 
+    fn persist_current_review(&mut self) -> anyhow::Result<()> {
+        if let Some(index_path) = &self.sdk_index_path
+            && self.index.runtime_refresh_id.is_some()
+        {
+            crate::offset_generator::save_runtime_review_pair(
+                index_path,
+                &self.index,
+                &self.manifest_path,
+                &self.manifest,
+            )?;
+            self.saved_index = self.index.clone();
+            self.saved_manifest = self.manifest.clone();
+            self.runtime_candidate_unsaved = false;
+            self.runtime_debug_candidates.clear();
+        } else {
+            save_manifest(&self.manifest_path, &self.manifest)?;
+            self.saved_manifest = self.manifest.clone();
+        }
+        Ok(())
+    }
+
     fn complete_save_action(&mut self, action: SaveAction) -> anyhow::Result<()> {
         match action {
             SaveAction::Only => {
@@ -1188,14 +1679,33 @@ impl TuiState {
                 self.dirty = false;
                 self.message = format!("saved {}", self.manifest_path.display());
                 let request = self.manifest.runtime_request()?;
-                self.exit_action = Some(RuntimeSelectionAction::SaveOnly(request));
-                self.should_quit = true;
+                if self.sdk_index_path.is_some() {
+                    self.exit_action = None;
+                    self.should_quit = false;
+                    self.message = format!(
+                        "saved enriched SDK index and manifest; {} remains available",
+                        "Attach & Refresh All"
+                    );
+                } else {
+                    self.exit_action = Some(RuntimeSelectionAction::SaveOnly(request));
+                    self.should_quit = true;
+                }
             }
             SaveAction::Publish => {
                 let request = self.manifest.runtime_request()?;
                 self.dirty = false;
-                self.exit_action = Some(RuntimeSelectionAction::SaveAndPublish(request));
-                self.should_quit = true;
+                if self.sdk_index_path.is_some() {
+                    self.exit_action = None;
+                    self.should_quit = false;
+                    self.refresh_resolutions();
+                    self.message = format!(
+                        "saved the accepted refresh epoch and transactionally published {}",
+                        self.output_path.display()
+                    );
+                } else {
+                    self.exit_action = Some(RuntimeSelectionAction::SaveAndPublish(request));
+                    self.should_quit = true;
+                }
             }
             SaveAction::Recapture => {
                 self.dirty = false;
@@ -1340,26 +1850,45 @@ impl TuiState {
 
     fn layout_rows(&self) -> Vec<LayoutRow> {
         let mut rows = Vec::new();
+        let filter = self.catalog_filter.trim().to_lowercase();
         for (group_index, group) in self.manifest.layout.groups.iter().enumerate() {
-            rows.push(LayoutRow::Group {
-                group_index,
-                name: group.name.clone(),
-            });
-            if self.collapsed_layout_groups.contains(&group.name) {
-                continue;
-            }
+            let group_matches = !filter.is_empty() && group.name.to_lowercase().contains(&filter);
             let mut items = group
                 .items
                 .iter()
                 .enumerate()
+                .filter(|(_, name)| {
+                    filter.is_empty()
+                        || group_matches
+                        || name.to_lowercase().contains(&filter)
+                        || self
+                            .manifest
+                            .layout
+                            .output_name(name)
+                            .to_lowercase()
+                            .contains(&filter)
+                })
                 .map(|(item_index, name)| (item_index, name.clone()))
                 .collect::<Vec<_>>();
-            match self.layout_sort {
-                LayoutSort::Layout => {}
-                LayoutSort::Name => items.sort_by(|left, right| left.1.cmp(&right.1)),
-                LayoutSort::Value => items.sort_by_key(|(_, name)| self.layout_item_value(name)),
-                LayoutSort::Source => items.sort_by_key(|(_, name)| self.layout_item_source(name)),
-                LayoutSort::Status => items.sort_by_key(|(_, name)| self.layout_item_status(name)),
+            if !filter.is_empty() && !group_matches && items.is_empty() {
+                continue;
+            }
+            rows.push(LayoutRow::Group {
+                group_index,
+                name: group.name.clone(),
+                visible_items: items.len(),
+                total_items: group.items.len(),
+            });
+            if filter.is_empty() && self.collapsed_layout_groups.contains(&group.name) {
+                continue;
+            }
+            if let Some(preview) = &self.catalog_sort_preview
+                && match &preview.scope {
+                    CatalogSortScope::CurrentGroup(name) => name == &group.name,
+                    CatalogSortScope::AllGroups => true,
+                }
+            {
+                self.sort_layout_items(&mut items, preview);
             }
             rows.extend(items.into_iter().map(|(item_index, name)| LayoutRow::Item {
                 group_index,
@@ -1368,6 +1897,71 @@ impl TuiState {
             }));
         }
         rows
+    }
+
+    fn sort_layout_items(&self, items: &mut [(usize, String)], preview: &CatalogSortPreview) {
+        if preview.field == CatalogSortField::LayoutOrder {
+            if preview.direction == CatalogSortDirection::Secondary {
+                items.reverse();
+            }
+            return;
+        }
+        items.sort_by(|left, right| {
+            self.compare_layout_items(&left.1, &right.1, preview.field, preview.direction)
+        });
+    }
+
+    fn compare_layout_items(
+        &self,
+        left: &str,
+        right: &str,
+        field: CatalogSortField,
+        direction: CatalogSortDirection,
+    ) -> Ordering {
+        let comparison = match field {
+            CatalogSortField::LayoutOrder => Ordering::Equal,
+            CatalogSortField::EmittedName => natural_case_insensitive_cmp(
+                self.manifest.layout.output_name(left),
+                self.manifest.layout.output_name(right),
+            )
+            .then_with(|| natural_case_insensitive_cmp(left, right)),
+            CatalogSortField::CatalogIdentity => natural_case_insensitive_cmp(left, right),
+            CatalogSortField::EmissionState => {
+                let left = !self.manifest.layout.is_enabled(left);
+                let right = !self.manifest.layout.is_enabled(right);
+                left.cmp(&right)
+            }
+            CatalogSortField::Kind => {
+                let rank = |name: &str| {
+                    usize::from(
+                        SelectedOffsetLayout::output_kind(name)
+                            == crate::selected_layout::SelectedOutputKind::Function,
+                    )
+                };
+                rank(left).cmp(&rank(right))
+            }
+            CatalogSortField::Value => {
+                return compare_optional_last(
+                    self.layout_item_value(left),
+                    self.layout_item_value(right),
+                    direction == CatalogSortDirection::Secondary,
+                );
+            }
+            CatalogSortField::Issue => self
+                .layout_item_issue(left)
+                .cmp(&self.layout_item_issue(right)),
+            CatalogSortField::OffsetSource => {
+                let left = self.layout_item_source_sort_key(left);
+                let right = self.layout_item_source_sort_key(right);
+                natural_case_insensitive_cmp(&left.0, &right.0)
+                    .then_with(|| natural_case_insensitive_cmp(&left.1, &right.1))
+            }
+        };
+        if direction == CatalogSortDirection::Secondary {
+            comparison.reverse()
+        } else {
+            comparison
+        }
     }
 
     fn restore_layout_selection(&mut self) {
@@ -1380,6 +1974,7 @@ impl TuiState {
             self.saved_selection = index;
         } else {
             self.saved_selection = self.saved_selection.min(rows.len().saturating_sub(1));
+            self.layout_selection = rows.get(self.saved_selection).map(LayoutRow::anchor);
         }
         ensure_index_visible(
             self.saved_selection,
@@ -1468,6 +2063,33 @@ impl TuiState {
         }
     }
 
+    fn layout_item_source_sort_key(&self, name: &str) -> (String, String) {
+        let family = if matches!(name, "DecryptNameIndex" | "DecryptNameNumber") {
+            "Bootstrap semantic discovery"
+        } else if self
+            .manifest
+            .reflection
+            .iter()
+            .any(|entry| entry.name == name)
+        {
+            if self
+                .index
+                .authority_model
+                .reviewed_build_binding()
+                .is_some()
+            {
+                "Reviewed build-pinned SDK authority"
+            } else {
+                "GObjects reflection"
+            }
+        } else if name.ends_with("_RECIPE") || matches!(name, "ACTOR_CONTAINER" | "ACTORS_ARRAY") {
+            "Runtime semantic discovery"
+        } else {
+            "GObjects reflection"
+        };
+        (family.into(), self.layout_item_source(name))
+    }
+
     fn layout_item_status(&self, name: &str) -> String {
         if let Some(index) = self
             .manifest
@@ -1500,6 +2122,16 @@ impl TuiState {
         }
     }
 
+    fn layout_item_issue(&self, name: &str) -> LayoutIssue {
+        match self.layout_item_status(name).to_ascii_lowercase().as_str() {
+            "unsupported" => LayoutIssue::Unsupported,
+            "missing" => LayoutIssue::Missing,
+            "ambiguous" => LayoutIssue::Ambiguous,
+            "invalid" => LayoutIssue::Invalid,
+            _ => LayoutIssue::Normal,
+        }
+    }
+
     fn saved_item_count(&self) -> usize {
         match self.saved_view {
             SavedView::Layout => self.layout_rows().len(),
@@ -1509,9 +2141,10 @@ impl TuiState {
     }
 
     pub fn request_quit(&mut self) {
-        if self.dirty && !self.quit_confirmation {
+        if (self.dirty || self.runtime_candidate_unsaved) && !self.quit_confirmation {
             self.quit_confirmation = true;
-            self.message = "unsaved edits: press q again to quit without saving".into();
+            self.message =
+                "unsaved layout or refreshed evidence: press q again to quit without saving".into();
         } else {
             self.should_quit = true;
         }
@@ -1562,6 +2195,10 @@ impl TuiState {
         let Some(LayoutRow::Group { name, .. }) = self.selected_layout_row() else {
             return;
         };
+        if self.catalog_filter_active() {
+            self.message = "clear the Catalog filter before changing Layout Group folds".into();
+            return;
+        }
         if !self.collapsed_layout_groups.remove(&name) {
             self.collapsed_layout_groups.insert(name);
         }
@@ -1569,6 +2206,160 @@ impl TuiState {
             .saved_selection
             .min(self.saved_item_count().saturating_sub(1));
         self.remember_visible_layout_selection();
+    }
+
+    fn collapse_all_layout_groups(&mut self) {
+        if self.catalog_filter_active() {
+            self.message = "clear the Catalog filter before collapsing Layout Groups".into();
+            return;
+        }
+        let selected_parent = match self.selected_layout_row() {
+            Some(LayoutRow::Item { group_index, .. }) => self
+                .manifest
+                .layout
+                .groups
+                .get(group_index)
+                .map(|group| group.name.clone()),
+            Some(LayoutRow::Group { name, .. }) => Some(name),
+            None => None,
+        };
+        self.collapsed_layout_groups = self
+            .manifest
+            .layout
+            .groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect();
+        if let Some(group) = selected_parent {
+            self.layout_selection = Some(LayoutSelectionAnchor::Group(group));
+        }
+        self.restore_layout_selection();
+        self.message = "collapsed all Layout Groups; presentation only".into();
+    }
+
+    fn expand_all_layout_groups(&mut self) {
+        if self.catalog_filter_active() {
+            self.message = "clear the Catalog filter before expanding Layout Groups".into();
+            return;
+        }
+        if let Some(LayoutRow::Item { group_index, .. }) = self.selected_layout_row()
+            && let Some(group) = self.manifest.layout.groups.get(group_index)
+        {
+            self.layout_selection = Some(LayoutSelectionAnchor::Group(group.name.clone()));
+        }
+        self.collapsed_layout_groups.clear();
+        self.restore_layout_selection();
+        self.message = "expanded all Layout Groups; presentation only".into();
+    }
+
+    fn catalog_filter_active(&self) -> bool {
+        !self.catalog_filter.is_empty()
+    }
+
+    fn begin_catalog_filter(&mut self) {
+        self.input_mode = InputMode::CatalogFilter(CatalogFilterEditorState {
+            buffer: self.catalog_filter.clone(),
+        });
+        self.message.clear();
+    }
+
+    fn apply_catalog_filter(&mut self, query: String) {
+        let query = query.trim().to_owned();
+        if query.is_empty() {
+            self.clear_catalog_filter();
+            return;
+        }
+        if !self.catalog_filter_active() {
+            self.remember_visible_layout_selection();
+            self.catalog_filter_restore = Some(CatalogFilterRestore {
+                selection: self.layout_selection.clone(),
+                top: self.saved_top,
+                collapsed_groups: self.collapsed_layout_groups.clone(),
+            });
+        }
+        self.catalog_filter = query;
+        let rows = self.layout_rows();
+        if let Some(index) = self
+            .layout_selection
+            .as_ref()
+            .and_then(|anchor| rows.iter().position(|row| row.anchor() == *anchor))
+        {
+            self.saved_selection = index;
+        } else {
+            self.saved_selection = 0;
+            self.saved_top = 0;
+            self.layout_selection = rows.first().map(LayoutRow::anchor);
+        }
+        self.restore_layout_selection();
+        self.message = if rows.is_empty() {
+            format!(
+                "no Offset Catalog rows match '{}'; press / to edit or Esc to clear",
+                self.catalog_filter
+            )
+        } else {
+            format!(
+                "Catalog filter '{}' shows {} of {} items",
+                self.catalog_filter,
+                self.filtered_layout_item_count(),
+                self.total_layout_item_count()
+            )
+        };
+    }
+
+    fn clear_catalog_filter(&mut self) {
+        if !self.catalog_filter_active() {
+            self.message = "Catalog filter is already clear".into();
+            return;
+        }
+        self.catalog_filter.clear();
+        if let Some(restore) = self.catalog_filter_restore.take() {
+            self.collapsed_layout_groups = restore.collapsed_groups;
+            self.layout_selection = restore.selection;
+            self.saved_top = restore.top;
+        }
+        self.restore_layout_selection();
+        self.message = "Catalog filter cleared; selection, viewport, and folds restored".into();
+    }
+
+    fn handle_catalog_filter_key(&mut self, code: KeyCode) {
+        let InputMode::CatalogFilter(mut editor) = self.input_mode.clone() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.message = "Catalog filter edit cancelled".into();
+            }
+            KeyCode::Backspace => {
+                editor.buffer.pop();
+                self.input_mode = InputMode::CatalogFilter(editor);
+            }
+            KeyCode::Enter => {
+                self.input_mode = InputMode::Normal;
+                self.apply_catalog_filter(editor.buffer);
+            }
+            KeyCode::Char(character) => {
+                editor.buffer.push(character);
+                self.input_mode = InputMode::CatalogFilter(editor);
+            }
+            _ => self.input_mode = InputMode::CatalogFilter(editor),
+        }
+    }
+
+    fn total_layout_item_count(&self) -> usize {
+        self.manifest
+            .layout
+            .groups
+            .iter()
+            .map(|group| group.items.len())
+            .sum()
+    }
+
+    fn filtered_layout_item_count(&self) -> usize {
+        self.layout_rows()
+            .iter()
+            .filter(|row| matches!(row, LayoutRow::Item { .. }))
+            .count()
     }
 
     fn begin_group_picker(&mut self) -> anyhow::Result<()> {
@@ -1725,7 +2516,9 @@ impl TuiState {
                                 self.collapsed_layout_groups.remove(&destination);
                                 self.layout_selection =
                                     Some(LayoutSelectionAnchor::Item(item.clone()));
-                                self.layout_sort = LayoutSort::Layout;
+                                if !self.catalog_filter_active() {
+                                    self.catalog_sort_preview = None;
+                                }
                                 self.dirty = true;
                                 self.input_mode = InputMode::Normal;
                                 self.restore_layout_selection();
@@ -1746,8 +2539,11 @@ impl TuiState {
     }
 
     fn begin_layout_grab(&mut self) -> anyhow::Result<()> {
-        if self.layout_sort != LayoutSort::Layout {
-            anyhow::bail!("switch to layout order before grabbing a Layout Group or item");
+        if self.catalog_filter_active() {
+            anyhow::bail!("clear the Catalog filter before grabbing a Layout Group or item");
+        }
+        if self.catalog_sort_preview.is_some() {
+            anyhow::bail!("discard or apply the Catalog sort preview before grabbing a Layout row");
         }
         let row = self
             .selected_layout_row()
@@ -1860,7 +2656,10 @@ impl TuiState {
     }
 
     fn delete_selected_group(&mut self) -> anyhow::Result<()> {
-        let Some(LayoutRow::Group { group_index, name }) = self.selected_layout_row() else {
+        let Some(LayoutRow::Group {
+            group_index, name, ..
+        }) = self.selected_layout_row()
+        else {
             anyhow::bail!("select an empty layout group before deleting it");
         };
         self.manifest.layout.remove_group(group_index)?;
@@ -1890,45 +2689,194 @@ impl TuiState {
         self.message = format!("SDK tree sort: {:?}", self.browser_sort);
     }
 
-    fn cycle_layout_sort(&mut self) {
-        self.remember_visible_layout_selection();
-        self.layout_sort = match self.layout_sort {
-            LayoutSort::Layout => LayoutSort::Name,
-            LayoutSort::Name => LayoutSort::Value,
-            LayoutSort::Value => LayoutSort::Source,
-            LayoutSort::Source => LayoutSort::Status,
-            LayoutSort::Status => LayoutSort::Layout,
-        };
-        self.restore_layout_selection();
-        self.message = format!("layout preview sort: {:?}", self.layout_sort);
-    }
-
-    fn apply_layout_sort(&mut self) -> anyhow::Result<()> {
-        if self.layout_sort == LayoutSort::Layout {
-            anyhow::bail!("choose a preview sort before applying it");
+    fn begin_catalog_sort(&mut self) -> anyhow::Result<()> {
+        if self.catalog_filter_active() {
+            anyhow::bail!("clear the Catalog filter before previewing a sort");
         }
         let group_index = match self.selected_layout_row() {
             Some(LayoutRow::Group { group_index, .. })
             | Some(LayoutRow::Item { group_index, .. }) => group_index,
-            None => anyhow::bail!("select a layout group before applying the preview sort"),
+            None => anyhow::bail!("select a Layout Group or item before sorting the Catalog"),
         };
-        let mut ordered = self.manifest.layout.groups[group_index].items.clone();
-        match self.layout_sort {
-            LayoutSort::Layout => unreachable!("layout sort was rejected above"),
-            LayoutSort::Name => ordered.sort(),
-            LayoutSort::Value => ordered.sort_by_key(|name| self.layout_item_value(name)),
-            LayoutSort::Source => ordered.sort_by_key(|name| self.layout_item_source(name)),
-            LayoutSort::Status => ordered.sort_by_key(|name| self.layout_item_status(name)),
-        }
-        let group_name = self.manifest.layout.groups[group_index].name.clone();
-        let changed = self
-            .manifest
-            .layout
-            .apply_group_item_order(&group_name, ordered)?;
-        self.layout_sort = LayoutSort::Layout;
-        self.dirty |= changed;
-        self.restore_layout_selection();
+        let current_group = self.manifest.layout.groups[group_index].name.clone();
+        self.input_mode = InputMode::CatalogSort(CatalogSortPopupState {
+            field_index: 0,
+            direction: CatalogSortDirection::Primary,
+            all_groups: false,
+            current_group,
+        });
+        self.message.clear();
         Ok(())
+    }
+
+    fn handle_catalog_sort_key(&mut self, code: KeyCode) {
+        let InputMode::CatalogSort(mut popup) = self.input_mode.clone() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.message = "Catalog sort popup cancelled; preview unchanged".into();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                popup.field_index = popup.field_index.saturating_sub(1);
+                self.input_mode = InputMode::CatalogSort(popup);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                popup.field_index = popup
+                    .field_index
+                    .saturating_add(1)
+                    .min(CatalogSortField::ALL.len().saturating_sub(1));
+                self.input_mode = InputMode::CatalogSort(popup);
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l') => {
+                popup.direction = match popup.direction {
+                    CatalogSortDirection::Primary => CatalogSortDirection::Secondary,
+                    CatalogSortDirection::Secondary => CatalogSortDirection::Primary,
+                };
+                self.input_mode = InputMode::CatalogSort(popup);
+            }
+            KeyCode::Tab => {
+                popup.all_groups = !popup.all_groups;
+                self.input_mode = InputMode::CatalogSort(popup);
+            }
+            KeyCode::Enter => {
+                let field = CatalogSortField::ALL[popup.field_index];
+                let scope = if popup.all_groups {
+                    CatalogSortScope::AllGroups
+                } else {
+                    CatalogSortScope::CurrentGroup(popup.current_group)
+                };
+                let preview = CatalogSortPreview {
+                    field,
+                    direction: popup.direction,
+                    scope,
+                };
+                self.remember_visible_layout_selection();
+                self.catalog_sort_preview = Some(preview.clone());
+                self.input_mode = InputMode::Normal;
+                self.restore_layout_selection();
+                self.message = format!(
+                    "Catalog sort preview active: {}; press O to apply or Esc to discard",
+                    preview.label()
+                );
+            }
+            _ => self.input_mode = InputMode::CatalogSort(popup),
+        }
+    }
+
+    fn preview_group_order(&self, group_index: usize, preview: &CatalogSortPreview) -> Vec<String> {
+        let mut items = self.manifest.layout.groups[group_index]
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (index, name.clone()))
+            .collect::<Vec<_>>();
+        self.sort_layout_items(&mut items, preview);
+        items.into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn candidate_manifest_for_catalog_sort(
+        &self,
+        preview: &CatalogSortPreview,
+    ) -> anyhow::Result<(SelectionManifest, usize, usize)> {
+        let mut candidate = self.manifest.clone();
+        let mut affected_groups = 0;
+        let mut affected_rows = 0;
+        for group_index in 0..candidate.layout.groups.len() {
+            let applies = match &preview.scope {
+                CatalogSortScope::CurrentGroup(name) => {
+                    candidate.layout.groups[group_index].name == *name
+                }
+                CatalogSortScope::AllGroups => true,
+            };
+            if !applies {
+                continue;
+            }
+            let ordered = self.preview_group_order(group_index, preview);
+            if candidate.layout.groups[group_index].items != ordered {
+                affected_groups += 1;
+                affected_rows += ordered.len();
+                let group_name = candidate.layout.groups[group_index].name.clone();
+                candidate
+                    .layout
+                    .apply_group_item_order(&group_name, ordered)?;
+            }
+        }
+        validate_manifest(&candidate)
+            .context("validate complete sorted Offset Manifest candidate")?;
+        Ok((candidate, affected_groups, affected_rows))
+    }
+
+    fn begin_apply_catalog_sort(&mut self) -> anyhow::Result<()> {
+        if self.catalog_filter_active() {
+            anyhow::bail!("clear the Catalog filter before applying a sort preview");
+        }
+        let preview = self
+            .catalog_sort_preview
+            .clone()
+            .context("there is no Catalog sort preview to apply; press o to create one")?;
+        if preview.scope == CatalogSortScope::AllGroups {
+            let (_, affected_groups, affected_rows) =
+                self.candidate_manifest_for_catalog_sort(&preview)?;
+            self.input_mode = InputMode::ConfirmCatalogSort(CatalogSortConfirmation {
+                preview,
+                affected_groups,
+                affected_rows,
+            });
+            return Ok(());
+        }
+        self.apply_catalog_sort_preview(&preview)
+    }
+
+    fn apply_catalog_sort_preview(&mut self, preview: &CatalogSortPreview) -> anyhow::Result<()> {
+        let selected = self.layout_selection.clone();
+        let top = self.saved_top;
+        let (candidate, affected_groups, affected_rows) =
+            self.candidate_manifest_for_catalog_sort(preview)?;
+        if affected_groups == 0 {
+            self.catalog_sort_preview = None;
+            self.message =
+                "Catalog sort application was a no-op; preview cleared and manifest unchanged"
+                    .into();
+            return Ok(());
+        }
+        self.manifest = candidate;
+        self.catalog_sort_preview = None;
+        self.dirty = true;
+        self.layout_selection = selected;
+        self.saved_top = top;
+        self.restore_layout_selection();
+        self.message = format!(
+            "applied Catalog sort transactionally to {affected_groups} group(s), {affected_rows} row(s)"
+        );
+        Ok(())
+    }
+
+    fn handle_catalog_sort_confirmation_key(&mut self, code: KeyCode) {
+        let InputMode::ConfirmCatalogSort(confirmation) = self.input_mode.clone() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.message =
+                    "all-groups Catalog sort cancelled; preview and manifest unchanged".into();
+            }
+            KeyCode::Enter => {
+                self.input_mode = InputMode::Normal;
+                let result = self.apply_catalog_sort_preview(&confirmation.preview);
+                self.report(result);
+            }
+            _ => self.input_mode = InputMode::ConfirmCatalogSort(confirmation),
+        }
+    }
+
+    fn discard_catalog_sort_preview(&mut self) {
+        if self.catalog_sort_preview.take().is_some() {
+            self.restore_layout_selection();
+            self.message = "Catalog sort preview discarded; persisted Layout order restored".into();
+        }
     }
 
     fn cycle_saved_view(&mut self) {
@@ -1945,7 +2893,10 @@ impl TuiState {
 
     fn begin_group_name_input(&mut self, rename: bool) {
         if rename {
-            if let Some(LayoutRow::Group { group_index, name }) = self.selected_layout_row() {
+            if let Some(LayoutRow::Group {
+                group_index, name, ..
+            }) = self.selected_layout_row()
+            {
                 if name == UNASSIGNED_GROUP {
                     self.message = "the reserved Unassigned group cannot be renamed".into();
                 } else {
@@ -2143,7 +3094,17 @@ impl TuiState {
                     Pane::Saved => self.saved_area,
                     Pane::Details => self.details_area,
                 };
-                let row = mouse.row.saturating_sub(area.y.saturating_add(1)) as usize;
+                let content_y = area.y.saturating_add(
+                    if pane == Pane::Saved && self.saved_view == SavedView::Layout {
+                        2
+                    } else {
+                        1
+                    },
+                );
+                if mouse.row < content_y {
+                    return;
+                }
+                let row = mouse.row.saturating_sub(content_y) as usize;
                 match pane {
                     Pane::Browser => {
                         self.browser_selection =
@@ -2469,7 +3430,9 @@ impl TuiState {
     fn saved_details_lines(&self) -> Vec<String> {
         match self.saved_view {
             SavedView::Layout => match self.selected_layout_row() {
-                Some(LayoutRow::Group { group_index, name }) => vec![
+                Some(LayoutRow::Group {
+                    group_index, name, ..
+                }) => vec![
                     format!("Output group: [{name}]"),
                     format!(
                         "Items: {}",
@@ -2484,15 +3447,23 @@ impl TuiState {
                         .into(),
                 ],
                 Some(LayoutRow::Item { name, .. }) => vec![
+                    format!("Stable catalog identity: {name}"),
                     format!(
-                        "Output item: {} {}{}",
-                        SelectedOffsetLayout::output_kind(&name).label(),
-                        name,
+                        "Emitted output name: {}",
+                        self.manifest.layout.output_name(&name)
+                    ),
+                    format!(
+                        "Output-name mapping: {name} -> {}{}",
+                        self.manifest.layout.output_name(&name),
                         if self.manifest.layout.output_name(&name) == name {
-                            String::new()
+                            " (canonical)"
                         } else {
-                            format!(" -> {}", self.manifest.layout.output_name(&name))
+                            " (override)"
                         }
+                    ),
+                    format!(
+                        "Generated form: {}",
+                        SelectedOffsetLayout::output_kind(&name).label()
                     ),
                     if crate::selected_layout::is_locked_item(&name) {
                         "Lock: mandatory Core/Core Supporting identity; delete and rename are unavailable, movement and ordering remain enabled.".into()
@@ -2568,9 +3539,7 @@ impl TuiState {
                 self.input_mode = InputMode::Normal;
                 self.message = match editor.action {
                     AliasAction::Add(_) => "add cancelled; nothing was added".into(),
-                    AliasAction::Rename(_) | AliasAction::RenameOutput(_) => {
-                        "rename cancelled; layout unchanged".into()
-                    }
+                    AliasAction::RenameOutput(_) => "rename cancelled; layout unchanged".into(),
                 };
             }
             KeyCode::Backspace => {
@@ -2599,15 +3568,6 @@ impl TuiState {
                                 "Cannot choose a Layout Group: {error}. Nothing was added."
                             ));
                             self.input_mode = InputMode::Alias(editor);
-                        }
-                    }
-                    AliasAction::Rename(index) => {
-                        match self.rename_saved(index, editor.buffer.clone()) {
-                            Ok(()) => self.input_mode = InputMode::Normal,
-                            Err(error) => {
-                                editor.error = Some(format!("Could not rename: {error}"));
-                                self.input_mode = InputMode::Alias(editor);
-                            }
                         }
                     }
                     AliasAction::RenameOutput(item) => {
@@ -2658,6 +3618,9 @@ impl TuiState {
     }
 
     fn handle_key_at(&mut self, code: KeyCode, now: Instant) {
+        if self.handle_runtime_refresh_modal_key(code) {
+            return;
+        }
         if self.quit_confirmation {
             match code {
                 KeyCode::Char('q') => self.should_quit = true,
@@ -2671,6 +3634,18 @@ impl TuiState {
         }
         if matches!(self.input_mode, InputMode::Search(_)) {
             self.handle_search_key(code, now);
+            return;
+        }
+        if matches!(self.input_mode, InputMode::CatalogFilter(_)) {
+            self.handle_catalog_filter_key(code);
+            return;
+        }
+        if matches!(self.input_mode, InputMode::CatalogSort(_)) {
+            self.handle_catalog_sort_key(code);
+            return;
+        }
+        if matches!(self.input_mode, InputMode::ConfirmCatalogSort(_)) {
+            self.handle_catalog_sort_confirmation_key(code);
             return;
         }
         if matches!(self.input_mode, InputMode::Alias(_)) {
@@ -2712,6 +3687,9 @@ impl TuiState {
             },
             InputMode::Normal => self.handle_normal_key(code),
             InputMode::Search(_)
+            | InputMode::CatalogFilter(_)
+            | InputMode::CatalogSort(_)
+            | InputMode::ConfirmCatalogSort(_)
             | InputMode::Alias(_)
             | InputMode::GroupPicker(_)
             | InputMode::KindFilter(_)
@@ -2764,6 +3742,9 @@ impl TuiState {
                     Pane::Browser => Pane::Saved,
                     Pane::Saved => Pane::Details,
                     Pane::Details => Pane::Browser,
+                };
+                if self.zoomed_pane.is_some() {
+                    self.zoomed_pane = Some(self.active_pane);
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_active_selection(-1),
@@ -2779,10 +3760,18 @@ impl TuiState {
                 self.message = "g… press g again to jump to the first row".into();
             }
             KeyCode::Char('G') => self.active_selection_boundary(true),
-            KeyCode::Char('/') => {
-                self.search_pending_since = None;
-                self.input_mode = InputMode::Search(self.search.clone());
-            }
+            KeyCode::Char('/') => match (self.active_pane, self.saved_view) {
+                (Pane::Browser, _) => {
+                    self.search_pending_since = None;
+                    self.input_mode = InputMode::Search(self.search.clone());
+                }
+                (Pane::Saved, SavedView::Layout) => self.begin_catalog_filter(),
+                (Pane::Saved, SavedView::Targets | SavedView::Evidence) | (Pane::Details, _) => {
+                    self.message =
+                            "Catalog filtering is available only from the focused Offset Catalog Layout view"
+                                .into();
+                }
+            },
             KeyCode::Char('f') if self.active_pane == Pane::Browser => {
                 self.begin_kind_filter();
             }
@@ -2795,24 +3784,33 @@ impl TuiState {
                 }
             }
             KeyCode::Backspace => self.breadcrumb_back(),
-            KeyCode::Char('a') => self.begin_add_alias(),
-            KeyCode::Char('e') => {
-                if matches!(self.selected_layout_row(), Some(LayoutRow::Group { .. })) {
-                    self.begin_group_name_input(true);
-                } else if let Some(index) = self.selected_saved_index() {
-                    self.begin_alias_editor(
-                        self.manifest.reflection[index].name.clone(),
-                        AliasAction::Rename(index),
-                    );
-                } else if let Some(LayoutRow::Item { name, .. }) = self.selected_layout_row()
-                    && !crate::selected_layout::is_locked_item(&name)
+            KeyCode::Char('a') => {
+                if self.catalog_filter_active() {
+                    self.message =
+                        "clear the Catalog filter before adding a selected offset".into();
+                } else {
+                    self.begin_add_alias();
+                }
+            }
+            KeyCode::Char('e') => match self.selected_layout_row() {
+                Some(LayoutRow::Group { .. }) if self.catalog_filter_active() => {
+                    self.message = "clear the Catalog filter before renaming a Layout Group".into();
+                }
+                Some(LayoutRow::Group { .. }) => self.begin_group_name_input(true),
+                Some(LayoutRow::Item { name, .. })
+                    if !crate::selected_layout::is_locked_item(&name) =>
                 {
                     self.begin_alias_editor(
                         self.manifest.layout.output_name(&name).to_owned(),
                         AliasAction::RenameOutput(name),
                     );
                 }
-            }
+                Some(LayoutRow::Item { name, .. }) => {
+                    self.message =
+                        format!("{name} is a canonical locked identity and cannot be renamed");
+                }
+                None => {}
+            },
             KeyCode::Char('x')
                 if self.active_pane == Pane::Saved && self.saved_view == SavedView::Layout =>
             {
@@ -2820,13 +3818,19 @@ impl TuiState {
                 self.report(result);
             }
             KeyCode::Char('r') => {
-                if let Some(index) = self.selected_saved_index() {
+                if self.catalog_filter_active() {
+                    self.message =
+                        "clear the Catalog filter before retargeting a catalog selection".into();
+                } else if let Some(index) = self.selected_saved_index() {
                     let result = self.retarget_saved_to_selected(index);
                     self.report(result);
                 }
             }
             KeyCode::Char('d') => {
-                if let Some(index) = self.selected_saved_index() {
+                if self.catalog_filter_active() {
+                    self.message =
+                        "clear the Catalog filter before deleting items or Layout Groups".into();
+                } else if let Some(index) = self.selected_saved_index() {
                     let result = self.remove_saved(index);
                     self.report(result);
                 } else if matches!(self.selected_layout_row(), Some(LayoutRow::Group { .. })) {
@@ -2835,7 +3839,11 @@ impl TuiState {
                 }
             }
             KeyCode::Char('n') if self.active_pane == Pane::Saved => {
-                self.begin_group_name_input(false)
+                if self.catalog_filter_active() {
+                    self.message = "clear the Catalog filter before creating a Layout Group".into();
+                } else {
+                    self.begin_group_name_input(false);
+                }
             }
             KeyCode::Char('m')
                 if self.active_pane == Pane::Saved && self.saved_view == SavedView::Layout =>
@@ -2851,14 +3859,59 @@ impl TuiState {
             }
             KeyCode::Char('o') => match self.active_pane {
                 Pane::Browser => self.cycle_browser_sort(),
-                Pane::Saved | Pane::Details if self.saved_view == SavedView::Layout => {
-                    self.cycle_layout_sort()
+                Pane::Saved if self.saved_view == SavedView::Layout => {
+                    let result = self.begin_catalog_sort();
+                    self.report(result);
                 }
-                Pane::Saved | Pane::Details => {}
+                Pane::Saved | Pane::Details => {
+                    self.message =
+                        "Sort Catalog is available only from the focused Offset Catalog Layout view"
+                            .into();
+                }
             },
-            KeyCode::Char('O') if self.saved_view == SavedView::Layout => {
-                let result = self.apply_layout_sort();
+            KeyCode::Char('O')
+                if self.active_pane == Pane::Saved && self.saved_view == SavedView::Layout =>
+            {
+                let result = self.begin_apply_catalog_sort();
                 self.report(result);
+            }
+            KeyCode::Char('O') => {
+                self.message =
+                    "Catalog sort application is available only from the focused Offset Catalog Layout view"
+                        .into();
+            }
+            KeyCode::Char('-') if self.active_pane == Pane::Saved => {
+                if self.saved_view == SavedView::Layout {
+                    self.collapse_all_layout_groups();
+                } else {
+                    self.message =
+                        "bulk Layout Group folding is available only in Layout view".into();
+                }
+            }
+            KeyCode::Char('+') if self.active_pane == Pane::Saved => {
+                if self.saved_view == SavedView::Layout {
+                    self.expand_all_layout_groups();
+                } else {
+                    self.message =
+                        "bulk Layout Group folding is available only in Layout view".into();
+                }
+            }
+            KeyCode::Char('-') | KeyCode::Char('+') => {
+                self.message =
+                    "bulk Layout Group folding is available only in the focused Offset Catalog Layout view"
+                        .into();
+            }
+            KeyCode::Char('z') => {
+                if self.zoomed_pane == Some(self.active_pane) {
+                    self.zoomed_pane = None;
+                    self.message = "returned to split panes".into();
+                } else {
+                    self.zoomed_pane = Some(self.active_pane);
+                    self.message = format!(
+                        "{:?} pane zoomed; Tab cycles full-width panes",
+                        self.active_pane
+                    );
+                }
             }
             KeyCode::Char('v') => self.cycle_saved_view(),
             KeyCode::Char('s') => {
@@ -2887,6 +3940,8 @@ impl TuiState {
                     );
                 }
             }
+            KeyCode::Char('A') => self.begin_runtime_catalog_refresh(),
+            KeyCode::Char('D') => self.discard_runtime_candidate(),
             KeyCode::Char('t') => {
                 if let Some(target) = self.selected_target() {
                     let result = self.toggle_runtime_target(target);
@@ -2895,7 +3950,18 @@ impl TuiState {
                     self.toggle_local_player_compatibility();
                 }
             }
-            KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Esc => {
+                if self.catalog_filter_active() {
+                    self.clear_catalog_filter();
+                } else if self.catalog_sort_preview.is_some() {
+                    self.discard_catalog_sort_preview();
+                } else if self.zoomed_pane.take().is_some() {
+                    self.message = "returned to split panes".into();
+                } else {
+                    self.request_quit();
+                }
+            }
             _ => {}
         }
     }
@@ -2960,11 +4026,12 @@ pub fn run_with_presentation_and_scope(
     tracing::info!(stage = "Ready", "Offset Generator startup");
     let mut terminal = TerminalSession::enter()?;
     while !state.should_quit {
+        state.poll_runtime_catalog_refresh();
         terminal.terminal.draw(|frame| draw(frame, &mut state))?;
         if state.advance_save_progress() {
             continue;
         }
-        let timeout = state.search_debounce_remaining(Instant::now());
+        let timeout = state.event_poll_timeout(Instant::now());
         match read_tui_event(timeout, "read Offset Generator input")? {
             Some(Event::Key(key)) if key.kind == KeyEventKind::Press => state.handle_key_event(key),
             Some(Event::Mouse(mouse)) => state.handle_mouse(mouse),
@@ -2985,11 +4052,12 @@ pub fn run_runtime_selection(
     let mut terminal = TerminalSession::enter()?;
     let mut state = TuiState::new_for_runtime_selection(index, manifest, manifest_path);
     while !state.should_quit {
+        state.poll_runtime_catalog_refresh();
         terminal.terminal.draw(|frame| draw(frame, &mut state))?;
         if state.advance_save_progress() {
             continue;
         }
-        let timeout = state.search_debounce_remaining(Instant::now());
+        let timeout = state.event_poll_timeout(Instant::now());
         match read_tui_event(timeout, "read Runtime Publication Selection input")? {
             Some(Event::Key(key)) if key.kind == KeyEventKind::Press => state.handle_key_event(key),
             Some(Event::Mouse(mouse)) => state.handle_mouse(mouse),
@@ -3002,6 +4070,50 @@ pub fn run_runtime_selection(
     state.exit_action.context(
         "Runtime Publication Selection quit without saving; the enriched SDK remains available and no runtime attachment was open",
     )
+}
+
+pub fn run_runtime_selection_with_refresh(
+    index: SdkSnapshot,
+    manifest: SelectionManifest,
+    manifest_path: PathBuf,
+    sdk_index_path: PathBuf,
+    output_path: PathBuf,
+    capability: RuntimeRefreshCapability,
+) -> anyhow::Result<RuntimeSelectionAction> {
+    let mut terminal = TerminalSession::enter()?;
+    let mut state = TuiState::new_for_runtime_selection_with_refresh(
+        index,
+        manifest,
+        manifest_path,
+        sdk_index_path,
+        output_path,
+        capability,
+    );
+    while !state.should_quit {
+        state.poll_runtime_catalog_refresh();
+        terminal.terminal.draw(|frame| draw(frame, &mut state))?;
+        if state.advance_save_progress() {
+            continue;
+        }
+        let timeout = state.event_poll_timeout(Instant::now());
+        match read_tui_event(timeout, "read SDK-first Runtime Catalog Refresh input")? {
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Press => state.handle_key_event(key),
+            Some(Event::Mouse(mouse)) => state.handle_mouse(mouse),
+            Some(_) => {}
+            None => {
+                state.apply_pending_search(Instant::now());
+                state.poll_runtime_catalog_refresh();
+            }
+        }
+    }
+    Ok(state.exit_action.unwrap_or_else(|| {
+        RuntimeSelectionAction::SaveOnly(
+            state
+                .manifest
+                .runtime_request()
+                .unwrap_or_else(|_| RuntimeDiscoveryRequest::empty()),
+        )
+    }))
 }
 
 fn read_tui_event(
@@ -3070,9 +4182,22 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         .unwrap_or_else(|| "-".into());
     frame.render_widget(
         Paragraph::new(format!(
-            "TslGame: DETACHED · availability: not probed · Recapture: {}\nCapture: {} · Build: {} · Authority: {}\nSearch: {}  Path: {}  accumulated: 0x{:X}  selected path total: {selected_total}  SDK sort: {:?}",
+            "TslGame: {} · Recapture: {} · Runtime refresh: {}\nCapture: {} · Refresh: {} · Build: {} · Authority: {}\nSearch: {}  Path: {}  accumulated: 0x{:X}  selected path total: {selected_total}  SDK sort: {:?}",
+            if state.runtime_refresh_run.is_some() {
+                "ATTACHED (bounded refresh)"
+            } else {
+                "DETACHED · availability: not probed"
+            },
             if state.runtime_selection_mode { "R" } else { "unavailable" },
+            state.runtime_refresh_capability.as_ref().map_or("unavailable", |capability| {
+                if capability.debug_discovery_enabled() {
+                    "A (debug diagnostics enabled)"
+                } else {
+                    "A"
+                }
+            }),
             state.index.provenance.capture_id.as_str(),
+            state.index.runtime_refresh_id.as_ref().map_or("-", |id| id.as_str()),
             state.index.provenance.build.game_version,
             state.index.authority_model.label(),
             state.search,
@@ -3095,20 +4220,74 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
         .split(panes[1]);
-    state.browser_area = panes[0];
-    state.saved_area = right[0];
-    state.details_area = right[1];
-    state.browser_capacity = panes[0].height.saturating_sub(2).max(1) as usize;
-    state.saved_capacity = right[0].height.saturating_sub(2).max(1) as usize;
-    state.details_capacity = right[1].height.saturating_sub(2).max(1) as usize;
+    state.browser_area = Rect::default();
+    state.saved_area = Rect::default();
+    state.details_area = Rect::default();
+    match state.zoomed_pane {
+        Some(Pane::Browser) => {
+            state.browser_area = areas[1];
+            state.browser_capacity = areas[1].height.saturating_sub(2).max(1) as usize;
+        }
+        Some(Pane::Saved) => {
+            state.saved_area = areas[1];
+            state.saved_capacity = areas[1]
+                .height
+                .saturating_sub(if state.saved_view == SavedView::Layout {
+                    3
+                } else {
+                    2
+                })
+                .max(1) as usize;
+        }
+        Some(Pane::Details) => {
+            state.details_area = areas[1];
+            state.details_capacity = areas[1].height.saturating_sub(2).max(1) as usize;
+        }
+        None => {
+            state.browser_area = panes[0];
+            state.saved_area = right[0];
+            state.details_area = right[1];
+            state.browser_capacity = panes[0].height.saturating_sub(2).max(1) as usize;
+            state.saved_capacity = right[0]
+                .height
+                .saturating_sub(if state.saved_view == SavedView::Layout {
+                    3
+                } else {
+                    2
+                })
+                .max(1) as usize;
+            state.details_capacity = right[1].height.saturating_sub(2).max(1) as usize;
+        }
+    }
     state.ensure_visible();
     state.refresh_browser_projection();
-    draw_browser(frame, panes[0], state);
-    draw_saved(frame, right[0], state);
-    draw_details(frame, right[1], state);
+    if state.browser_area.width > 0 {
+        draw_browser(frame, state.browser_area, state);
+    }
+    if state.saved_area.width > 0 {
+        draw_saved(frame, state.saved_area, state);
+    }
+    if state.details_area.width > 0 {
+        draw_details(frame, state.details_area, state);
+    }
     let input = match &state.input_mode {
         InputMode::Normal => String::new(),
         InputMode::Search(value) => format!("search> {value}"),
+        InputMode::CatalogFilter(editor) => format!("Catalog filter> {}", editor.buffer),
+        InputMode::CatalogSort(popup) => format!(
+            "Sort Catalog> {} · {} · {}",
+            CatalogSortField::ALL[popup.field_index].label(),
+            CatalogSortField::ALL[popup.field_index].direction_labels()[popup.direction.index()],
+            if popup.all_groups {
+                "All groups"
+            } else {
+                "Current group"
+            }
+        ),
+        InputMode::ConfirmCatalogSort(confirmation) => format!(
+            "Confirm sort> {} group(s), {} row(s)",
+            confirmation.affected_groups, confirmation.affected_rows
+        ),
         InputMode::Alias(editor) => format!("alias> {}", editor.buffer),
         InputMode::GroupName { buffer, .. } => format!("group> {buffer}"),
         InputMode::GroupPicker(picker) => format!("group filter> {}", picker.filter),
@@ -3121,16 +4300,16 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         },
         InputMode::Notice(_) => "notice> Enter/Esc close".into(),
     };
+    let actions = context_actions(state);
     frame.render_widget(
-        Paragraph::new(format!(
-            "Tab panes  j/k or ↑/↓ move  gg/G first/last  h/l or ←/→ pan  Ctrl-u/d page  / search  Enter expand\na add  n group  e rename  x toggle  d remove  m group  Space grab  o sort  O apply  v view\nt target/compat  Backspace path up  s save  X save+generate/publish  R recapture  q/Esc/Ctrl-C quit\n{}\n{}",
-            input, state.message
-        ))
-        .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::ALL).title("Actions")),
+        Paragraph::new(format!("{actions}\n{}\n{}", input, state.message))
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL).title("Actions")),
         areas[2],
     );
-    if let Some(progress) = state.save_progress {
+    if state.runtime_refresh_modal.is_some() {
+        draw_runtime_refresh_modal(frame, state);
+    } else if let Some(progress) = state.save_progress {
         draw_save_progress(frame, progress);
     } else if state.quit_confirmation {
         draw_quit_confirmation(frame);
@@ -3139,12 +4318,458 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
             InputMode::Search(buffer) => {
                 draw_search_dialog(frame, buffer, state.search_pending_since.is_some());
             }
+            InputMode::CatalogFilter(editor) => draw_catalog_filter(frame, editor),
+            InputMode::CatalogSort(popup) => draw_catalog_sort(frame, popup),
+            InputMode::ConfirmCatalogSort(confirmation) => {
+                draw_catalog_sort_confirmation(frame, confirmation)
+            }
             InputMode::Alias(editor) => draw_alias_dialog(frame, editor),
             InputMode::GroupPicker(picker) => draw_group_picker(frame, picker, state),
             InputMode::KindFilter(picker) => draw_kind_filter(frame, picker),
             InputMode::Notice(notice) => draw_notice(frame, notice),
             InputMode::Normal | InputMode::GroupName { .. } | InputMode::LayoutGrab(_) => {}
         }
+    }
+}
+
+fn context_actions(state: &TuiState) -> String {
+    if let Some(modal) = &state.runtime_refresh_modal {
+        return match modal.phase {
+            RuntimeRefreshModalPhase::Progress => {
+                "Runtime refresh: checklist updates live · Esc request cooperative cancellation · catalog edits locked"
+                    .into()
+            }
+            RuntimeRefreshModalPhase::Summary => {
+                "Detached refresh summary: j/k inspect evidence · Enter/Esc close · s save · X publish · D discard"
+                    .into()
+            }
+        };
+    }
+    match &state.input_mode {
+        InputMode::CatalogFilter(_) => {
+            "Catalog filter: type literal text · Backspace edit · Enter apply/clear · Esc cancel edit"
+                .into()
+        }
+        InputMode::CatalogSort(_) => {
+            "Sort Catalog: j/k field · h/l direction · Tab scope · Enter preview · Esc cancel"
+                .into()
+        }
+        InputMode::ConfirmCatalogSort(_) => {
+            "Apply all-groups Catalog sort: Enter confirm transaction · Esc cancel".into()
+        }
+        InputMode::Alias(_) | InputMode::GroupName { .. } | InputMode::GroupPicker(_) => {
+            "Editor: Enter accept · Esc cancel · Backspace edit".into()
+        }
+        InputMode::KindFilter(_) => {
+            "Declaration kinds: j/k choose · Space toggle · Enter apply · Esc cancel".into()
+        }
+        InputMode::LayoutGrab(_) => {
+            "Layout grab: j/k or arrows move · Home/End boundary · Enter/Space commit · Esc restore"
+                .into()
+        }
+        InputMode::Search(_) => {
+            "SDK search: type query · Backspace edit · Enter apply now · Esc close".into()
+        }
+        InputMode::Notice(_) => "Notice: Enter/Esc close".into(),
+        InputMode::Normal => {
+            let zoom = if state.zoomed_pane.is_some() {
+                "z split · Tab cycle zoom · Esc unwind"
+            } else {
+                "z zoom · Tab panes"
+            };
+            match (state.active_pane, state.saved_view) {
+                (Pane::Browser, _) => format!(
+                    "Browser: j/k move · h/l pan · / search · f kinds · o sort · Enter open · {zoom}\nGlobal: s save · X execute · R recapture · q quit"
+                ),
+                (Pane::Saved, SavedView::Layout) => format!(
+                    "Layout: j/k move · h/l Name pan · / filter · Enter fold · -/+ all · o preview · O apply · e name · x emit · m group · Space grab · {zoom}\nGlobal: v view · s save · X execute · q quit"
+                ),
+                (Pane::Saved, SavedView::Targets) => format!(
+                    "Targets: j/k move · t toggle · v view · {zoom}\nGlobal: s save · X execute · R recapture · q quit"
+                ),
+                (Pane::Saved, SavedView::Evidence) => format!(
+                    "Evidence: j/k move · h/l pan · v view · {zoom}\nGlobal: s save · X execute · q quit"
+                ),
+                (Pane::Details, _) => format!(
+                    "Details: j/k scroll · h/l pan · {zoom}\nGlobal: s save · X execute · q quit"
+                ),
+            }
+        }
+    }
+}
+
+fn draw_runtime_refresh_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
+    let Some(modal) = &state.runtime_refresh_modal else {
+        return;
+    };
+    let area = centered_rect(88, 82, frame.area());
+    let detached = modal
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.detached);
+    let title = match modal.phase {
+        RuntimeRefreshModalPhase::Progress => "Attach & Refresh All — live provisional catalog",
+        RuntimeRefreshModalPhase::Summary => "Runtime Catalog Refresh — detached evidence summary",
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if detached {
+            Color::Green
+        } else {
+            Color::Yellow
+        }))
+        .title(title);
+    let inner = block.inner(area);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Percentage(54),
+            Constraint::Min(5),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+    let accepted = modal
+        .events
+        .values()
+        .filter(|event| {
+            matches!(event.item, RuntimeRefreshItem::Target(_))
+                && event.status == RuntimeRefreshStatus::Unique
+        })
+        .count();
+    let omitted = modal
+        .events
+        .values()
+        .filter(|event| {
+            matches!(event.item, RuntimeRefreshItem::Target(_))
+                && matches!(
+                    event.status,
+                    RuntimeRefreshStatus::Missing
+                        | RuntimeRefreshStatus::Ambiguous
+                        | RuntimeRefreshStatus::Unsupported
+                        | RuntimeRefreshStatus::ReadFailed
+                        | RuntimeRefreshStatus::Blocked
+                )
+        })
+        .count();
+    let elapsed = modal
+        .outcome
+        .as_ref()
+        .map(|outcome| outcome.elapsed)
+        .or_else(|| {
+            modal
+                .event_order
+                .last()
+                .and_then(|item| modal.events.get(item))
+                .map(|event| event.elapsed)
+        })
+        .unwrap_or_default();
+    let state_line = match &modal.outcome {
+        None => "ATTACHED / refresh active".to_owned(),
+        Some(outcome) if outcome.detached => "DETACHED / live memory access ended".to_owned(),
+        Some(_) => "DETACHMENT NOT CONFIRMED".to_owned(),
+    };
+    let registry_prerequisites = state
+        .index
+        .registry_walks
+        .iter()
+        .map(|walk| {
+            format!(
+                "{:?} complete {}/{} (accepted {})",
+                walk.role,
+                walk.accounting.accounted,
+                walk.accounting.reported,
+                walk.accounting.accepted
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let summary = format!(
+        "{}\nRefresh: {} · targets accepted: {} · targets omitted/blocked: {} · elapsed: {:.2?}\nSDK prerequisites: {}",
+        state_line,
+        modal.refresh_id.as_str(),
+        accepted,
+        omitted,
+        elapsed,
+        if registry_prerequisites.is_empty() {
+            "verified in the durable SDK Baseline".into()
+        } else {
+            registry_prerequisites
+        }
+    );
+    let checklist = modal
+        .event_order
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let event = modal.events.get(item)?;
+            let progress = event
+                .progress
+                .map(|progress| format!(" {}/{}", progress.completed, progress.total))
+                .unwrap_or_default();
+            Some(format!(
+                "{} {:<29} {:<11}{}",
+                if index == modal.selected { ">" } else { " " },
+                runtime_refresh_item_label(*item),
+                runtime_refresh_status_label(event.status),
+                progress
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let details = modal.selected_event().map_or_else(
+        || "Waiting for the first semantic progress event.".to_owned(),
+        |event| {
+            let mut lines = vec![
+                format!(
+                    "{} · {} · sequence {} · elapsed {:.2?}",
+                    runtime_refresh_item_label(event.item),
+                    runtime_refresh_status_label(event.status),
+                    event.sequence,
+                    event.elapsed
+                ),
+                event.diagnostic.clone(),
+            ];
+            if modal.phase == RuntimeRefreshModalPhase::Summary {
+                lines.push(format!(
+                    "Comparison: {}",
+                    runtime_refresh_comparison(&state.saved_index, &state.index, event.item)
+                ));
+            } else {
+                lines.push(
+                    "Provisional only — accepted SDK and catalog remain unchanged while attached."
+                        .into(),
+                );
+            }
+            match &event.provisional_outcome {
+                Some(crate::runtime_catalog_refresh::ProvisionalRuntimeOutcome::Discovery(
+                    record,
+                )) => {
+                    lines.push(format!(
+                        "Candidates: examined {} · viable {} · accepted {} · anchors {} · validations {} · dependencies {}",
+                        record.accounting.examined,
+                        record.accounting.viable,
+                        record.accounting.accepted,
+                        record.anchors.len(),
+                        record.validations.len(),
+                        record.dependencies.len()
+                    ));
+                    if let Some(value) = record.outcome.value() {
+                        lines.push(format!("Typed projection: {value:?}"));
+                    }
+                    if !record.dependencies.is_empty() {
+                        lines.push(format!("Dependencies: {:?}", record.dependencies));
+                    }
+                    if !record.anchors.is_empty() {
+                        lines.push(format!("Semantic anchors: {:?}", record.anchors));
+                    }
+                    if !record.validations.is_empty() {
+                        lines.push(format!("Validation samples: {:?}", record.validations));
+                    }
+                }
+                Some(crate::runtime_catalog_refresh::ProvisionalRuntimeOutcome::Target(
+                    record,
+                )) => {
+                    lines.push(format!(
+                        "Candidates: examined {} · viable {} · accepted {} · dependencies {} · blockers {}",
+                        record.accounting.examined,
+                        record.accounting.viable,
+                        record.accounting.accepted,
+                        record.dependencies.len(),
+                        record.blocked_by.len()
+                    ));
+                    if let Some(recipe) = record.outcome.value() {
+                        lines.push(format!("Complete typed recipe: {recipe:?}"));
+                    }
+                    if !record.dependencies.is_empty() {
+                        lines.push(format!("Dependencies: {:?}", record.dependencies));
+                    }
+                    if !record.blocked_by.is_empty() {
+                        lines.push(format!("Blocked by: {:?}", record.blocked_by));
+                    }
+                    if !record.anchors.is_empty() {
+                        lines.push(format!("Semantic anchors: {:?}", record.anchors));
+                    }
+                    if !record.validations.is_empty() {
+                        lines.push(format!("Validation samples: {:?}", record.validations));
+                    }
+                }
+                None => {}
+            }
+            if modal.phase == RuntimeRefreshModalPhase::Summary {
+                lines.extend(runtime_debug_candidate_lines(state, event.item));
+            }
+            lines.join("\n")
+        },
+    );
+    let footer = match modal.phase {
+        RuntimeRefreshModalPhase::Progress => {
+            "Esc requests cancellation at the next safe operation/bounded-batch checkpoint."
+        }
+        RuntimeRefreshModalPhase::Summary => {
+            "j/k inspect · Enter/Esc close · refreshed evidence remains unsaved until s or X."
+        }
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(summary).style(Style::default().fg(Color::Cyan)),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(checklist)
+            .block(Block::default().borders(Borders::TOP).title("Checklist"))
+            .wrap(Wrap { trim: false }),
+        rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new(details)
+            .block(Block::default().borders(Borders::TOP).title("Evidence"))
+            .wrap(Wrap { trim: false }),
+        rows[2],
+    );
+    frame.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(Color::Yellow)),
+        rows[3],
+    );
+}
+
+fn runtime_debug_candidate_lines(state: &TuiState, item: RuntimeRefreshItem) -> Vec<String> {
+    let matches_item = |candidate: &crate::sdk_snapshot::DiscoveryDebugCandidate| {
+        let crate::sdk_snapshot::DiscoveryReference::Runtime(discovery) = candidate.discovery
+        else {
+            return false;
+        };
+        match item {
+            RuntimeRefreshItem::Discovery(id) => discovery == id,
+            RuntimeRefreshItem::Target(target) => {
+                target.required_discoveries().contains(&discovery)
+            }
+            RuntimeRefreshItem::Stage(_) => false,
+        }
+    };
+    let candidates = state
+        .runtime_debug_candidates
+        .iter()
+        .filter(|candidate| matches_item(candidate))
+        .take(2)
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "DEBUG DIAGNOSTIC ONLY — ephemeral Live Addresses below are never saved or published."
+            .into(),
+    ];
+    for candidate in candidates {
+        lines.push(format!(
+            "Debug candidate #{} · storage RVA {} · {} · rejection predicates {}",
+            candidate.candidate_index,
+            candidate
+                .storage_rva
+                .map(|rva| format!("0x{rva:08X}"))
+                .unwrap_or_else(|| "none".into()),
+            if candidate.accepted {
+                "accepted"
+            } else {
+                "rejected"
+            },
+            candidate.rejection_predicates.len()
+        ));
+        if let Some(step) = candidate.steps.first() {
+            let values = step
+                .selected_values
+                .iter()
+                .chain(&step.raw_values)
+                .take(4)
+                .map(|value| format!("0x{value:016X}"))
+                .collect::<Vec<_>>();
+            lines.push(format!(
+                "{} · ephemeral values: {}",
+                step.label,
+                if values.is_empty() {
+                    "none".into()
+                } else {
+                    values.join(", ")
+                }
+            ));
+        }
+    }
+    lines
+}
+
+fn runtime_refresh_item_label(item: RuntimeRefreshItem) -> String {
+    match item {
+        RuntimeRefreshItem::Stage(stage) => format!("{stage:?}"),
+        RuntimeRefreshItem::Discovery(id) => format!("{id:?}"),
+        RuntimeRefreshItem::Target(target) => target.label().to_owned(),
+    }
+}
+
+fn runtime_refresh_status_label(status: RuntimeRefreshStatus) -> &'static str {
+    match status {
+        RuntimeRefreshStatus::Pending => "pending",
+        RuntimeRefreshStatus::Running => "running",
+        RuntimeRefreshStatus::Unique => "unique",
+        RuntimeRefreshStatus::Missing => "missing",
+        RuntimeRefreshStatus::Ambiguous => "ambiguous",
+        RuntimeRefreshStatus::Unsupported => "unsupported",
+        RuntimeRefreshStatus::ReadFailed => "read_failed",
+        RuntimeRefreshStatus::Blocked => "blocked",
+        RuntimeRefreshStatus::Cancelling => "cancelling",
+        RuntimeRefreshStatus::Cancelled => "cancelled",
+        RuntimeRefreshStatus::Failed => "failed",
+        RuntimeRefreshStatus::Detached => "detached",
+    }
+}
+
+fn runtime_refresh_comparison(
+    previous: &SdkSnapshot,
+    current: &SdkSnapshot,
+    item: RuntimeRefreshItem,
+) -> &'static str {
+    match item {
+        RuntimeRefreshItem::Stage(_) => "workflow stage",
+        RuntimeRefreshItem::Discovery(id) => classify_refresh_outcomes(
+            previous
+                .runtime_discoveries
+                .iter()
+                .find(|record| record.id == id)
+                .map(|record| (&record.outcome, record.outcome.value().is_some())),
+            current
+                .runtime_discoveries
+                .iter()
+                .find(|record| record.id == id)
+                .map(|record| (&record.outcome, record.outcome.value().is_some())),
+        ),
+        RuntimeRefreshItem::Target(target) => classify_refresh_outcomes(
+            previous
+                .runtime_target_outcomes
+                .iter()
+                .find(|record| record.target == target)
+                .map(|record| (&record.outcome, record.outcome.value().is_some())),
+            current
+                .runtime_target_outcomes
+                .iter()
+                .find(|record| record.target == target)
+                .map(|record| (&record.outcome, record.outcome.value().is_some())),
+        ),
+    }
+}
+
+fn classify_refresh_outcomes<T: PartialEq>(
+    previous: Option<(&T, bool)>,
+    current: Option<(&T, bool)>,
+) -> &'static str {
+    match (previous, current) {
+        (None, Some((_, true))) => "added",
+        (None, Some((_, false))) => "newly omitted",
+        (Some((_, true)), None) => "removed",
+        (Some((_, true)), Some((_, false))) => "newly omitted",
+        (Some((left, _)), Some((right, _))) if left == right => "unchanged",
+        (Some(_), Some(_)) => "changed",
+        (Some(_), None) => "removed",
+        (None, None) => "unchanged",
     }
 }
 
@@ -3259,11 +4884,101 @@ fn draw_search_dialog(frame: &mut ratatui::Frame<'_>, buffer: &str, pending: boo
     );
 }
 
+fn draw_catalog_filter(frame: &mut ratatui::Frame<'_>, editor: &CatalogFilterEditorState) {
+    let area = centered_rect(64, 30, frame.area());
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Case-insensitive literal filter\n{}\n\nMatches stable catalog identity, emitted Name, and Layout Group.\nA matching group reveals all of its items.\n\nEnter apply (empty clears) · Esc cancel · Backspace edit",
+            editor.buffer
+        ))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("Filter Offset Catalog"),
+        ),
+        area,
+    );
+}
+
+fn draw_catalog_sort(frame: &mut ratatui::Frame<'_>, popup: &CatalogSortPopupState) {
+    let area = centered_rect(70, 64, frame.area());
+    let rows = CatalogSortField::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let direction = field.direction_labels()[popup.direction.index()];
+            let cursor = if index == popup.field_index { ">" } else { " " };
+            Line::from(Span::styled(
+                format!("{cursor} {:<18} {direction}", field.label()),
+                if index == popup.field_index {
+                    Style::default()
+                        .bg(Color::Blue)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ))
+        })
+        .chain([
+            Line::from(""),
+            Line::from(format!(
+                "Scope: {}",
+                if popup.all_groups {
+                    "All groups"
+                } else {
+                    "Current group"
+                }
+            )),
+            Line::from(format!("Current group: [{}]", popup.current_group)),
+            Line::from(""),
+            Line::from("j/k or ↑/↓ field · h/l or ←/→ direction"),
+            Line::from("Tab scope · Enter preview only · Esc cancel"),
+        ])
+        .collect::<Vec<_>>();
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(rows).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("Sort Catalog"),
+        ),
+        area,
+    );
+}
+
+fn draw_catalog_sort_confirmation(
+    frame: &mut ratatui::Frame<'_>,
+    confirmation: &CatalogSortConfirmation,
+) {
+    let area = centered_rect(64, 30, frame.area());
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{}\n\nAffected Layout Groups: {}\nAffected item rows: {}\n\nGroup headers remain fixed. The complete candidate is validated before replacement.\n\nEnter apply transactionally · Esc cancel",
+            confirmation.preview.label(),
+            confirmation.affected_groups,
+            confirmation.affected_rows
+        ))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("Apply Catalog sort to all groups?"),
+        ),
+        area,
+    );
+}
+
 fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, editor: &AliasEditorState) {
     let area = centered_rect(68, 38, frame.area());
     let title = match &editor.action {
         AliasAction::Add(_) => "Add selected offset alias · Step 1 of 2",
-        AliasAction::Rename(_) => "Rename selected offset alias",
         AliasAction::RenameOutput(item) => match SelectedOffsetLayout::output_kind(item) {
             crate::selected_layout::SelectedOutputKind::Function => "Rename generated function",
             crate::selected_layout::SelectedOutputKind::Const => "Rename generated constant",
@@ -3283,7 +4998,7 @@ fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, editor: &AliasEditorState) 
         Line::from(Span::styled(
             match editor.action {
                 AliasAction::RenameOutput(_) => "Ready: output name is valid and unique.",
-                AliasAction::Add(_) | AliasAction::Rename(_) => "Ready: alias is valid and unique.",
+                AliasAction::Add(_) => "Ready: alias is valid and unique.",
             },
             Style::default().fg(Color::Green),
         ))
@@ -3306,12 +5021,8 @@ fn draw_alias_dialog(frame: &mut ratatui::Frame<'_>, editor: &AliasEditorState) 
         (AliasAction::Add(_), false) => {
             "Enter choose group · Esc cancel entire add · Backspace edit"
         }
-        (AliasAction::Rename(_) | AliasAction::RenameOutput(_), true) => {
-            "Enter unavailable · Esc cancel · Backspace edit"
-        }
-        (AliasAction::Rename(_) | AliasAction::RenameOutput(_), false) => {
-            "Enter accept · Esc cancel · Backspace edit"
-        }
+        (AliasAction::RenameOutput(_), true) => "Enter unavailable · Esc cancel · Backspace edit",
+        (AliasAction::RenameOutput(_), false) => "Enter accept · Esc cancel · Backspace edit",
     };
     frame.render_widget(Clear, area);
     frame.render_widget(
@@ -3634,60 +5345,288 @@ fn draw_browser(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LayoutTableColumns {
+    name_width: usize,
+    value_width: usize,
+    show_kind: bool,
+    show_value: bool,
+}
+
+fn layout_table_columns(area: Rect, state: &TuiState) -> Option<LayoutTableColumns> {
+    const STATE_WIDTH: usize = 5;
+    const KIND_WIDTH: usize = 5;
+    const ISSUE_WIDTH: usize = 7;
+    const MIN_NAME_WIDTH: usize = 6;
+    let width = area.width.saturating_sub(2) as usize;
+    let value_width = state
+        .manifest
+        .layout
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .map(|name| {
+            state
+                .layout_item_value(name)
+                .map_or_else(|| "—".into(), |value| format!("0x{value:X}"))
+        })
+        .map(|value| UnicodeWidthStr::width(value.as_str()))
+        .chain(std::iter::once(UnicodeWidthStr::width("Value")))
+        .max()
+        .unwrap_or(5)
+        .min(18);
+    let minimum = STATE_WIDTH + 1 + MIN_NAME_WIDTH + 1 + ISSUE_WIDTH;
+    if width < minimum {
+        return None;
+    }
+    let show_value = width >= minimum + 1 + value_width;
+    let show_kind = show_value && width >= minimum + 1 + value_width + 1 + KIND_WIDTH;
+    let fixed = STATE_WIDTH
+        + ISSUE_WIDTH
+        + 2
+        + usize::from(show_value) * (value_width + 1)
+        + usize::from(show_kind) * (KIND_WIDTH + 1);
+    Some(LayoutTableColumns {
+        name_width: width.saturating_sub(fixed).max(MIN_NAME_WIDTH),
+        value_width,
+        show_kind,
+        show_value,
+    })
+}
+
+fn layout_header(columns: LayoutTableColumns) -> String {
+    let mut line = format!(
+        "{} {}",
+        pad_display_width("State", 5, false),
+        pad_display_width("Name", columns.name_width, false)
+    );
+    if columns.show_kind {
+        line.push(' ');
+        line.push_str(&pad_display_width("Kind", 5, false));
+    }
+    if columns.show_value {
+        line.push(' ');
+        line.push_str(&pad_display_width("Value", columns.value_width, true));
+    }
+    line.push(' ');
+    line.push_str(&pad_display_width("Issue", 7, false));
+    line
+}
+
+fn layout_table_row(
+    state: &TuiState,
+    row: LayoutRow,
+    columns: LayoutTableColumns,
+) -> (String, Color) {
+    let (state_marker, name, kind, value, issue, color) = match row {
+        LayoutRow::Group {
+            name,
+            visible_items,
+            total_items,
+            ..
+        } => {
+            let expanded =
+                state.catalog_filter_active() || !state.collapsed_layout_groups.contains(&name);
+            let count = if state.catalog_filter_active() {
+                format!("{visible_items}/{total_items}")
+            } else {
+                total_items.to_string()
+            };
+            let blocked = name == UNASSIGNED_GROUP && total_items > 0;
+            (
+                String::new(),
+                format!("{} [{name}] ({count})", if expanded { "▾" } else { "▸" }),
+                String::new(),
+                String::new(),
+                if blocked {
+                    "BLOCKED".into()
+                } else {
+                    String::new()
+                },
+                if blocked { Color::Red } else { Color::Cyan },
+            )
+        }
+        LayoutRow::Item { name, .. } => {
+            let locked = crate::selected_layout::is_locked_item(&name);
+            let required = state.layout_item_required(&name);
+            let enabled = state.manifest.layout.is_enabled(&name);
+            let state_marker = if locked {
+                "[L]"
+            } else if required {
+                "[R]"
+            } else if enabled {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let output_name = state.manifest.layout.output_name(&name);
+            let display_name = if output_name == name {
+                output_name.to_owned()
+            } else {
+                format!("~{output_name}")
+            };
+            let issue = state.layout_item_issue(&name);
+            (
+                state_marker.into(),
+                display_name,
+                SelectedOffsetLayout::output_kind(&name).label().into(),
+                state
+                    .layout_item_value(&name)
+                    .map_or_else(|| "—".into(), |value| format!("0x{value:X}")),
+                issue.badge().into(),
+                match issue {
+                    LayoutIssue::Invalid | LayoutIssue::Ambiguous | LayoutIssue::Missing => {
+                        Color::Red
+                    }
+                    LayoutIssue::Unsupported => Color::Yellow,
+                    LayoutIssue::Normal if !enabled => Color::DarkGray,
+                    LayoutIssue::Normal => Color::White,
+                },
+            )
+        }
+    };
+    let visible_name = name_viewport(
+        &name,
+        state.saved_horizontal_scroll as usize,
+        columns.name_width,
+    );
+    let mut line = format!(
+        "{} {}",
+        pad_display_width(&state_marker, 5, false),
+        pad_display_width(&visible_name, columns.name_width, false)
+    );
+    if columns.show_kind {
+        line.push(' ');
+        line.push_str(&pad_display_width(&kind, 5, false));
+    }
+    if columns.show_value {
+        line.push(' ');
+        line.push_str(&pad_display_width(
+            value.as_str(),
+            columns.value_width,
+            true,
+        ));
+    }
+    line.push(' ');
+    line.push_str(&pad_display_width(&issue, 7, false));
+    (line, color)
+}
+
 fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
+    let border = if state.active_pane == Pane::Saved {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+    if state.saved_view == SavedView::Layout {
+        let rows = state.layout_rows();
+        let capacity = area.height.saturating_sub(3).max(1) as usize;
+        let start = state.saved_top.min(rows.len().saturating_sub(1));
+        let end = start.saturating_add(capacity).min(rows.len());
+        let range = if rows.is_empty() {
+            "0/0".into()
+        } else {
+            format!("{}-{}/{}", start + 1, end, rows.len())
+        };
+        let overflow = format!(
+            "{}{}",
+            if start > 0 { "↑" } else { "" },
+            if end < rows.len() { "↓" } else { "" }
+        );
+        let projection = state.catalog_sort_preview.as_ref().map_or_else(
+            || "persisted Layout order".into(),
+            CatalogSortPreview::label,
+        );
+        let filter = if state.catalog_filter_active() {
+            format!(
+                " · filter '{}' {}/{}",
+                state.catalog_filter,
+                state.filtered_layout_item_count(),
+                state.total_layout_item_count()
+            )
+        } else {
+            String::new()
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border))
+            .title(format!(
+                "Offset Catalog · {projection}{filter} · {range}{overflow}"
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let Some(columns) = layout_table_columns(area, state) else {
+            let guidance = if state.zoomed_pane == Some(Pane::Saved) {
+                "Offset Catalog is too narrow to render safely.\nWiden the terminal."
+            } else {
+                "Offset Catalog is too narrow to render safely.\nPress z to zoom this pane."
+            };
+            frame.render_widget(
+                Paragraph::new(guidance)
+                    .style(Style::default().fg(Color::Yellow))
+                    .wrap(Wrap { trim: false }),
+                inner,
+            );
+            return;
+        };
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        frame.render_widget(
+            Paragraph::new(layout_header(columns)).style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            sections[0],
+        );
+        let row_count = rows.len();
+        let items = rows
+            .into_iter()
+            .enumerate()
+            .skip(start)
+            .take(capacity)
+            .map(|(index, row)| {
+                let (line, color) = layout_table_row(state, row, columns);
+                let style = if index == state.saved_selection && state.active_pane == Pane::Saved {
+                    Style::default()
+                        .bg(Color::Blue)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else if index == state.saved_selection {
+                    Style::default()
+                        .bg(Color::DarkGray)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(color)
+                };
+                ListItem::new(Line::from(Span::styled(line, style)))
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(List::new(items), sections[1]);
+        if row_count > capacity {
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(Some("↑"))
+                .end_symbol(Some("↓"));
+            let mut scrollbar_state = ScrollbarState::new(row_count)
+                .position(start)
+                .viewport_content_length(capacity);
+            frame.render_stateful_widget(
+                scrollbar,
+                area.inner(Margin {
+                    vertical: 1,
+                    horizontal: 0,
+                }),
+                &mut scrollbar_state,
+            );
+        }
+        return;
+    }
     let capacity = area.height.saturating_sub(2) as usize;
     let start = state.saved_top;
-    let lines = match state.saved_view {
-        SavedView::Layout => state
-            .layout_rows()
-            .into_iter()
-            .map(|row| match row {
-                LayoutRow::Group { group_index, name } => {
-                    let expanded = !state.collapsed_layout_groups.contains(&name);
-                    let count = state.manifest.layout.groups[group_index].items.len();
-                    let blocked = name == UNASSIGNED_GROUP && count > 0;
-                    (
-                        format!(
-                            "{} [{name}] ({count}){}",
-                            if expanded { "▾" } else { "▸" },
-                            if blocked { "  GENERATION BLOCKED" } else { "" }
-                        ),
-                        if blocked { Color::Red } else { Color::Cyan },
-                    )
-                }
-                LayoutRow::Item { name, .. } => {
-                    let value = state
-                        .layout_item_value(&name)
-                        .map_or_else(|| "-".into(), |value| format!("0x{value:X}"));
-                    let output_name = state.manifest.layout.output_name(&name);
-                    let display_name = if output_name == name {
-                        name.clone()
-                    } else {
-                        format!("{name} -> {output_name}")
-                    };
-                    let enabled = state.manifest.layout.is_enabled(&name);
-                    let availability = if state.layout_item_required(&name) {
-                        "locked"
-                    } else {
-                        "optional"
-                    };
-                    (
-                        format!(
-                            "  {display_name} | [{}] {} | {availability} | {value} | {} | {}",
-                            if enabled { "x" } else { " " },
-                            SelectedOffsetLayout::output_kind(&name).label(),
-                            state.layout_item_status(&name),
-                            state.layout_item_source(&name)
-                        ),
-                        if enabled {
-                            Color::White
-                        } else {
-                            Color::DarkGray
-                        },
-                    )
-                }
-            })
-            .collect::<Vec<_>>(),
+    let lines: Vec<(String, Color)> = match state.saved_view {
         SavedView::Targets => state
             .target_lines()
             .into_iter()
@@ -3706,16 +5645,19 @@ fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
             .into_iter()
             .map(|line| (line, Color::DarkGray))
             .collect(),
+        SavedView::Layout => unreachable!("Layout view returned above"),
     };
     let items = lines
         .into_iter()
         .enumerate()
         .map(|(index, (line, color))| {
-            let style = if index == state.saved_selection {
+            let style = if index == state.saved_selection && state.active_pane == Pane::Saved {
                 Style::default()
                     .bg(Color::Blue)
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD)
+            } else if index == state.saved_selection {
+                Style::default().bg(Color::DarkGray).fg(Color::White)
             } else {
                 Style::default().fg(color)
             };
@@ -3727,20 +5669,12 @@ fn draw_saved(frame: &mut ratatui::Frame<'_>, area: Rect, state: &TuiState) {
         .skip(start)
         .take(capacity)
         .collect::<Vec<_>>();
-    let border = if state.active_pane == Pane::Saved {
-        Color::Yellow
-    } else {
-        Color::DarkGray
-    };
     frame.render_widget(
         List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border))
-                .title(format!(
-                    "Offset catalog · {:?} · {:?}",
-                    state.saved_view, state.layout_sort
-                )),
+                .title(format!("Offset catalog · {:?}", state.saved_view)),
         ),
         area,
     );
@@ -3776,6 +5710,110 @@ fn ensure_index_visible(index: usize, capacity: usize, top: &mut usize) {
 
 fn horizontal_slice(value: String, offset: u16) -> String {
     value.chars().skip(offset as usize).collect()
+}
+
+fn name_viewport(value: &str, offset: usize, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut skipped = 0;
+    let remaining = value
+        .chars()
+        .filter(|character| {
+            let cells = UnicodeWidthChar::width(*character).unwrap_or(0);
+            if skipped < offset {
+                skipped = skipped.saturating_add(cells);
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<String>();
+    if UnicodeWidthStr::width(remaining.as_str()) <= width {
+        return remaining;
+    }
+    if width == 1 {
+        return "…".into();
+    }
+    let available = width - 1;
+    let mut used: usize = 0;
+    let mut visible = String::new();
+    for character in remaining.chars() {
+        let cells = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used.saturating_add(cells) > available {
+            break;
+        }
+        visible.push(character);
+        used += cells;
+    }
+    visible.push('…');
+    visible
+}
+
+fn pad_display_width(value: &str, width: usize, right_aligned: bool) -> String {
+    let used = UnicodeWidthStr::width(value).min(width);
+    let padding = " ".repeat(width.saturating_sub(used));
+    if right_aligned {
+        format!("{padding}{value}")
+    } else {
+        format!("{value}{padding}")
+    }
+}
+
+fn compare_optional_last(left: Option<u64>, right: Option<u64>, reverse: bool) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) if reverse => right.cmp(&left),
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn natural_case_insensitive_cmp(left: &str, right: &str) -> Ordering {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let (mut left_index, mut right_index) = (0, 0);
+    while left_index < left.len() && right_index < right.len() {
+        if left[left_index].is_ascii_digit() && right[right_index].is_ascii_digit() {
+            let left_end = (left_index..left.len())
+                .find(|index| !left[*index].is_ascii_digit())
+                .unwrap_or(left.len());
+            let right_end = (right_index..right.len())
+                .find(|index| !right[*index].is_ascii_digit())
+                .unwrap_or(right.len());
+            let left_digits = &left[left_index..left_end];
+            let right_digits = &right[right_index..right_end];
+            let left_significant = left_digits.iter().position(|byte| *byte != b'0').map_or(
+                &left_digits[left_digits.len().saturating_sub(1)..],
+                |index| &left_digits[index..],
+            );
+            let right_significant = right_digits.iter().position(|byte| *byte != b'0').map_or(
+                &right_digits[right_digits.len().saturating_sub(1)..],
+                |index| &right_digits[index..],
+            );
+            let ordering = left_significant
+                .len()
+                .cmp(&right_significant.len())
+                .then_with(|| left_significant.cmp(right_significant))
+                .then_with(|| left_digits.len().cmp(&right_digits.len()));
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+            left_index = left_end;
+            right_index = right_end;
+            continue;
+        }
+        let ordering = left[left_index]
+            .to_ascii_lowercase()
+            .cmp(&right[right_index].to_ascii_lowercase());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        left_index += 1;
+        right_index += 1;
+    }
+    left.len().cmp(&right.len())
 }
 
 fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
@@ -3842,6 +5880,9 @@ mod tests {
             schema_version: crate::sdk_snapshot::SDK_INDEX_SCHEMA_VERSION,
             authority_model: crate::sdk_snapshot::SdkAuthorityModel::CurrentInvocationSemantic,
             provenance,
+            runtime_refresh_id: Some(
+                crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-tui-v1").unwrap(),
+            ),
             declaration_relationships: Vec::new(),
             enum_references: Vec::new(),
             registry_walks: SdkSnapshot::default().registry_walks,
@@ -3884,6 +5925,9 @@ mod tests {
             runtime_request: crate::runtime_selection::RuntimeDiscoveryRequest::empty(),
             runtime_target_outcomes: Vec::new(),
         };
+        snapshot.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-tui-v1").unwrap(),
+        );
         snapshot.populate_test_declaration_relationships();
         snapshot
     }
@@ -3937,6 +5981,12 @@ mod tests {
                 );
             }
         }
+        snapshot.bind_runtime_refresh_epoch(
+            snapshot
+                .runtime_refresh_id
+                .clone()
+                .expect("fixture has a refresh identity"),
+        );
         snapshot.runtime_target_outcomes = crate::live_capture::build_target_outcomes(&snapshot);
         snapshot.verify_eager_runtime_accounting().unwrap();
         snapshot
@@ -3955,6 +6005,7 @@ mod tests {
         index.provenance.build.module.image_size = binding.module.image_size;
         index.bootstrap_discoveries.clear();
         index.runtime_discoveries.clear();
+        index.runtime_refresh_id = None;
         index.runtime_request = crate::runtime_selection::RuntimeDiscoveryRequest::empty();
         index.runtime_target_outcomes.clear();
         index.verify().unwrap();
@@ -4264,7 +6315,7 @@ mod tests {
 
         state.handle_key(KeyCode::Char('e'));
         let dialog = rendered(&mut state);
-        assert!(dialog.contains("Rename selected offset alias"));
+        assert!(dialog.contains("Rename generated constant"));
         assert!(dialog.contains("Enter accept"));
         assert!(dialog.contains("LOCATION"));
 
@@ -4277,14 +6328,10 @@ mod tests {
         state.handle_key(KeyCode::Enter);
 
         assert!(matches!(state.input_mode, InputMode::Normal));
-        assert_eq!(state.manifest.reflection[0].name, "ACTOR_LOCATION");
-        assert!(
-            state
-                .manifest
-                .layout
-                .groups
-                .iter()
-                .any(|group| group.items.iter().any(|item| item == "ACTOR_LOCATION"))
+        assert_eq!(state.manifest.reflection[0].name, "LOCATION");
+        assert_eq!(
+            state.manifest.layout.output_name("LOCATION"),
+            "ACTOR_LOCATION"
         );
         assert!(
             state
@@ -4292,7 +6339,7 @@ mod tests {
                 .layout
                 .groups
                 .iter()
-                .all(|group| group.items.iter().all(|item| item != "LOCATION"))
+                .any(|group| group.items.iter().any(|item| item == "LOCATION"))
         );
     }
 
@@ -4696,12 +6743,19 @@ mod tests {
             .unwrap();
         state.active_pane = Pane::Saved;
         let before = rendered(&mut state);
-        assert!(before.contains("THIS_IS_A_VERY_LONG_SELECTED_OFFSET_ALIAS"));
+        assert!(before.contains("THIS_IS_A"));
+        assert!(
+            !before.contains("THIS_IS_A_VERY_LONG_SELECTED_OFFSET_ALIAS_FOR_HORIZONTAL_SCROLLING")
+        );
+        assert!(before.contains("State"));
+        assert!(before.contains("Issue"));
 
         state.handle_key(KeyCode::Char('l'));
 
         let after = rendered(&mut state);
         assert_ne!(after, before);
+        assert!(after.contains("State"));
+        assert!(after.contains("Issue"));
         assert_eq!(state.saved_horizontal_scroll, 4);
         assert_eq!(state.browser_horizontal_scroll, 0);
         assert_eq!(state.details_horizontal_scroll, 0);
@@ -4801,7 +6855,7 @@ mod tests {
             &mut state,
             |row| matches!(row, LayoutRow::Group { name, .. } if name == UNASSIGNED_GROUP),
         );
-        assert!(rendered(&mut state).contains("GENERATION BLOCKED"));
+        assert!(rendered(&mut state).contains("BLOCKED"));
         assert!(!output_path.exists());
 
         state.manifest.layout.add_group("Actor".into()).unwrap();
@@ -4856,16 +6910,20 @@ mod tests {
         let persisted_order = state.manifest.layout.clone();
         state.handle_key(KeyCode::Char('o'));
         assert_eq!(state.manifest.layout, persisted_order);
-        assert!(rendered(&mut state).contains("Layout · Name"));
-        for _ in 0..4 {
-            state.handle_key(KeyCode::Char('o'));
-        }
-        assert_eq!(state.layout_sort, LayoutSort::Layout);
+        assert!(rendered(&mut state).contains("Sort Catalog"));
+        state.handle_key(KeyCode::Down);
+        state.handle_key(KeyCode::Enter);
+        assert!(matches!(
+            state.catalog_sort_preview,
+            Some(CatalogSortPreview {
+                field: CatalogSortField::EmittedName,
+                ..
+            })
+        ));
         assert_eq!(state.manifest.layout, persisted_order);
 
-        state.handle_key(KeyCode::Char('o'));
         state.handle_key(KeyCode::Char('O'));
-        assert_eq!(state.layout_sort, LayoutSort::Layout);
+        assert!(state.catalog_sort_preview.is_none());
         assert_eq!(
             state
                 .manifest
@@ -4909,6 +6967,49 @@ mod tests {
         assert!(generated.find("// [Actor]").unwrap() < generated.find("ACTOR_LOCATION").unwrap());
         assert!(generated.find("ACTOR_LOCATION").unwrap() < generated.find("ACTOR_OWNER").unwrap());
         assert!(generated.ends_with('\n'));
+        let provenance_path = crate::offset_generator::provenance_path_for(&output_path);
+        let provenance = crate::selected_publication::load_provenance(&provenance_path).unwrap();
+        fn item_name(item: &crate::selected_publication::SelectedCatalogItem) -> &str {
+            match item {
+                crate::selected_publication::SelectedCatalogItem::Alias { name, .. }
+                | crate::selected_publication::SelectedCatalogItem::Recipe { name, .. }
+                | crate::selected_publication::SelectedCatalogItem::Projection { name, .. } => {
+                    name.as_str()
+                }
+                crate::selected_publication::SelectedCatalogItem::Decoder { function } => {
+                    function.name.as_str()
+                }
+            }
+        }
+        let location_index = provenance
+            .items
+            .iter()
+            .position(|item| item_name(item) == "ACTOR_LOCATION")
+            .unwrap();
+        let owner_index = provenance
+            .items
+            .iter()
+            .position(|item| item_name(item) == "ACTOR_OWNER")
+            .unwrap();
+        assert!(location_index < owner_index);
+        assert!(matches!(
+            &provenance.items[location_index],
+            crate::selected_publication::SelectedCatalogItem::Alias {
+                value: crate::runtime_publication::HexU64(0x20),
+                authority:
+                    crate::selected_publication::SelectedAliasAuthority::PropertyOffsetAlias { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &provenance.items[owner_index],
+            crate::selected_publication::SelectedCatalogItem::Alias {
+                value: crate::runtime_publication::HexU64(0x30),
+                authority:
+                    crate::selected_publication::SelectedAliasAuthority::PropertyOffsetAlias { .. },
+                ..
+            }
+        ));
 
         focus_layout_row(
             &mut state,
@@ -4925,7 +7026,7 @@ mod tests {
             &mut state,
             |row| matches!(row, LayoutRow::Group { name, .. } if name == UNASSIGNED_GROUP),
         );
-        assert!(rendered(&mut state).contains("GENERATION BLOCKED"));
+        assert!(rendered(&mut state).contains("BLOCKED"));
         assert!(!state.output_path.exists());
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -4963,6 +7064,441 @@ mod tests {
             Some(RuntimeSelectionAction::SaveAndPublish(_))
         ));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn refresh_baseline() -> SdkSnapshot {
+        let mut baseline = fixture();
+        baseline.runtime_refresh_id = None;
+        baseline.runtime_discoveries.clear();
+        baseline.runtime_request = RuntimeDiscoveryRequest::empty();
+        baseline.runtime_target_outcomes.clear();
+        baseline.verify().unwrap();
+        baseline
+    }
+
+    fn refresh_candidate() -> SdkSnapshot {
+        let mut candidate = eager_fixture();
+        candidate.runtime_refresh_id = None;
+        for discovery in &mut candidate.runtime_discoveries {
+            discovery.runtime_refresh_id = None;
+        }
+        for outcome in &mut candidate.runtime_target_outcomes {
+            outcome.runtime_refresh_id = None;
+        }
+        candidate
+    }
+
+    fn refresh_attempt(
+        candidate: SdkSnapshot,
+    ) -> crate::runtime_catalog_refresh::ScriptedRefreshAttempt {
+        let gworld = candidate
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == crate::sdk_snapshot::RuntimeOffsetId::GWorld)
+            .unwrap()
+            .clone();
+        crate::runtime_catalog_refresh::ScriptedRefreshAttempt {
+            steps: vec![crate::runtime_catalog_refresh::ScriptedRefreshStep::Event(
+                crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent {
+                    item: RuntimeRefreshItem::Discovery(
+                        crate::sdk_snapshot::RuntimeOffsetId::GWorld,
+                    ),
+                    status: RuntimeRefreshStatus::Unique,
+                    progress: Some(
+                        crate::runtime_catalog_refresh::RuntimeRefreshProgress::new(1, 1).unwrap(),
+                    ),
+                    provisional_outcome: Some(
+                        crate::runtime_catalog_refresh::ProvisionalRuntimeOutcome::Discovery(
+                            gworld,
+                        ),
+                    ),
+                    diagnostic: "GWorld selected one validated candidate".into(),
+                },
+            )],
+            terminal: RuntimeRefreshTerminal::Completed {
+                candidate: Box::new(candidate),
+                debug_candidates: Vec::new(),
+            },
+            detached: true,
+        }
+    }
+
+    fn drain_runtime_refresh(state: &mut TuiState) {
+        for _ in 0..100_000 {
+            state.poll_runtime_catalog_refresh();
+            if state.runtime_refresh_run.is_none() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("scripted Runtime Catalog Refresh did not complete");
+    }
+
+    #[test]
+    fn runtime_refresh_capability_is_visible_only_in_its_session_and_provisional_events_do_not_mutate_the_baseline()
+     {
+        let baseline = refresh_baseline();
+        let mut detached = TuiState::new_for_runtime_selection(
+            baseline.clone(),
+            SelectionManifest::default(),
+            "manifest.yaml".into(),
+        );
+        assert!(rendered(&mut detached).contains("Runtime refresh: unavailable"));
+
+        let candidate = refresh_candidate();
+        let adapter = crate::runtime_catalog_refresh::ScriptedRuntimeCatalogRefreshAdapter::new([
+            refresh_attempt(candidate.clone()),
+        ]);
+        let capability = RuntimeRefreshCapability::new(&baseline, adapter).unwrap();
+        let mut state = TuiState::new_for_runtime_selection_with_refresh(
+            baseline.clone(),
+            SelectionManifest::default(),
+            "manifest.yaml".into(),
+            "sdk-index.json".into(),
+            "selected-offsets.rs".into(),
+            capability,
+        );
+        assert!(rendered(&mut state).contains("Runtime refresh: A"));
+
+        let refresh_id =
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-modal-test").unwrap();
+        let mut modal = RuntimeRefreshModalState::new(refresh_id.clone());
+        let record = candidate
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == crate::sdk_snapshot::RuntimeOffsetId::GWorld)
+            .unwrap()
+            .clone();
+        assert!(modal.accept_event(RuntimeRefreshEvent {
+            refresh_id: refresh_id.clone(),
+            sequence: 1,
+            item: RuntimeRefreshItem::Discovery(crate::sdk_snapshot::RuntimeOffsetId::GWorld),
+            status: RuntimeRefreshStatus::Unique,
+            progress: Some(
+                crate::runtime_catalog_refresh::RuntimeRefreshProgress::new(1, 1).unwrap(),
+            ),
+            provisional_outcome: Some(
+                crate::runtime_catalog_refresh::ProvisionalRuntimeOutcome::Discovery(record),
+            ),
+            diagnostic: "provisional GWorld".into(),
+            elapsed: Duration::from_millis(1),
+        }));
+        assert!(!modal.accept_event(RuntimeRefreshEvent {
+            refresh_id,
+            sequence: 1,
+            item: RuntimeRefreshItem::Stage(
+                crate::runtime_catalog_refresh::RuntimeRefreshStage::Detached,
+            ),
+            status: RuntimeRefreshStatus::Detached,
+            progress: None,
+            provisional_outcome: None,
+            diagnostic: "stale sequence".into(),
+            elapsed: Duration::from_millis(2),
+        }));
+        state.runtime_refresh_modal = Some(modal);
+        assert_eq!(&*state.index, &baseline);
+        let progress = rendered(&mut state);
+        assert!(progress.contains("Provisional only"));
+        assert!(progress.contains("Typed projection"));
+        assert!(progress.contains("SDK prerequisites:"));
+    }
+
+    #[test]
+    fn refresh_summary_labels_opt_in_live_addresses_as_debug_only() {
+        let baseline = refresh_baseline();
+        let candidate = eager_fixture();
+        let refresh_id =
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-debug-summary").unwrap();
+        let record = candidate
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == crate::sdk_snapshot::RuntimeOffsetId::GWorld)
+            .unwrap()
+            .clone();
+        let mut modal = RuntimeRefreshModalState::new(refresh_id.clone());
+        assert!(modal.accept_event(RuntimeRefreshEvent {
+            refresh_id: refresh_id.clone(),
+            sequence: 1,
+            item: RuntimeRefreshItem::Discovery(crate::sdk_snapshot::RuntimeOffsetId::GWorld,),
+            status: RuntimeRefreshStatus::Unique,
+            progress: Some(
+                crate::runtime_catalog_refresh::RuntimeRefreshProgress::new(1, 1).unwrap(),
+            ),
+            provisional_outcome: Some(
+                crate::runtime_catalog_refresh::ProvisionalRuntimeOutcome::Discovery(record),
+            ),
+            diagnostic: "GWorld selected one candidate".into(),
+            elapsed: Duration::from_millis(5),
+        }));
+        modal.phase = RuntimeRefreshModalPhase::Summary;
+        modal.outcome = Some(
+            crate::runtime_catalog_refresh::RuntimeCatalogRefreshOutcome {
+                refresh_id,
+                terminal: RuntimeRefreshTerminal::Completed {
+                    candidate: Box::new(candidate),
+                    debug_candidates: Vec::new(),
+                },
+                detached: true,
+                elapsed: Duration::from_millis(5),
+            },
+        );
+        let mut state = TuiState::new_for_runtime_selection(
+            baseline,
+            SelectionManifest::default(),
+            "manifest.yaml".into(),
+        );
+        state.runtime_refresh_modal = Some(modal);
+        assert!(!rendered_at_size(&mut state, 140, 60).contains("DEBUG DIAGNOSTIC ONLY"));
+
+        state.runtime_debug_candidates = vec![crate::sdk_snapshot::DiscoveryDebugCandidate {
+            discovery: crate::sdk_snapshot::DiscoveryReference::Runtime(
+                crate::sdk_snapshot::RuntimeOffsetId::GWorld,
+            ),
+            candidate_index: 0,
+            storage_rva: Some(0x1234),
+            steps: vec![crate::sdk_snapshot::DiscoveryDebugPointerStep {
+                label: "Module::GWorld storage".into(),
+                member_offset: None,
+                raw_values: vec![0x0000_0001_2345_6780],
+                raw_decoded_values: Vec::new(),
+                xe_decoded_values: Vec::new(),
+                selected_recipe: Some(
+                    crate::sdk_snapshot::RuntimePointerRecipe::CurrentInvocationXe,
+                ),
+                selected_values: vec![0x0000_0001_2345_6780],
+            }],
+            accepted: true,
+            rejection_predicates: Vec::new(),
+        }];
+        let summary = rendered_at_size(&mut state, 140, 60);
+        assert!(summary.contains("DEBUG DIAGNOSTIC ONLY"), "{summary}");
+        assert!(summary.contains("0x0000000123456780"), "{summary}");
+        assert!(summary.contains("never saved or published"), "{summary}");
+    }
+
+    #[test]
+    fn escape_cancels_refresh_detached_and_preserves_the_accepted_catalog() {
+        let baseline = refresh_baseline();
+        let adapter = crate::runtime_catalog_refresh::ScriptedRuntimeCatalogRefreshAdapter::new([
+            crate::runtime_catalog_refresh::ScriptedRefreshAttempt {
+                steps: vec![
+                    crate::runtime_catalog_refresh::ScriptedRefreshStep::Event(
+                        crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent::stage(
+                            crate::runtime_catalog_refresh::RuntimeRefreshStage::Reattaching,
+                            RuntimeRefreshStatus::Running,
+                            "reattaching to captured PID",
+                        ),
+                    ),
+                    crate::runtime_catalog_refresh::ScriptedRefreshStep::WaitForCancellation {
+                        item: RuntimeRefreshItem::Discovery(
+                            crate::sdk_snapshot::RuntimeOffsetId::GWorld,
+                        ),
+                        diagnostic: "bounded GWorld discovery".into(),
+                    },
+                ],
+                terminal: RuntimeRefreshTerminal::Failed {
+                    diagnostic: "unreachable scripted terminal".into(),
+                    recapture_required: false,
+                },
+                detached: true,
+            },
+        ]);
+        let capability = RuntimeRefreshCapability::new(&baseline, adapter).unwrap();
+        let capability_probe = capability.clone();
+        let mut state = TuiState::new_for_runtime_selection_with_refresh(
+            baseline.clone(),
+            SelectionManifest::default(),
+            "manifest.yaml".into(),
+            "sdk-index.json".into(),
+            "selected-offsets.rs".into(),
+            capability,
+        );
+        state.handle_key(KeyCode::Char('A'));
+        for _ in 0..100_000 {
+            state.poll_runtime_catalog_refresh();
+            if state
+                .runtime_refresh_modal
+                .as_ref()
+                .is_some_and(|modal| !modal.event_order.is_empty())
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        state.handle_key(KeyCode::Esc);
+        drain_runtime_refresh(&mut state);
+
+        assert_eq!(&*state.index, &baseline);
+        assert!(!state.runtime_candidate_unsaved);
+        assert!(!capability_probe.is_active());
+        assert!(matches!(
+            state
+                .runtime_refresh_modal
+                .as_ref()
+                .and_then(|modal| modal.outcome.as_ref())
+                .map(|outcome| &outcome.terminal),
+            Some(RuntimeRefreshTerminal::Cancelled { .. })
+        ));
+        let summary = rendered(&mut state);
+        assert!(summary.contains("DETACHED / live memory access ended"));
+        assert!(summary.contains("cancelled"));
+    }
+
+    #[test]
+    fn stale_refresh_failure_disables_attach_but_keeps_complete_recapture_available() {
+        let baseline = refresh_baseline();
+        let adapter = crate::runtime_catalog_refresh::ScriptedRuntimeCatalogRefreshAdapter::new([
+            crate::runtime_catalog_refresh::ScriptedRefreshAttempt {
+                steps: vec![crate::runtime_catalog_refresh::ScriptedRefreshStep::Event(
+                    crate::runtime_catalog_refresh::RuntimeRefreshAdapterEvent::stage(
+                        crate::runtime_catalog_refresh::RuntimeRefreshStage::Reattaching,
+                        RuntimeRefreshStatus::Running,
+                        "reattaching to captured PID",
+                    ),
+                )],
+                terminal: RuntimeRefreshTerminal::Failed {
+                    diagnostic: "captured PID now identifies a different process lifetime".into(),
+                    recapture_required: true,
+                },
+                detached: true,
+            },
+        ]);
+        let capability = RuntimeRefreshCapability::new(&baseline, adapter).unwrap();
+        let mut state = TuiState::new_for_runtime_selection_with_refresh(
+            baseline.clone(),
+            SelectionManifest::default(),
+            "manifest.yaml".into(),
+            "sdk-index.json".into(),
+            "selected-offsets.rs".into(),
+            capability,
+        );
+        state.handle_key(KeyCode::Char('A'));
+        drain_runtime_refresh(&mut state);
+
+        assert_eq!(&*state.index, &baseline);
+        assert!(state.runtime_refresh_capability.is_none());
+        assert!(state.message.contains("complete SDK recapture required"));
+        state.handle_key(KeyCode::Enter);
+        let rendered = rendered(&mut state);
+        assert!(rendered.contains("Runtime refresh: unavailable"));
+        assert!(rendered.contains("Recapture: R"));
+    }
+
+    #[test]
+    fn completed_refreshes_save_publish_replace_whole_epochs_and_discard_exactly() {
+        let root = std::env::temp_dir().join(format!(
+            "dumper_refresh_tui_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let baseline = refresh_baseline();
+        let first = refresh_candidate();
+        let mut second = refresh_candidate();
+        let actors_for_gc = second
+            .runtime_discoveries
+            .iter_mut()
+            .find(|record| record.id == crate::sdk_snapshot::RuntimeOffsetId::ActorsForGc)
+            .unwrap();
+        actors_for_gc.outcome = crate::sdk_snapshot::DiscoveryOutcome::Unsupported {
+            diagnostic: "new refresh omitted ActorsForGC".into(),
+        };
+        actors_for_gc.accounting = crate::sdk_snapshot::CandidateAccounting {
+            examined: 0,
+            viable: 0,
+            accepted: 0,
+        };
+        actors_for_gc.path = None;
+        actors_for_gc.anchors.clear();
+        actors_for_gc.validations.clear();
+        second.runtime_target_outcomes = crate::live_capture::build_target_outcomes(&second);
+        second.verify_eager_runtime_accounting().unwrap_err();
+        second.bind_runtime_refresh_epoch(
+            crate::sdk_snapshot::RuntimeRefreshId::new("runtime-refresh-second-fixture").unwrap(),
+        );
+        second.verify_eager_runtime_accounting().unwrap();
+        second.runtime_refresh_id = None;
+        for discovery in &mut second.runtime_discoveries {
+            discovery.runtime_refresh_id = None;
+        }
+        for outcome in &mut second.runtime_target_outcomes {
+            outcome.runtime_refresh_id = None;
+        }
+
+        let adapter = crate::runtime_catalog_refresh::ScriptedRuntimeCatalogRefreshAdapter::new([
+            refresh_attempt(first),
+            refresh_attempt(second),
+        ]);
+        let capability = RuntimeRefreshCapability::new(&baseline, adapter).unwrap();
+        let index_path = root.join("sdk-index.json");
+        baseline.write_index(&index_path).unwrap();
+        let manifest_path = root.join("manifest.yaml");
+        let rust_path = root.join("selected-offsets.rs");
+        let mut state = TuiState::new_for_runtime_selection_with_refresh(
+            baseline,
+            SelectionManifest::default(),
+            manifest_path.clone(),
+            index_path.clone(),
+            rust_path.clone(),
+            capability,
+        );
+
+        state.handle_key(KeyCode::Char('A'));
+        drain_runtime_refresh(&mut state);
+        let first_id = state.index.runtime_refresh_id.clone().unwrap();
+        assert!(state.runtime_candidate_unsaved);
+        assert!(rendered_at_size(&mut state, 96, 28).contains("detached evidence summary"));
+        state.handle_key(KeyCode::Enter);
+        state.request_quit();
+        assert!(state.quit_confirmation);
+        state.quit_confirmation = false;
+
+        state.handle_key(KeyCode::Char('s'));
+        drive_save_progress(&mut state);
+        assert!(!state.runtime_candidate_unsaved);
+        assert_eq!(
+            SdkSnapshot::load(&index_path)
+                .unwrap()
+                .runtime_refresh_id
+                .as_ref(),
+            Some(&first_id)
+        );
+        assert!(crate::offset_generator::load_manifest(&manifest_path).is_ok());
+
+        state.handle_key(KeyCode::Char('X'));
+        drive_save_progress(&mut state);
+        let published = crate::selected_publication::load_provenance(
+            &crate::selected_publication::provenance_path_for(&rust_path),
+        )
+        .unwrap();
+        assert_eq!(published.runtime_refresh_id.as_ref(), Some(&first_id));
+        assert!(crate::selected_publication::report_path_for(&rust_path).is_file());
+        assert!(crate::selected_publication::runtime_sdk_path_for(&rust_path).is_file());
+
+        state.handle_key(KeyCode::Char('A'));
+        drain_runtime_refresh(&mut state);
+        let second_id = state.index.runtime_refresh_id.clone().unwrap();
+        assert_ne!(first_id, second_id);
+        let second_actors_for_gc = state
+            .index
+            .runtime_discoveries
+            .iter()
+            .find(|record| record.id == crate::sdk_snapshot::RuntimeOffsetId::ActorsForGc)
+            .unwrap();
+        assert!(matches!(
+            second_actors_for_gc.outcome,
+            crate::sdk_snapshot::DiscoveryOutcome::Unsupported { .. }
+        ));
+        assert!(second_actors_for_gc.outcome.value().is_none());
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Char('D'));
+        assert_eq!(state.index.runtime_refresh_id.as_ref(), Some(&first_id));
+        assert!(!state.runtime_candidate_unsaved);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5441,8 +7977,17 @@ mod tests {
             )
             .unwrap();
         let decoder_screen = rendered(&mut state);
-        assert!(decoder_screen.contains("DecryptNameIndex -> DecodeNameIndex | [x] fn"));
+        assert!(decoder_screen.contains("~DecodeNameIndex"));
+        assert!(decoder_screen.contains("[R]"));
+        assert!(decoder_screen.contains("fn"));
+        assert!(decoder_screen.contains("Stable catalog identity: DecryptNameIndex"));
         assert!(!decoder_screen.contains("function/recipe"));
+        state.active_pane = Pane::Details;
+        state.handle_key(KeyCode::Char('z'));
+        let decoder_details = rendered(&mut state);
+        assert!(decoder_details.contains("DecryptNameIndex -> DecodeNameIndex (override)"));
+        state.handle_key(KeyCode::Char('z'));
+        state.active_pane = Pane::Saved;
 
         select(&mut state, "Location");
         state
@@ -5456,7 +8001,9 @@ mod tests {
 
         assert!(!state.manifest.layout.is_enabled("ACTOR_LOCATION"));
         let screen = rendered(&mut state);
-        assert!(screen.contains("ACTOR_LOCATION | [ ] const"));
+        assert!(screen.contains("[ ]"));
+        assert!(screen.contains("ACTOR_LOCATION"));
+        assert!(screen.contains("const"));
         assert!(!screen.contains("function/recipe"));
     }
 
@@ -5472,7 +8019,9 @@ mod tests {
         });
 
         let before = rendered(&mut state);
-        assert!(before.contains("DecryptNameIndex | [x] fn | locked"));
+        assert!(before.contains("[R]"));
+        assert!(before.contains("DecryptNameIndex"));
+        assert!(before.contains("fn"));
 
         state.handle_key(KeyCode::Char('x'));
 
@@ -5497,8 +8046,10 @@ mod tests {
         state.saved_view = SavedView::Layout;
         state.saved_selection = 0;
         state.toggle_selected_layout_group();
-        state.layout_sort = LayoutSort::Name;
-        state.apply_layout_sort().unwrap();
+        state.handle_key(KeyCode::Char('o'));
+        state.handle_key(KeyCode::Down);
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Char('O'));
         assert_eq!(
             state
                 .manifest
@@ -5554,16 +8105,18 @@ mod tests {
     }
 
     fn rendered(state: &mut TuiState) -> String {
-        const WIDTH: u16 = 120;
-        const HEIGHT: u16 = 34;
+        rendered_at_size(state, 120, 34)
+    }
+
+    fn rendered_at_size(state: &mut TuiState, width: u16, height: u16) -> String {
         state.browser.select_rank(state.browser_selection);
-        let backend = ratatui::backend::TestBackend::new(WIDTH, HEIGHT);
+        let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| draw(frame, state)).unwrap();
         let buffer = terminal.backend().buffer();
-        (0..HEIGHT)
+        (0..height)
             .map(|row| {
-                (0..WIDTH)
+                (0..width)
                     .map(|column| buffer[(column, row)].symbol())
                     .collect::<String>()
             })
@@ -5762,5 +8315,934 @@ mod tests {
         state.handle_key(KeyCode::Char(' '));
         assert!(matches!(state.input_mode, InputMode::Normal));
         assert!(state.message.contains("cannot be grabbed or moved"));
+    }
+
+    fn catalog_fixture() -> TuiState {
+        let mut state = state();
+        state.manifest.layout.add_group("Review".into()).unwrap();
+        state
+            .manifest
+            .layout
+            .add_group("界界界界界界界界界界".into())
+            .unwrap();
+        select(&mut state, "Location");
+        for alias in [
+            "ITEM_10",
+            "ITEM_2",
+            "ZERO_VALUE",
+            "MISSING_VALUE",
+            "AMB_VALUE",
+            "UNSUP_VALUE",
+            "INVALID_VALUE",
+        ] {
+            state.add_selected_with_alias(alias.into()).unwrap();
+            state
+                .manifest
+                .layout
+                .assign_to_group(alias, "Review")
+                .unwrap();
+        }
+        state
+            .add_selected_with_alias(
+                "THIS_IS_A_VERY_LONG_SELECTED_OFFSET_ALIAS_FOR_HORIZONTAL_SCROLLING".into(),
+            )
+            .unwrap();
+        state
+            .manifest
+            .layout
+            .assign_to_group(crate::selected_layout::DECRYPT_NAME_INDEX, "Review")
+            .unwrap();
+        state
+            .manifest
+            .layout
+            .set_output_name("ITEM_10", "RENAMED_10".into())
+            .unwrap();
+        state
+            .manifest
+            .layout
+            .set_enabled(
+                "ITEM_2",
+                false,
+                &state.manifest.required_output_symbols().unwrap(),
+            )
+            .unwrap();
+        let resolution = |state: &mut TuiState,
+                          name: &str,
+                          status: crate::offset_generator::SelectionStatus,
+                          value: Option<u64>| {
+            let index = state
+                .manifest
+                .reflection
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap();
+            state.resolutions[index].status = status;
+            state.resolutions[index].current_offset = value;
+        };
+        use crate::offset_generator::SelectionStatus;
+        resolution(&mut state, "ITEM_10", SelectionStatus::New, Some(0x10));
+        resolution(&mut state, "ITEM_2", SelectionStatus::New, Some(2));
+        resolution(&mut state, "ZERO_VALUE", SelectionStatus::New, Some(0));
+        resolution(&mut state, "MISSING_VALUE", SelectionStatus::Missing, None);
+        resolution(&mut state, "AMB_VALUE", SelectionStatus::Ambiguous, None);
+        resolution(
+            &mut state,
+            "UNSUP_VALUE",
+            SelectionStatus::Unsupported,
+            None,
+        );
+        resolution(&mut state, "INVALID_VALUE", SelectionStatus::Invalid, None);
+        focus_layout_row(
+            &mut state,
+            |row| matches!(row, LayoutRow::Item { name, .. } if name == "ITEM_10"),
+        );
+        state.dirty = false;
+        state
+    }
+
+    fn preview_catalog_sort(
+        state: &mut TuiState,
+        field_index: usize,
+        secondary: bool,
+        all_groups: bool,
+    ) {
+        state.handle_key(KeyCode::Char('o'));
+        assert!(matches!(state.input_mode, InputMode::CatalogSort(_)));
+        for _ in 0..field_index {
+            state.handle_key(KeyCode::Down);
+        }
+        if secondary {
+            state.handle_key(KeyCode::Right);
+        }
+        if all_groups {
+            state.handle_key(KeyCode::Tab);
+        }
+        state.handle_key(KeyCode::Enter);
+        assert!(matches!(state.input_mode, InputMode::Normal));
+    }
+
+    fn projected_group_items(state: &TuiState, group: &str) -> Vec<String> {
+        state
+            .layout_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                LayoutRow::Item {
+                    group_index, name, ..
+                } if state.manifest.layout.groups[group_index].name == group => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn responsive_catalog_table_keeps_sticky_columns_markers_and_safe_degradation() {
+        let mut state = catalog_fixture();
+        let manifest = state.manifest.clone();
+        state.zoomed_pane = Some(Pane::Saved);
+        state.saved_top = 0;
+
+        let wide = rendered_at_size(&mut state, 70, 60);
+        assert!(wide.contains("State"));
+        assert!(wide.contains("Name"));
+        assert!(wide.contains("Kind"));
+        assert!(wide.contains("Value"));
+        assert!(wide.contains("Issue"));
+        assert!(wide.contains("[L]"));
+        assert!(wide.contains("[R]"));
+        assert!(wide.contains("[x]"));
+        assert!(wide.contains("[ ]"));
+        assert!(wide.contains("~RENAMED_10"));
+        assert!(wide.contains("0x10"));
+        assert!(wide.contains("0x0"));
+        assert!(wide.contains("MISS"));
+        assert!(wide.contains("AMB"));
+        assert!(wide.contains("UNSUP"));
+        assert!(wide.contains("INVALID"));
+        assert!(wide.contains("BLOCKED"));
+        assert!(wide.contains('—'));
+        assert!(wide.contains('…'));
+        assert!(
+            !wide.contains("THIS_IS_A_VERY_LONG_SELECTED_OFFSET_ALIAS_FOR_HORIZONTAL_SCROLLING")
+        );
+
+        state.saved_top = 8;
+        let scrolled = rendered_at_size(&mut state, 100, 34);
+        assert!(scrolled.contains("State"));
+        assert!(scrolled.contains("Name"));
+        assert!(scrolled.contains("Issue"));
+        assert!(scrolled.contains('↑'));
+        assert!(scrolled.contains('║') || scrolled.contains('█'));
+
+        let medium = rendered_at_size(&mut state, 31, 34);
+        assert!(medium.contains("State"));
+        assert!(!medium.contains("Kind"));
+        assert!(medium.contains("Value"));
+        assert!(medium.contains("Issue"));
+
+        let narrow = rendered_at_size(&mut state, 25, 34);
+        assert!(narrow.contains("State"));
+        assert!(!narrow.contains("Kind"));
+        assert!(!narrow.contains("Value"));
+        assert!(narrow.contains("Issue"));
+
+        let unusable_zoom = rendered_at_size(&mut state, 19, 34);
+        assert!(unusable_zoom.contains("Widen"));
+
+        state.zoomed_pane = None;
+        let unusable_split = rendered_at_size(&mut state, 45, 34);
+        assert!(unusable_split.contains("Press z to zoom"));
+        assert_eq!(state.manifest, manifest);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn sticky_catalog_header_mouse_hit_testing_and_wheel_use_body_rows() {
+        let mut state = catalog_fixture();
+        state.zoomed_pane = Some(Pane::Saved);
+        rendered_at_size(&mut state, 100, 24);
+        let manifest = state.manifest.clone();
+        let original_anchor = state.layout_selection.clone();
+        let original_selection = state.saved_selection;
+        state.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: state.saved_area.x + 2,
+            row: state.saved_area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(state.saved_selection, original_selection);
+        assert_eq!(state.layout_selection, original_anchor);
+
+        state.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: state.saved_area.x + 2,
+            row: state.saved_area.y + 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(state.saved_selection, state.saved_top + 2);
+        assert_eq!(
+            state.layout_selection,
+            state.selected_layout_row().map(|row| row.anchor())
+        );
+        let clicked = state.saved_selection;
+        state.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: state.saved_area.x + 2,
+            row: state.saved_area.y + 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(state.saved_selection >= clicked);
+        assert_eq!(state.manifest, manifest);
+        assert!(!state.dirty);
+
+        let mut split = catalog_fixture();
+        rendered_at_size(&mut split, 120, 34);
+        let split_anchor = split.layout_selection.clone();
+        split.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: split.saved_area.x + 2,
+            row: split.saved_area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(split.layout_selection, split_anchor);
+        split.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: split.saved_area.x + 2,
+            row: split.saved_area.y + 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(split.saved_selection, split.saved_top + 1);
+        let split_clicked = split.saved_selection;
+        split.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: split.saved_area.x + 2,
+            row: split.saved_area.y + 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(split.saved_selection >= split_clicked);
+        assert!(!split.dirty);
+    }
+
+    #[test]
+    fn pane_zoom_cycles_all_surfaces_retains_viewports_header_actions_and_overlays() {
+        let mut state = catalog_fixture();
+        let manifest = state.manifest.clone();
+        state.browser_horizontal_scroll = 3;
+        state.saved_horizontal_scroll = 4;
+        state.details_horizontal_scroll = 5;
+        state.active_pane = Pane::Browser;
+        state.handle_key(KeyCode::Char('z'));
+        let browser = rendered(&mut state);
+        assert_eq!(state.zoomed_pane, Some(Pane::Browser));
+        assert!(browser.contains("TslGame: DETACHED"));
+        assert!(browser.contains("SDK declaration tree"));
+        assert!(!browser.contains("Details · value"));
+        assert!(browser.contains("z split"));
+
+        state.handle_key(KeyCode::Tab);
+        let catalog = rendered(&mut state);
+        assert_eq!(state.zoomed_pane, Some(Pane::Saved));
+        assert!(catalog.contains("Offset Catalog"));
+        assert!(catalog.contains("Kind"));
+        assert!(!catalog.contains("SDK declaration tree"));
+
+        state.handle_key(KeyCode::Tab);
+        let details = rendered(&mut state);
+        assert_eq!(state.zoomed_pane, Some(Pane::Details));
+        assert!(details.contains("Details · value"));
+        assert!(details.contains("catalog identity: ITEM_10"));
+
+        state.show_notice("Fixture notice", "overlay remains above zoom");
+        let overlay = rendered(&mut state);
+        assert!(overlay.contains("Fixture notice"));
+        assert!(overlay.contains("overlay remains above zoom"));
+        state.handle_key(KeyCode::Esc);
+        assert_eq!(state.zoomed_pane, Some(Pane::Details));
+        state.handle_key(KeyCode::Char('z'));
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.active_pane, Pane::Details);
+        assert_eq!(state.browser_horizontal_scroll, 3);
+        assert_eq!(state.saved_horizontal_scroll, 4);
+        assert_eq!(state.details_horizontal_scroll, 5);
+        assert_eq!(state.manifest, manifest);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn bulk_folding_uses_parent_headers_and_never_persists_or_dirties() {
+        let mut state = catalog_fixture();
+        let manifest = state.manifest.clone();
+        focus_layout_row(
+            &mut state,
+            |row| matches!(row, LayoutRow::Item { name, .. } if name == "ITEM_2"),
+        );
+        state.handle_key(KeyCode::Char('-'));
+        assert_eq!(
+            state.collapsed_layout_groups.len(),
+            state.manifest.layout.groups.len()
+        );
+        assert!(matches!(
+            state.selected_layout_row(),
+            Some(LayoutRow::Group { name, .. }) if name == "Review"
+        ));
+        let collapsed = rendered(&mut state);
+        assert!(collapsed.contains("[Review] (8)"));
+        assert!(!collapsed.contains("ITEM_2"));
+
+        state.handle_key(KeyCode::Char('+'));
+        assert!(state.collapsed_layout_groups.is_empty());
+        assert!(matches!(
+            state.selected_layout_row(),
+            Some(LayoutRow::Group { name, .. }) if name == "Review"
+        ));
+        state.saved_top = state.saved_selection;
+        assert!(rendered(&mut state).contains("ITEM_2"));
+
+        state.active_pane = Pane::Browser;
+        state.handle_key(KeyCode::Char('-'));
+        assert!(state.message.contains("focused Offset Catalog Layout"));
+        assert_eq!(state.manifest, manifest);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn catalog_filter_matches_identity_emitted_name_and_group_then_restores_context() {
+        let mut state = catalog_fixture();
+        let manifest = state.manifest.clone();
+        state.collapsed_layout_groups.insert("Review".into());
+        focus_layout_row(&mut state, |row| {
+            matches!(
+                row,
+                LayoutRow::Item { name, .. }
+                    if name == "THIS_IS_A_VERY_LONG_SELECTED_OFFSET_ALIAS_FOR_HORIZONTAL_SCROLLING"
+            )
+        });
+        let original_selection = state.layout_selection.clone();
+        rendered(&mut state);
+        let original_top = state.saved_top;
+
+        state.handle_key(KeyCode::Char('/'));
+        for character in "item_2".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        assert_eq!(state.catalog_filter, "item_2");
+        assert!(state.collapsed_layout_groups.contains("Review"));
+        assert_eq!(projected_group_items(&state, "Review"), ["ITEM_2"]);
+        assert!(rendered(&mut state).contains("[Review] (1/8)"));
+        assert!(state.selected_layout_row().is_some());
+
+        state.handle_key(KeyCode::Esc);
+        assert!(state.catalog_filter.is_empty());
+        assert!(state.collapsed_layout_groups.contains("Review"));
+        assert_eq!(state.layout_selection, original_selection);
+        assert_eq!(state.saved_top, original_top);
+
+        state.collapsed_layout_groups.remove("Review");
+        state.handle_key(KeyCode::Char('/'));
+        for character in "renamed_10".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        assert_eq!(projected_group_items(&state, "Review"), ["ITEM_10"]);
+        state.handle_key(KeyCode::Esc);
+
+        state.handle_key(KeyCode::Char('/'));
+        for character in "review".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        assert_eq!(projected_group_items(&state, "Review").len(), 8);
+        assert_eq!(
+            state
+                .layout_rows()
+                .iter()
+                .filter(|row| matches!(row, LayoutRow::Group { .. }))
+                .count(),
+            1
+        );
+        state.handle_key(KeyCode::Esc);
+
+        state.handle_key(KeyCode::Char('/'));
+        for character in "does-not-exist".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        assert!(state.layout_rows().is_empty());
+        assert!(rendered(&mut state).contains("no Offset Catalog rows match"));
+        state.handle_key(KeyCode::Esc);
+
+        state.active_pane = Pane::Browser;
+        state.handle_key(KeyCode::Char('/'));
+        assert!(matches!(state.input_mode, InputMode::Search(_)));
+        state.handle_key(KeyCode::Esc);
+        state.active_pane = Pane::Details;
+        state.handle_key(KeyCode::Char('/'));
+        assert!(state.message.contains("focused Offset Catalog Layout"));
+        state.active_pane = Pane::Saved;
+        for view in [SavedView::Targets, SavedView::Evidence] {
+            state.saved_view = view;
+            state.handle_key(KeyCode::Char('/'));
+            assert!(state.message.contains("focused Offset Catalog Layout"));
+            assert!(matches!(state.input_mode, InputMode::Normal));
+        }
+        assert_eq!(state.manifest, manifest);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn catalog_filter_allows_row_local_edits_and_blocks_hidden_context_actions() {
+        let mut state = catalog_fixture();
+        state.handle_key(KeyCode::Char('o'));
+        state.handle_key(KeyCode::Down);
+        state.handle_key(KeyCode::Enter);
+        assert!(state.catalog_sort_preview.is_some());
+        state.handle_key(KeyCode::Char('/'));
+        for character in "item_2".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        focus_layout_row(
+            &mut state,
+            |row| matches!(row, LayoutRow::Item { name, .. } if name == "ITEM_2"),
+        );
+        assert!(rendered(&mut state).contains("catalog identity: ITEM_2"));
+
+        state.handle_key(KeyCode::Char('x'));
+        assert!(state.manifest.layout.is_enabled("ITEM_2"));
+        state.handle_key(KeyCode::Char('e'));
+        for _ in 0.."ITEM_2".len() {
+            state.handle_key(KeyCode::Backspace);
+        }
+        for character in "EDITED_ITEM_2".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        assert_eq!(state.manifest.layout.output_name("ITEM_2"), "EDITED_ITEM_2");
+        state.handle_key(KeyCode::Char('m'));
+        for character in "界".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        assert_eq!(
+            state.group_containing_item("ITEM_2").unwrap().1,
+            "界界界界界界界界界界"
+        );
+
+        let after_allowed = state.manifest.clone();
+        for key in [
+            KeyCode::Char(' '),
+            KeyCode::Char('d'),
+            KeyCode::Char('n'),
+            KeyCode::Char('-'),
+            KeyCode::Char('+'),
+            KeyCode::Char('o'),
+            KeyCode::Char('O'),
+            KeyCode::Char('a'),
+            KeyCode::Char('r'),
+        ] {
+            state.handle_key(key);
+            assert_eq!(state.manifest, after_allowed);
+            assert!(matches!(state.input_mode, InputMode::Normal));
+        }
+        assert!(state.catalog_sort_preview.is_some());
+        assert!(state.message.contains("clear the Catalog filter"));
+
+        focus_layout_row(
+            &mut state,
+            |row| matches!(row, LayoutRow::Group { name, .. } if name == "界界界界界界界界界界"),
+        );
+        for key in [KeyCode::Enter, KeyCode::Char('e'), KeyCode::Char('d')] {
+            state.handle_key(key);
+            assert_eq!(state.manifest, after_allowed);
+            assert!(matches!(state.input_mode, InputMode::Normal));
+            assert!(state.message.contains("clear the Catalog filter"));
+        }
+    }
+
+    #[test]
+    fn sort_catalog_popup_previews_every_field_direction_and_scope_without_mutation() {
+        let mut state = catalog_fixture();
+        state.zoomed_pane = Some(Pane::Saved);
+        let persisted = state.manifest.clone();
+        state.handle_key(KeyCode::Char('o'));
+        let InputMode::CatalogSort(popup) = &state.input_mode else {
+            panic!("Sort Catalog popup should be open");
+        };
+        assert_eq!(popup.field_index, 0);
+        assert_eq!(popup.direction, CatalogSortDirection::Primary);
+        assert!(!popup.all_groups);
+        state.handle_key(KeyCode::Char('j'));
+        state.handle_key(KeyCode::Char('k'));
+        state.handle_key(KeyCode::Char('l'));
+        state.handle_key(KeyCode::Char('h'));
+        state.handle_key(KeyCode::Tab);
+        let InputMode::CatalogSort(popup) = &state.input_mode else {
+            panic!("Sort Catalog popup should remain open");
+        };
+        assert_eq!(popup.field_index, 0);
+        assert_eq!(popup.direction, CatalogSortDirection::Primary);
+        assert!(popup.all_groups);
+        state.handle_key(KeyCode::Esc);
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert!(state.catalog_sort_preview.is_none());
+
+        for field_index in 0..CatalogSortField::ALL.len() {
+            for secondary in [false, true] {
+                preview_catalog_sort(&mut state, field_index, secondary, false);
+                let preview = state.catalog_sort_preview.clone().unwrap();
+                assert_eq!(preview.field, CatalogSortField::ALL[field_index]);
+                assert_eq!(
+                    preview.direction,
+                    if secondary {
+                        CatalogSortDirection::Secondary
+                    } else {
+                        CatalogSortDirection::Primary
+                    }
+                );
+                let screen = rendered(&mut state);
+                assert!(screen.contains(preview.field.label()));
+                assert!(
+                    screen.contains(preview.field.direction_labels()[preview.direction.index()])
+                );
+                assert_eq!(state.manifest, persisted);
+                assert!(!state.dirty);
+                state.handle_key(KeyCode::Esc);
+                assert!(state.catalog_sort_preview.is_none());
+            }
+        }
+
+        preview_catalog_sort(&mut state, 2, false, false);
+        let natural = projected_group_items(&state, "Review");
+        assert!(
+            natural.iter().position(|name| name == "ITEM_2").unwrap()
+                < natural.iter().position(|name| name == "ITEM_10").unwrap()
+        );
+        state.handle_key(KeyCode::Esc);
+
+        let layout_order = projected_group_items(&state, "Review");
+        preview_catalog_sort(&mut state, 0, true, false);
+        assert_eq!(
+            projected_group_items(&state, "Review"),
+            layout_order.iter().rev().cloned().collect::<Vec<_>>()
+        );
+        state.handle_key(KeyCode::Esc);
+
+        let stable_order = projected_group_items(&state, "Review");
+        preview_catalog_sort(&mut state, 3, false, false);
+        let enabled_first = projected_group_items(&state, "Review");
+        assert_eq!(enabled_first.last().map(String::as_str), Some("ITEM_2"));
+        assert_eq!(
+            &enabled_first[..enabled_first.len() - 1],
+            stable_order
+                .iter()
+                .filter(|name| name.as_str() != "ITEM_2")
+                .cloned()
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        state.handle_key(KeyCode::Esc);
+        preview_catalog_sort(&mut state, 3, true, false);
+        assert_eq!(
+            projected_group_items(&state, "Review")
+                .first()
+                .map(String::as_str),
+            Some("ITEM_2")
+        );
+        state.handle_key(KeyCode::Esc);
+
+        preview_catalog_sort(&mut state, 4, false, false);
+        let const_first = projected_group_items(&state, "Review");
+        assert_eq!(
+            const_first.last().map(String::as_str),
+            Some(crate::selected_layout::DECRYPT_NAME_INDEX)
+        );
+        assert_eq!(
+            &const_first[..const_first.len() - 1],
+            stable_order
+                .iter()
+                .filter(|name| name.as_str() != crate::selected_layout::DECRYPT_NAME_INDEX)
+                .cloned()
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        state.handle_key(KeyCode::Esc);
+        preview_catalog_sort(&mut state, 4, true, false);
+        assert_eq!(
+            projected_group_items(&state, "Review")
+                .first()
+                .map(String::as_str),
+            Some(crate::selected_layout::DECRYPT_NAME_INDEX)
+        );
+        state.handle_key(KeyCode::Esc);
+
+        let mut emitted_tie = catalog_fixture();
+        emitted_tie
+            .manifest
+            .layout
+            .item_settings
+            .entry("ITEM_10".into())
+            .or_default()
+            .output_name = Some("SAME".into());
+        emitted_tie
+            .manifest
+            .layout
+            .item_settings
+            .entry("ITEM_2".into())
+            .or_default()
+            .output_name = Some("same".into());
+        preview_catalog_sort(&mut emitted_tie, 1, false, false);
+        let tie_order = projected_group_items(&emitted_tie, "Review");
+        assert!(
+            tie_order.iter().position(|name| name == "ITEM_2").unwrap()
+                < tie_order.iter().position(|name| name == "ITEM_10").unwrap()
+        );
+
+        for secondary in [false, true] {
+            preview_catalog_sort(&mut state, 5, secondary, false);
+            let projected = projected_group_items(&state, "Review");
+            let first_absent = projected
+                .iter()
+                .position(|name| state.layout_item_value(name).is_none())
+                .unwrap();
+            assert!(
+                projected[first_absent..]
+                    .iter()
+                    .all(|name| state.layout_item_value(name).is_none())
+            );
+            state.handle_key(KeyCode::Esc);
+        }
+
+        preview_catalog_sort(&mut state, 6, true, false);
+        assert_eq!(
+            projected_group_items(&state, "Review")
+                .first()
+                .map(String::as_str),
+            Some("INVALID_VALUE")
+        );
+        state.handle_key(KeyCode::Esc);
+        preview_catalog_sort(&mut state, 7, false, false);
+        assert_eq!(
+            projected_group_items(&state, "Review")
+                .first()
+                .map(String::as_str),
+            Some(crate::selected_layout::DECRYPT_NAME_INDEX)
+        );
+        state.handle_key(KeyCode::Esc);
+
+        let groups = state
+            .manifest
+            .layout
+            .groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect::<Vec<_>>();
+        preview_catalog_sort(&mut state, 2, false, true);
+        assert!(matches!(
+            state.catalog_sort_preview.as_ref().unwrap().scope,
+            CatalogSortScope::AllGroups
+        ));
+        assert_eq!(
+            state
+                .layout_rows()
+                .iter()
+                .filter_map(|row| match row {
+                    LayoutRow::Group { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            groups
+        );
+        assert_eq!(state.manifest, persisted);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn catalog_sort_application_is_confirmed_atomic_noop_aware_and_filter_safe() {
+        let mut state = catalog_fixture();
+        let original = state.manifest.clone();
+        state.handle_key(KeyCode::Char('O'));
+        assert!(state.message.contains("no Catalog sort preview"));
+        assert_eq!(state.manifest, original);
+        assert!(!state.dirty);
+
+        preview_catalog_sort(&mut state, 0, false, false);
+        state.handle_key(KeyCode::Char('O'));
+        assert!(state.catalog_sort_preview.is_none());
+        assert!(!state.dirty);
+        assert_eq!(state.manifest, original);
+
+        preview_catalog_sort(&mut state, 2, false, false);
+        let selected_before = state.layout_selection.clone();
+        let top_before = state.saved_top;
+        state.active_pane = Pane::Details;
+        state.handle_key(KeyCode::Char('O'));
+        assert_eq!(state.manifest, original);
+        assert!(state.catalog_sort_preview.is_some());
+        assert!(state.message.contains("focused Offset Catalog Layout"));
+        state.active_pane = Pane::Saved;
+        state.handle_key(KeyCode::Char('O'));
+        assert!(state.catalog_sort_preview.is_none());
+        assert!(state.dirty);
+        assert_eq!(state.layout_selection, selected_before);
+        assert_eq!(state.saved_top, top_before);
+        let current_applied = state.manifest.clone();
+        assert_ne!(
+            current_applied
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == "Review")
+                .unwrap()
+                .items,
+            original
+                .layout
+                .groups
+                .iter()
+                .find(|group| group.name == "Review")
+                .unwrap()
+                .items
+        );
+        for group in original
+            .layout
+            .groups
+            .iter()
+            .filter(|group| group.name != "Review")
+        {
+            assert_eq!(
+                current_applied
+                    .layout
+                    .groups
+                    .iter()
+                    .find(|candidate| candidate.name == group.name)
+                    .unwrap()
+                    .items,
+                group.items
+            );
+        }
+        let mut normalized_current = current_applied.clone();
+        normalized_current
+            .layout
+            .groups
+            .iter_mut()
+            .find(|group| group.name == "Review")
+            .unwrap()
+            .items = original
+            .layout
+            .groups
+            .iter()
+            .find(|group| group.name == "Review")
+            .unwrap()
+            .items
+            .clone();
+        assert_eq!(normalized_current, original);
+
+        state.dirty = false;
+        preview_catalog_sort(&mut state, 0, true, true);
+        state.handle_key(KeyCode::Char('O'));
+        let confirmation = rendered(&mut state);
+        assert!(confirmation.contains("Apply Catalog sort to all groups?"));
+        assert!(confirmation.contains("Affected Layout Groups"));
+        let InputMode::ConfirmCatalogSort(confirmation_state) = &state.input_mode else {
+            panic!("all-groups application should require confirmation");
+        };
+        assert!(confirmation_state.affected_groups > 0);
+        assert!(confirmation_state.affected_rows > 0);
+        assert!(confirmation.contains(&format!(
+            "Affected Layout Groups: {}",
+            confirmation_state.affected_groups
+        )));
+        assert!(confirmation.contains(&format!(
+            "Affected item rows: {}",
+            confirmation_state.affected_rows
+        )));
+        let before_cancel = state.manifest.clone();
+        state.handle_key(KeyCode::Esc);
+        assert_eq!(state.manifest, before_cancel);
+        assert!(state.catalog_sort_preview.is_some());
+        assert!(!state.dirty);
+
+        state.handle_key(KeyCode::Char('O'));
+        state.handle_key(KeyCode::Enter);
+        assert!(state.catalog_sort_preview.is_none());
+        assert!(state.dirty);
+        let groups_after = state
+            .manifest
+            .layout
+            .groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            groups_after,
+            original
+                .layout
+                .groups
+                .iter()
+                .map(|group| group.name.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            groups_after.last().map(String::as_str),
+            Some(UNASSIGNED_GROUP)
+        );
+
+        state.dirty = false;
+        preview_catalog_sort(&mut state, 1, false, false);
+        state.handle_key(KeyCode::Char('/'));
+        for character in "item".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        let filtered = state.manifest.clone();
+        state.handle_key(KeyCode::Char('O'));
+        assert_eq!(state.manifest, filtered);
+        assert!(state.catalog_sort_preview.is_some());
+        assert!(!state.dirty);
+        assert!(state.message.contains("clear the Catalog filter"));
+        state.handle_key(KeyCode::Esc);
+        state.handle_key(KeyCode::Esc);
+
+        preview_catalog_sort(&mut state, 0, true, false);
+        state.manifest.layout.item_settings.insert(
+            "UNKNOWN_SETTING".into(),
+            crate::selected_layout::SelectedOffsetItemSettings::default(),
+        );
+        let invalid = state.manifest.clone();
+        let invalid_selection = state.layout_selection.clone();
+        let invalid_top = state.saved_top;
+        state.dirty = false;
+        state.handle_key(KeyCode::Char('O'));
+        assert_eq!(state.manifest, invalid);
+        assert_eq!(state.layout_selection, invalid_selection);
+        assert_eq!(state.saved_top, invalid_top);
+        assert!(!state.dirty);
+        assert!(state.catalog_sort_preview.is_some());
+        assert!(
+            state.message.contains("UNKNOWN_SETTING")
+                || state
+                    .message
+                    .contains("validate complete sorted Offset Manifest candidate")
+        );
+    }
+
+    #[test]
+    fn applied_sort_saves_order_but_never_serializes_transient_catalog_state() {
+        let mut state = catalog_fixture();
+        let root = std::env::temp_dir().join(format!(
+            "dumper-responsive-catalog-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        state.manifest_path = root.join("manifest.yaml");
+        state.output_path = root.join("offsets.rs");
+        preview_catalog_sort(&mut state, 2, false, false);
+        state.handle_key(KeyCode::Char('O'));
+        let applied = state.manifest.layout.clone();
+        state.collapsed_layout_groups.insert("Review".into());
+        state.zoomed_pane = Some(Pane::Saved);
+        state.saved_horizontal_scroll = 12;
+        state.handle_key(KeyCode::Char('/'));
+        for character in "item".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Char('s'));
+        drive_save_progress(&mut state);
+
+        let loaded = crate::offset_generator::load_manifest(&state.manifest_path).unwrap();
+        assert_eq!(loaded.layout, applied);
+        let restored = TuiState::new(
+            fixture(),
+            loaded,
+            state.manifest_path.clone(),
+            state.output_path.clone(),
+        );
+        assert!(restored.catalog_filter.is_empty());
+        assert!(restored.catalog_sort_preview.is_none());
+        assert!(restored.collapsed_layout_groups.is_empty());
+        assert!(restored.zoomed_pane.is_none());
+        assert_eq!(restored.saved_horizontal_scroll, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn escape_unwinds_editor_filter_preview_and_zoom_before_quit() {
+        let mut state = catalog_fixture();
+        state.active_pane = Pane::Saved;
+        state.handle_key(KeyCode::Char('z'));
+        preview_catalog_sort(&mut state, 1, false, false);
+        state.handle_key(KeyCode::Char('/'));
+        for character in "item".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Char('/'));
+        assert!(matches!(state.input_mode, InputMode::CatalogFilter(_)));
+
+        state.handle_key(KeyCode::Esc);
+        assert!(matches!(state.input_mode, InputMode::Normal));
+        assert!(state.catalog_filter_active());
+        assert!(state.catalog_sort_preview.is_some());
+        assert_eq!(state.zoomed_pane, Some(Pane::Saved));
+
+        state.handle_key(KeyCode::Esc);
+        assert!(!state.catalog_filter_active());
+        assert!(state.catalog_sort_preview.is_some());
+        assert_eq!(state.zoomed_pane, Some(Pane::Saved));
+
+        state.handle_key(KeyCode::Esc);
+        assert!(state.catalog_sort_preview.is_none());
+        assert_eq!(state.zoomed_pane, Some(Pane::Saved));
+
+        state.handle_key(KeyCode::Esc);
+        assert_eq!(state.zoomed_pane, None);
+        assert!(!state.should_quit);
+
+        state.handle_key(KeyCode::Esc);
+        assert!(state.should_quit);
     }
 }

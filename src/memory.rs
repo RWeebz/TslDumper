@@ -5,6 +5,7 @@ use crate::driver::{
 use anyhow::Context;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 pub const DEFAULT_WALK_BATCH_SLOTS: usize = 4_096;
 pub const MAX_READ_WORKERS: usize = 64;
@@ -12,6 +13,7 @@ pub const MAX_COMPUTE_WORKERS: usize = 256;
 pub const MAX_WALK_BATCH_SLOTS: usize = 65_536;
 pub const DRIVER_MAX_IN_FLIGHT_READS: usize = 1;
 const REGISTRY_MAPPING_CHANGE_RETRIES: usize = 1;
+static CONFIGURED_COMPUTE_WORKERS: OnceLock<usize> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryReadOutcome {
@@ -202,11 +204,50 @@ pub fn configure_compute_workers(workers: usize) -> anyhow::Result<()> {
     if !(1..=MAX_COMPUTE_WORKERS).contains(&workers) {
         anyhow::bail!("compute workers must be in 1..={MAX_COMPUTE_WORKERS}");
     }
-    rayon::ThreadPoolBuilder::new()
+
+    if let Some(configured) = CONFIGURED_COMPUTE_WORKERS.get().copied() {
+        return require_matching_compute_worker_count(configured, workers);
+    }
+
+    let configured = match rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .thread_name(|index| format!("dumper-compute-{index}"))
         .build_global()
-        .context("configure bounded global compute worker pool")
+    {
+        Ok(()) => workers,
+        Err(error) => {
+            let active = rayon::current_num_threads();
+            if active != workers {
+                return Err(error).with_context(|| {
+                    format!(
+                        "configure bounded global compute worker pool with {workers} workers; the existing pool has {active} workers"
+                    )
+                });
+            }
+            active
+        }
+    };
+
+    if CONFIGURED_COMPUTE_WORKERS.set(configured).is_err() {
+        let configured = CONFIGURED_COMPUTE_WORKERS
+            .get()
+            .copied()
+            .expect("compute worker count was set by a concurrent initializer");
+        require_matching_compute_worker_count(configured, workers)?;
+    }
+    Ok(())
+}
+
+fn require_matching_compute_worker_count(
+    configured: usize,
+    requested: usize,
+) -> anyhow::Result<()> {
+    if configured != requested {
+        anyhow::bail!(
+            "global compute worker pool is already configured with {configured} workers; cannot reconfigure it with {requested} workers"
+        );
+    }
+    Ok(())
 }
 
 fn batch_ranges(requests: &[(u64, usize)]) -> anyhow::Result<Vec<std::ops::Range<usize>>> {
@@ -978,6 +1019,36 @@ pub fn unreal_window_pid() -> anyhow::Result<u32> {
     unreal_window_pid_with(&SystemUnrealWindowLookup)
 }
 
+/// Stable identity for one Windows process lifetime. PID equality alone cannot
+/// distinguish a still-running SDK capture target from PID reuse after exit.
+pub fn process_creation_identity(pid: u32) -> anyhow::Result<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        anyhow::bail!("process creation identity requires a nonzero PID");
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .with_context(|| format!("OpenProcess({pid}) for process creation identity"))?;
+    let result = (|| {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
+            .with_context(|| format!("GetProcessTimes({pid})"))?;
+        let identity = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        if identity == 0 {
+            anyhow::bail!("process {pid} reported an empty creation identity");
+        }
+        Ok(identity)
+    })();
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+    result
+}
+
 trait UnrealWindowLookup {
     fn lookup(&self) -> anyhow::Result<Option<(u32, u32)>>;
 }
@@ -1227,6 +1298,24 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+
+    #[test]
+    fn compute_worker_pool_configuration_survives_a_complete_recapture() {
+        let workers = MemoryTuning::default().compute_workers;
+        configure_compute_workers(workers).expect("initial SDK capture configures compute workers");
+        configure_compute_workers(workers)
+            .expect("a complete SDK recapture must reuse the configured compute workers");
+
+        let different_workers = if workers == 1 { 2 } else { 1 };
+        let error = configure_compute_workers(different_workers)
+            .expect_err("a recapture must not silently change the process-global worker count");
+        assert!(
+            error
+                .to_string()
+                .contains("global compute worker pool is already configured"),
+            "{error:#}"
+        );
+    }
 
     struct FakeWindowLookup(Option<(u32, u32)>);
 
