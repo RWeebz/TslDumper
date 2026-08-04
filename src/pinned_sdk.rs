@@ -2662,6 +2662,7 @@ raw_name = "Owner"
             .reflection
             .push(crate::offset_generator::ReflectionSelection {
                 name: "OWNER_COUNT".into(),
+                bool_mask: None,
                 selector: crate::offset_generator::ReflectionSelector::ExactPath {
                     path: vec![crate::sdk_snapshot::SdkSelector {
                         package: "Game".into(),

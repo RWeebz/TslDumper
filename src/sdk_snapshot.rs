@@ -362,6 +362,12 @@ pub enum RuntimeOffsetId {
     ComponentVelocity,
     BoneArray,
     TrajectoryGravityZ,
+    WeaponPrivateField,
+    ActiveScopeSide,
+    TimeSeconds,
+    ProjectileExplodeState,
+    MortarRotation,
+    MortarEntity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

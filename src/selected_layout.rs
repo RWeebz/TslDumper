@@ -720,6 +720,7 @@ const GENERATED_SUPPORT_VALUE_NAMES: &[&str] = &[
     "GNAMES_ENTRY_POINTER_DECODINGS",
     "GNAMES_ROOT_OPERATIONS",
     "NativeOffset",
+    "PropertyBoolMask",
     "PropertyOffset",
 ];
 

@@ -1154,6 +1154,7 @@ impl TuiState {
         let mut candidate = self.manifest.clone();
         candidate.reflection.push(ReflectionSelection {
             name: alias.clone(),
+            bool_mask: None,
             selector: ReflectionSelector::ExactPath { path },
         });
         candidate.reconcile_layout()?;
@@ -1180,6 +1181,10 @@ impl TuiState {
             .name
             .clone();
         self.manifest.layout.rename_item(&old, &alias)?;
+        let old_mask = format!("{old}_MASK");
+        if self.manifest.reflection[index].bool_mask.as_deref() == Some(old_mask.as_str()) {
+            self.manifest.reflection[index].bool_mask = Some(format!("{alias}_MASK"));
+        }
         self.manifest.reflection[index].name = alias.clone();
         if self.layout_selection == Some(LayoutSelectionAnchor::Item(old)) {
             self.layout_selection = Some(LayoutSelectionAnchor::Item(alias));
@@ -6120,6 +6125,7 @@ mod tests {
 
         state.manifest.reflection.push(ReflectionSelection {
             name: "LIVE_WORLD".into(),
+            bool_mask: None,
             selector: ReflectionSelector::SemanticAlias {
                 selector: crate::offset_generator::SemanticAliasSelector {
                     owner: AggregateIdentity {

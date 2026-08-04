@@ -1277,6 +1277,12 @@ fn runtime_discovery_label(id: RuntimeOffsetId) -> &'static str {
         RuntimeOffsetId::ComponentVelocity => "ComponentVelocity",
         RuntimeOffsetId::BoneArray => "BoneArray",
         RuntimeOffsetId::TrajectoryGravityZ => "TrajectoryGravityZ",
+        RuntimeOffsetId::WeaponPrivateField => "Weapon private field",
+        RuntimeOffsetId::ActiveScopeSide => "Active scope side",
+        RuntimeOffsetId::TimeSeconds => "World time seconds",
+        RuntimeOffsetId::ProjectileExplodeState => "Projectile explode state",
+        RuntimeOffsetId::MortarRotation => "Mortar rotation",
+        RuntimeOffsetId::MortarEntity => "Mortar entity",
     }
 }
 
@@ -1720,7 +1726,14 @@ fn bind_runtime_dependencies(snapshot: &mut crate::sdk_snapshot::SdkSnapshot) {
             RuntimeOffsetId::ComponentToWorld
             | RuntimeOffsetId::RootComponentTranslation
             | RuntimeOffsetId::ComponentVelocity => Vec::new(),
-            RuntimeOffsetId::BoneArray | RuntimeOffsetId::TrajectoryGravityZ => Vec::new(),
+            RuntimeOffsetId::BoneArray
+            | RuntimeOffsetId::TrajectoryGravityZ
+            | RuntimeOffsetId::WeaponPrivateField
+            | RuntimeOffsetId::ActiveScopeSide
+            | RuntimeOffsetId::TimeSeconds
+            | RuntimeOffsetId::ProjectileExplodeState
+            | RuntimeOffsetId::MortarRotation
+            | RuntimeOffsetId::MortarEntity => Vec::new(),
         };
         for reference in required {
             if record

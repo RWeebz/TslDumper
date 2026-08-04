@@ -228,7 +228,14 @@ impl CaptureRequest {
                 .runtime_discovery
                 .includes(RuntimeDiscoveryTargetId::ComponentTransform),
             RuntimeOffsetId::ComponentVelocity => false,
-            RuntimeOffsetId::BoneArray | RuntimeOffsetId::TrajectoryGravityZ => false,
+            RuntimeOffsetId::BoneArray
+            | RuntimeOffsetId::TrajectoryGravityZ
+            | RuntimeOffsetId::WeaponPrivateField
+            | RuntimeOffsetId::ActiveScopeSide
+            | RuntimeOffsetId::TimeSeconds
+            | RuntimeOffsetId::ProjectileExplodeState
+            | RuntimeOffsetId::MortarRotation
+            | RuntimeOffsetId::MortarEntity => false,
         };
         requested_target
             || self

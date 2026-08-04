@@ -1,4 +1,4 @@
-//! Strict schema-11 YAML selection manifests and selected-offset generation.
+//! Strict schema-12 YAML selection manifests and selected-offset generation.
 //!
 //! The YAML representation is canonical and intentionally has no TOML or
 //! legacy-schema compatibility path.
@@ -19,10 +19,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTION_SCHEMA_VERSION: u32 = 11;
+pub const SELECTION_SCHEMA_VERSION: u32 = 12;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
-pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 2;
+pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 4;
+
+const UOBJECT_LAYOUT_PROJECTION_ITEMS: &[&str] = &[
+    "OBJECT_ID",
+    "OBJECT_OUTER",
+    "OBJECT_CLASS",
+    "OBJECT_NAME_NUMBER",
+];
 
 const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
     "XENUINE_DECRYPT",
@@ -120,14 +127,8 @@ impl SelectionManifest {
         if request.compatibility.local_player_alias {
             output.insert("LOCAL_PLAYER".into());
         }
-        if self
-            .external_consumer_coverage
-            .as_ref()
-            .is_some_and(ExternalConsumerCoverageContract::requires_object_id)
-        {
-            output.insert("OBJECT_ID".into());
-        }
         if let Some(coverage) = &self.external_consumer_coverage {
+            output.extend(coverage.uobject_layout_projection_items());
             output.extend(external_coverage_placeholder_items(coverage));
         }
         Ok(output)
@@ -170,7 +171,7 @@ impl ExternalConsumerCoverageContract {
     /// The reviewed semantic inventory from the external `address.rs` audit.
     /// It intentionally contains no numeric value, address, RVA, pointer
     /// recipe, or previous capture result.
-    pub fn external_address_table_v2() -> Self {
+    pub fn external_address_table_v4() -> Self {
         use ExternalConsumerAuthorityClass as Authority;
         use ExternalConsumerCompatibility as Compatibility;
         use ExternalConsumerCoverageMapping as Mapping;
@@ -181,8 +182,19 @@ impl ExternalConsumerCoverageContract {
                 mapping: Mapping::CanonicalItem {
                     item: item.into(),
                     authority,
+                    bool_mask: None,
                 },
             };
+        let canonical_bool = |external_name: &str, item: &str, bool_mask: &str, authority| {
+            ExternalConsumerCoverageEntry {
+                external_name: external_name.into(),
+                mapping: Mapping::CanonicalItem {
+                    item: item.into(),
+                    authority,
+                    bool_mask: Some(bool_mask.into()),
+                },
+            }
+        };
         let compatibility = |external_name: &str, mapping| ExternalConsumerCoverageEntry {
             external_name: external_name.into(),
             mapping: Mapping::Compatibility { mapping },
@@ -202,6 +214,18 @@ impl ExternalConsumerCoverageContract {
                 compatibility("GNAMES", Compatibility::GNamesRootAndInnerCheckpoint),
                 compatibility("GNAMES_PTR_READ", Compatibility::GNamesRootOperations),
                 canonical("CHUNK_SIZE", "CHUNK_SIZE", Authority::Core),
+                canonical(
+                    "GOBJECTS_ARRAY_STORAGE",
+                    "GOBJECTS_ARRAY_STORAGE",
+                    Authority::CoreSupporting,
+                ),
+                canonical(
+                    "GOBJECTS_COUNT_STORAGE",
+                    "GOBJECTS_COUNT_STORAGE",
+                    Authority::CoreSupporting,
+                ),
+                compatibility("GOBJECTS_ARRAY_KEY", Compatibility::GObjectsArrayPointer),
+                compatibility("GOBJECT_ITEM_STRIDE", Compatibility::GObjectsItemLayout),
                 canonical(
                     "CURRENT_LEVEL",
                     "CURRENT_LEVEL",
@@ -300,10 +324,40 @@ impl ExternalConsumerCoverageContract {
                     "TRAJECTORY_GRAVITY_Z",
                     Authority::GObjectsReflection,
                 ),
+                canonical(
+                    "WEAPON_TRAJECTORY_OVERRIDE",
+                    "WEAPON_TRAJECTORY_OVERRIDE",
+                    Authority::GObjectsReflection,
+                ),
+                unresolved(
+                    "WEAPON_PRIVATE_FIELD_284",
+                    RuntimeOffsetId::WeaponPrivateField,
+                ),
                 compatibility(
                     "MESH_3P",
                     Compatibility::CanonicalItem {
                         item: "MESH_3P_WEAPON".into(),
+                    },
+                ),
+                canonical(
+                    "WEAPON_ATTACHMENT_SLOT_RECORDS",
+                    "WEAPON_ATTACHMENT_SLOT_RECORDS",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "WEAPON_ATTACHMENT_ASSET_DATA",
+                    "WEAPON_ATTACHMENT_ASSET_DATA",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "WEAPON_ATTACHED_ITEM_INDICES",
+                    "WEAPON_ATTACHED_ITEM_INDICES",
+                    Authority::GObjectsReflection,
+                ),
+                compatibility(
+                    "WEAPON_ATTACHED_ITEMS",
+                    Compatibility::CanonicalItem {
+                        item: "ATTACHED_ITEMS".into(),
                     },
                 ),
                 canonical(
@@ -314,6 +368,27 @@ impl ExternalConsumerCoverageContract {
                 canonical(
                     "SCOPING_ATTACH_POINT",
                     "SCOPING_ATTACH_POINT",
+                    Authority::GObjectsReflection,
+                ),
+                unresolved("ACTIVE_SCOPE_SIDE", RuntimeOffsetId::ActiveScopeSide),
+                canonical(
+                    "ZEROING_STATE_ARRAY",
+                    "ZEROING_STATE_ARRAY",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "DEFAULT_ZEROING_DISTANCES",
+                    "DEFAULT_ZEROING_DISTANCES",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "ATTACHMENT_OBJECTS_BOUNDED",
+                    "ATTACHMENT_OBJECTS_BOUNDED",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "DISPROVED_PARTICLE_FIELD",
+                    "DISPROVED_PARTICLE_FIELD",
                     Authority::GObjectsReflection,
                 ),
                 canonical(
@@ -332,6 +407,16 @@ impl ExternalConsumerCoverageContract {
                     Authority::GObjectsReflection,
                 ),
                 canonical("KEYS", "KEYS", Authority::GObjectsReflection),
+                canonical(
+                    "BALLISTIC_DRAG_SCALE",
+                    "BALLISTIC_DRAG_SCALE",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "BALLISTIC_DROP_SCALE",
+                    "BALLISTIC_DROP_SCALE",
+                    Authority::GObjectsReflection,
+                ),
                 canonical(
                     "ANIM_SCRIPT_INSTANCE",
                     "ANIM_SCRIPT_INSTANCE",
@@ -354,18 +439,49 @@ impl ExternalConsumerCoverageContract {
                 ),
                 canonical("SEAT_INDEX", "SEAT_INDEX", Authority::GObjectsReflection),
                 canonical("OBJECT_ID", "OBJECT_ID", Authority::CoreSupporting),
+                canonical("OBJECT_OUTER", "OBJECT_OUTER", Authority::CoreSupporting),
+                canonical("OBJECT_CLASS", "OBJECT_CLASS", Authority::CoreSupporting),
+                canonical(
+                    "OBJECT_NAME_NUMBER",
+                    "OBJECT_NAME_NUMBER",
+                    Authority::CoreSupporting,
+                ),
+                unresolved("TIME_SECONDS", RuntimeOffsetId::TimeSeconds),
+                canonical(
+                    "TIME_TILL_EXPLOSION",
+                    "TIME_TILL_EXPLOSION",
+                    Authority::GObjectsReflection,
+                ),
+                unresolved("EXPLODE_STATE", RuntimeOffsetId::ProjectileExplodeState),
+                canonical(
+                    "TRAINING_MAP_GRID",
+                    "TRAINING_MAP_GRID",
+                    Authority::GObjectsReflection,
+                ),
+                canonical_bool(
+                    "RECENTLY_RENDERED",
+                    "RECENTLY_RENDERED",
+                    "RECENTLY_RENDERED_MASK",
+                    Authority::GObjectsReflection,
+                ),
+                unresolved("MORTAR_ROTATION", RuntimeOffsetId::MortarRotation),
+                unresolved("MORTAR_ENTITY", RuntimeOffsetId::MortarEntity),
             ],
         }
     }
 
-    pub fn requires_object_id(&self) -> bool {
-        self.entries.iter().any(|entry| {
-            matches!(
-                &entry.mapping,
+    pub fn uobject_layout_projection_items(&self) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.mapping {
                 ExternalConsumerCoverageMapping::CanonicalItem { item, .. }
-                    if item == "OBJECT_ID"
-            )
-        })
+                    if UOBJECT_LAYOUT_PROJECTION_ITEMS.contains(&item.as_str()) =>
+                {
+                    Some(item.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -382,6 +498,8 @@ pub enum ExternalConsumerCoverageMapping {
     CanonicalItem {
         item: String,
         authority: ExternalConsumerAuthorityClass,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bool_mask: Option<String>,
     },
     Compatibility {
         mapping: ExternalConsumerCompatibility,
@@ -412,6 +530,8 @@ pub enum ExternalConsumerAuthorityClass {
 pub enum ExternalConsumerCompatibility {
     GNamesRootAndInnerCheckpoint,
     GNamesRootOperations,
+    GObjectsArrayPointer,
+    GObjectsItemLayout,
     LocalPlayersArray,
     ActorListSplit,
     CanonicalItem { item: String },
@@ -427,6 +547,8 @@ pub enum ExternalConsumerMissingAuthority {
 #[serde(deny_unknown_fields)]
 pub struct ReflectionSelection {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bool_mask: Option<String>,
     pub selector: ReflectionSelector,
 }
 
@@ -730,7 +852,7 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
             SELECTION_SCHEMA_VERSION,
         );
     }
-    let mut names = BTreeMap::<&str, usize>::new();
+    let mut names = BTreeMap::<String, String>::new();
     for (index, entry) in manifest.reflection.iter().enumerate() {
         validate_alias(&entry.name)
             .with_context(|| format!("invalid alias for reflection entry {}", index + 1))?;
@@ -740,13 +862,46 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
                 entry.name
             );
         }
-        if let Some(previous) = names.insert(&entry.name, index + 1) {
+        if let Some(previous) = names.insert(
+            entry.name.clone(),
+            format!("reflection entry {}", index + 1),
+        ) {
             anyhow::bail!(
-                "duplicate reflection alias '{}' in entries {} and {}",
+                "duplicate selected output '{}' in {} and reflection entry {}",
                 entry.name,
                 previous,
                 index + 1
             );
+        }
+        if let Some(bool_mask) = &entry.bool_mask {
+            validate_alias(bool_mask).with_context(|| {
+                format!("invalid bool-mask alias for reflection entry {}", index + 1)
+            })?;
+            let expected = format!("{}_MASK", entry.name);
+            if bool_mask != &expected {
+                anyhow::bail!(
+                    "reflection bool-mask alias '{}' must be named '{}'",
+                    bool_mask,
+                    expected
+                );
+            }
+            if RESERVED_AUTOMATIC_ALIASES.contains(&bool_mask.as_str()) {
+                anyhow::bail!(
+                    "reflection bool-mask alias '{}' is reserved for automatic semantic discovery",
+                    bool_mask
+                );
+            }
+            if let Some(previous) = names.insert(
+                bool_mask.clone(),
+                format!("bool mask for reflection entry {}", index + 1),
+            ) {
+                anyhow::bail!(
+                    "duplicate selected output '{}' in {} and bool mask for reflection entry {}",
+                    bool_mask,
+                    previous,
+                    index + 1
+                );
+            }
         }
         match &entry.selector {
             ReflectionSelector::ExactPath { path } => validate_exact_path(&entry.name, path)?,
@@ -768,6 +923,30 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
             if !planned.contains(&item) {
                 anyhow::bail!(
                     "External Consumer Coverage requires canonical item {item}, but publication intent does not plan it"
+                );
+            }
+        }
+        for entry in &coverage.entries {
+            let ExternalConsumerCoverageMapping::CanonicalItem {
+                item,
+                bool_mask: Some(required_mask),
+                ..
+            } = &entry.mapping
+            else {
+                continue;
+            };
+            let selection = manifest
+                .reflection
+                .iter()
+                .find(|selection| selection.name == *item)
+                .with_context(|| {
+                    format!(
+                        "External Consumer Coverage requires bool mask {required_mask} for missing reflection selection {item}"
+                    )
+                })?;
+            if selection.bool_mask.as_ref() != Some(required_mask) {
+                anyhow::bail!(
+                    "External Consumer Coverage requires {item} to publish bool mask {required_mask}"
                 );
             }
         }
@@ -816,7 +995,7 @@ pub fn validate_external_consumer_coverage(
             EXTERNAL_CONSUMER_COVERAGE_VERSION
         );
     }
-    let expected = ExternalConsumerCoverageContract::external_address_table_v2()
+    let expected = ExternalConsumerCoverageContract::external_address_table_v4()
         .entries
         .into_iter()
         .map(|entry| (entry.external_name, entry.mapping))
@@ -825,6 +1004,18 @@ pub fn validate_external_consumer_coverage(
     for entry in &coverage.entries {
         validate_alias(&entry.external_name)
             .with_context(|| format!("invalid external consumer symbol {}", entry.external_name))?;
+        if let ExternalConsumerCoverageMapping::CanonicalItem {
+            bool_mask: Some(bool_mask),
+            ..
+        } = &entry.mapping
+        {
+            validate_alias(bool_mask).with_context(|| {
+                format!(
+                    "invalid external consumer bool-mask symbol for {}",
+                    entry.external_name
+                )
+            })?;
+        }
         if actual
             .insert(entry.external_name.clone(), entry.mapping.clone())
             .is_some()
@@ -882,6 +1073,10 @@ pub fn external_coverage_required_items(
                 }
                 ExternalConsumerCompatibility::GNamesRootOperations => {
                     items.insert("GNAMES".into());
+                }
+                ExternalConsumerCompatibility::GObjectsArrayPointer
+                | ExternalConsumerCompatibility::GObjectsItemLayout => {
+                    items.insert("GOBJECTS".into());
                 }
                 ExternalConsumerCompatibility::LocalPlayersArray => {
                     items.extend(["LOCAL_PLAYERS".into(), "PLAYER_CONTROLLER_RECIPE".into()]);
@@ -2020,6 +2215,7 @@ mod tests {
     fn selection(name: &str, path: Vec<SdkSelector>) -> ReflectionSelection {
         ReflectionSelection {
             name: name.into(),
+            bool_mask: None,
             selector: ReflectionSelector::ExactPath { path },
         }
     }
@@ -2051,7 +2247,7 @@ mod tests {
 
     #[test]
     fn semantic_manifest_rejects_every_legacy_numeric_authority_shape() {
-        assert_eq!(SELECTION_SCHEMA_VERSION, 11);
+        assert_eq!(SELECTION_SCHEMA_VERSION, 12);
         let current = serialize_manifest(&SelectionManifest::default()).unwrap();
         for legacy in [
             "verified_offsets:\n  - name: MANUAL\n    value: 16",
@@ -2157,9 +2353,9 @@ mod tests {
     }
 
     #[test]
-    fn external_consumer_coverage_is_a_complete_typed_forty_four_symbol_contract() {
-        let contract = ExternalConsumerCoverageContract::external_address_table_v2();
-        assert_eq!(contract.entries.len(), 44);
+    fn external_consumer_coverage_is_a_complete_typed_seventy_one_symbol_contract() {
+        let contract = ExternalConsumerCoverageContract::external_address_table_v4();
+        assert_eq!(contract.entries.len(), 71);
         validate_external_consumer_coverage(&contract).unwrap();
         assert_eq!(
             contract
@@ -2170,7 +2366,7 @@ mod tests {
                     ExternalConsumerCoverageMapping::Unresolved { .. }
                 ))
                 .count(),
-            2
+            8
         );
         assert_eq!(
             contract
@@ -2193,6 +2389,7 @@ mod tests {
             ExternalConsumerCoverageMapping::CanonicalItem {
                 item,
                 authority: ExternalConsumerAuthorityClass::GObjectsReflection,
+                ..
             } if item == "TRAJECTORY_GRAVITY_Z"
         ));
 
@@ -2218,6 +2415,7 @@ mod tests {
         changed.entries[0].mapping = ExternalConsumerCoverageMapping::CanonicalItem {
             item: "UWORLD".into(),
             authority: ExternalConsumerAuthorityClass::Core,
+            bool_mask: None,
         };
         assert!(
             validate_external_consumer_coverage(&changed)
@@ -2394,6 +2592,7 @@ mod tests {
     fn semantic_alias_framework_is_typed_and_fails_closed_without_runtime_validator() {
         let entry = ReflectionSelection {
             name: "VELOCITY_ALIAS".into(),
+            bool_mask: None,
             selector: ReflectionSelector::SemanticAlias {
                 selector: SemanticAliasSelector {
                     owner: AggregateIdentity {

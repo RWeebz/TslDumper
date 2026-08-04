@@ -15,19 +15,20 @@ use crate::offset_generator::{
     validate_manifest_for_generation,
 };
 use crate::runtime_publication::{
-    AuthorityEvidence, AuthorityKind, GNamesRootRecipe, GObjectsRegistryRecipe, HexU32, HexU64,
-    OFFSETS_PROVENANCE_SCHEMA_VERSION, OffsetsProvenance, PointerDecoding, Published,
+    AuthorityEvidence, AuthorityKind, GNamesRootRecipe, GObjectsRegistryRecipe, HexU8, HexU32,
+    HexU64, OFFSETS_PROVENANCE_SCHEMA_VERSION, OffsetsProvenance, PointerDecoding, Published,
     PublishedBuildIdentity, RootOperation,
 };
 use crate::runtime_selection::{
     RuntimeDiscoveryRequest, RuntimeDiscoveryTargetId, RuntimeTargetBlocker,
 };
 use crate::sdk_snapshot::{
-    BoundaryKind, BuildIdentity, CaptureId, CoordinateKind, DiscoveryStatus,
-    ReviewedBuildPinnedAuthority, RuntimeArrayOwner, RuntimeDiscoveryValue, RuntimeOffsetId,
-    RuntimePathLocation, RuntimePathRecipe, RuntimePathRole, RuntimePointerRecipe,
-    RuntimeRefreshId, RuntimeTargetRecipe, RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance,
-    SdkSelector, SdkSnapshot, SemanticAnchor, ValidationEvidence,
+    BootstrapDiscoveryId, BootstrapDiscoveryRecord, BoundaryKind, BuildIdentity, CaptureId,
+    CoordinateKind, DiscoveryStatus, ReviewedBuildPinnedAuthority, RuntimeArrayOwner,
+    RuntimeDiscoveryValue, RuntimeOffsetId, RuntimePathLocation, RuntimePathRecipe,
+    RuntimePathRole, RuntimePointerRecipe, RuntimeRefreshId, RuntimeTargetRecipe,
+    RuntimeTransitionKind, SdkAuthorityModel, SdkProvenance, SdkSelector, SdkSnapshot,
+    SemanticAnchor, UObjectLayoutEvidence, UObjectLayoutValue, ValidationEvidence,
 };
 use crate::selected_layout::{
     CORE_ITEMS, DECRYPT_NAME_INDEX, DECRYPT_NAME_NUMBER, SelectedOffsetLayout,
@@ -38,8 +39,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 14;
-pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 6;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 16;
+pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,6 +125,8 @@ pub enum SelectedCatalogItem {
         value: HexU64,
         coordinate: CoordinateKind,
         offset_kind: SelectedOffsetKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bool_mask: Option<PublishedPropertyBoolMask>,
         authority: SelectedAliasAuthority,
     },
     Recipe {
@@ -149,6 +152,13 @@ pub enum SelectedOffsetKind {
     NativeOffset,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedPropertyBoolMask {
+    pub name: String,
+    pub value: HexU8,
+}
+
 impl SelectedCatalogItem {
     fn name(&self) -> &str {
         match self {
@@ -163,10 +173,58 @@ impl SelectedCatalogItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SelectedProjectionSource {
-    UObjectNameIndex {
-        decoder: String,
-        role: FNameDecoderRole,
+    UObjectLayout {
+        member: UObjectLayoutMember,
+        evidence: Box<UObjectLayoutEvidence>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UObjectLayoutMember {
+    NameIndex,
+    Outer,
+    Class,
+    NameNumber,
+}
+
+impl UObjectLayoutMember {
+    fn from_output_name(name: &str) -> Option<Self> {
+        match name {
+            "OBJECT_ID" => Some(Self::NameIndex),
+            "OBJECT_OUTER" => Some(Self::Outer),
+            "OBJECT_CLASS" => Some(Self::Class),
+            "OBJECT_NAME_NUMBER" => Some(Self::NameNumber),
+            _ => None,
+        }
+    }
+
+    fn output_name(self) -> &'static str {
+        match self {
+            Self::NameIndex => "OBJECT_ID",
+            Self::Outer => "OBJECT_OUTER",
+            Self::Class => "OBJECT_CLASS",
+            Self::NameNumber => "OBJECT_NAME_NUMBER",
+        }
+    }
+
+    fn offset(self, layout: &UObjectLayoutValue) -> u32 {
+        match self {
+            Self::NameIndex => layout.name_index_offset,
+            Self::Outer => layout.outer_offset,
+            Self::Class => layout.class_offset,
+            Self::NameNumber => layout.name_number_offset,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::NameIndex => "name-index input",
+            Self::Outer => "outer pointer",
+            Self::Class => "class pointer",
+            Self::NameNumber => "name-number input",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -721,28 +779,30 @@ pub fn resolve_catalog(
     for function in decoder_functions.iter().cloned() {
         insert_item(&mut items, SelectedCatalogItem::Decoder { function })?;
     }
-    if manifest
-        .external_consumer_coverage
-        .as_ref()
-        .is_some_and(ExternalConsumerCoverageContract::requires_object_id)
-    {
-        let decoder = decoder_functions
-            .iter()
-            .find(|function| function.input_role == FNameDecoderRole::Index)
-            .context(
-                "External Consumer Coverage requires the accepted UObject name-index decoder",
-            )?;
-        insert_item(
-            &mut items,
-            SelectedCatalogItem::Projection {
-                name: "OBJECT_ID".into(),
-                value: HexU32(decoder.input_offset),
-                source: SelectedProjectionSource::UObjectNameIndex {
-                    decoder: decoder.name.clone(),
-                    role: decoder.input_role,
-                },
-            },
-        )?;
+    if let Some(coverage) = &manifest.external_consumer_coverage {
+        let projection_items = coverage.uobject_layout_projection_items();
+        if !projection_items.is_empty() {
+            let evidence = resolve_uobject_layout_evidence(snapshot)?;
+            let layout = evidence
+                .outcome
+                .value()
+                .context("External Consumer Coverage requires a unique UObject layout")?;
+            for name in projection_items {
+                let member = UObjectLayoutMember::from_output_name(&name)
+                    .context("External Consumer Coverage has an unknown UObject projection")?;
+                insert_item(
+                    &mut items,
+                    SelectedCatalogItem::Projection {
+                        name,
+                        value: HexU32(member.offset(layout)),
+                        source: SelectedProjectionSource::UObjectLayout {
+                            member,
+                            evidence: Box::new(evidence.clone()),
+                        },
+                    },
+                )?;
+            }
+        }
     }
     let resolutions = classify_manifest(snapshot, manifest);
     for (selection, resolution) in manifest.reflection.iter().zip(resolutions) {
@@ -774,6 +834,7 @@ pub fn resolve_catalog(
                 ),
                 coordinate: CoordinateKind::MemberOffset,
                 offset_kind: SelectedOffsetKind::PropertyOffset,
+                bool_mask: resolve_selected_bool_mask(snapshot, selection, path)?,
                 authority: SelectedAliasAuthority::PropertyOffsetAlias {
                     source: SelectedPropertyAliasSource::GObjectsReflection,
                     path: path.clone(),
@@ -847,6 +908,19 @@ pub fn resolve_catalog(
     };
     validate_catalog(&catalog)?;
     Ok(catalog)
+}
+
+fn resolve_uobject_layout_evidence(
+    snapshot: &SdkSnapshot,
+) -> anyhow::Result<&UObjectLayoutEvidence> {
+    snapshot
+        .bootstrap_discoveries
+        .iter()
+        .find_map(|record| match record {
+            BootstrapDiscoveryRecord::UObjectLayout(evidence) => Some(evidence),
+            _ => None,
+        })
+        .context("required UObject-layout bootstrap evidence is missing")
 }
 
 fn resolve_pinned_catalog(
@@ -924,6 +998,7 @@ fn resolve_pinned_catalog(
                 ),
                 coordinate: CoordinateKind::MemberOffset,
                 offset_kind: SelectedOffsetKind::PropertyOffset,
+                bool_mask: resolve_selected_bool_mask(snapshot, selection, path)?,
                 authority: SelectedAliasAuthority::ReviewedBuildPinned {
                     binding: binding.clone(),
                     capture_id: snapshot.provenance.capture_id.clone(),
@@ -962,6 +1037,46 @@ fn resolve_pinned_catalog(
     };
     validate_catalog(&catalog)?;
     Ok(catalog)
+}
+
+fn resolve_selected_bool_mask(
+    snapshot: &SdkSnapshot,
+    selection: &crate::offset_generator::ReflectionSelection,
+    path: &[SdkSelector],
+) -> anyhow::Result<Option<PublishedPropertyBoolMask>> {
+    let Some(name) = &selection.bool_mask else {
+        return Ok(None);
+    };
+    let terminal = path
+        .last()
+        .context("bool-mask Property Offset Alias has an empty exact path")?;
+    let matches = snapshot.exact_matches(terminal);
+    let resolved = matches
+        .as_slice()
+        .first()
+        .filter(|_| matches.len() == 1)
+        .with_context(|| {
+            format!(
+                "bool-mask Property Offset Alias {} does not have one exact terminal declaration",
+                selection.name
+            )
+        })?;
+    let value = resolved.property.bool_mask.with_context(|| {
+        format!(
+            "bool-mask Property Offset Alias {} selected a property without packed-bool mask metadata",
+            selection.name
+        )
+    })?;
+    if !value.is_power_of_two() {
+        anyhow::bail!(
+            "bool-mask Property Offset Alias {} has invalid non-bit mask 0x{value:X}",
+            selection.name
+        );
+    }
+    Ok(Some(PublishedPropertyBoolMask {
+        name: name.clone(),
+        value: HexU8(value),
+    }))
 }
 
 fn resolve_combined_core(
@@ -1077,7 +1192,7 @@ fn require_document_schema(contents: &[u8], expected: u32, label: &str) -> anyho
         .with_context(|| format!("{label} has no numeric schema_version"))?;
     if version != u64::from(expected) {
         anyhow::bail!(
-            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-19 SDK index and reviewed schema-11 manifest"
+            "{label} schema {version} is incompatible (expected {expected}); regenerate it from a matching schema-19 SDK index and reviewed schema-12 manifest"
         );
     }
     Ok(())
@@ -1520,6 +1635,7 @@ fn add_canonical_alias_from_property_alias(
             value,
             coordinate,
             offset_kind,
+            bool_mask: None,
             authority,
         },
     )
@@ -1599,6 +1715,7 @@ fn insert_property_alias(
             value: HexU64(u64::from(resolved.property.offset)),
             coordinate: CoordinateKind::MemberOffset,
             offset_kind: SelectedOffsetKind::PropertyOffset,
+            bool_mask: None,
             authority: SelectedAliasAuthority::PropertyOffsetAlias {
                 source: SelectedPropertyAliasSource::GObjectsReflection,
                 path: vec![selector.clone()],
@@ -1743,6 +1860,7 @@ fn add_runtime_edge_alias(
             value: HexU64(u64::from(value)),
             coordinate: CoordinateKind::MemberOffset,
             offset_kind: SelectedOffsetKind::NativeOffset,
+            bool_mask: None,
             authority: SelectedAliasAuthority::RuntimeOffsetAlias {
                 target,
                 discovery,
@@ -1798,6 +1916,7 @@ fn add_runtime_composition_alias(
             value: HexU64(value),
             coordinate: CoordinateKind::MemberOffset,
             offset_kind: SelectedOffsetKind::NativeOffset,
+            bool_mask: None,
             authority: SelectedAliasAuthority::RuntimeOffsetCompositionAlias {
                 target,
                 discovery,
@@ -1865,6 +1984,7 @@ fn add_actor_list_aliases(
                 value: HexU64(u64::from(value)),
                 coordinate: CoordinateKind::MemberOffset,
                 offset_kind: SelectedOffsetKind::NativeOffset,
+                bool_mask: None,
                 authority: SelectedAliasAuthority::RuntimeOffsetAlias {
                     target: authority_target,
                     discovery: RuntimeOffsetId::ActorsArray,
@@ -2095,6 +2215,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     let mut recipes = BTreeMap::<RuntimeDiscoveryTargetId, &PublishedTargetRecipe>::new();
     let mut decoders = BTreeMap::new();
     let mut projections = Vec::new();
+    let mut bool_mask_names = BTreeSet::new();
     for item in &catalog.items {
         if !names.insert(item.name()) {
             anyhow::bail!("selected catalog contains duplicate item {}", item.name());
@@ -2102,6 +2223,7 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
         if let SelectedCatalogItem::Alias {
             coordinate,
             offset_kind,
+            bool_mask,
             authority,
             ..
         } = item
@@ -2121,6 +2243,29 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                     "selected alias {} does not explicitly preserve its Member Offset coordinate and Property/Native authority classification",
                     item.name()
                 );
+            }
+            if let Some(bool_mask) = bool_mask {
+                if !matches!(
+                    authority,
+                    SelectedAliasAuthority::PropertyOffsetAlias { .. }
+                        | SelectedAliasAuthority::ReviewedBuildPinned { .. }
+                ) {
+                    anyhow::bail!(
+                        "selected alias {} publishes a packed-bool mask without reflection authority",
+                        item.name()
+                    );
+                }
+                crate::offset_generator::validate_alias(&bool_mask.name)?;
+                if bool_mask.name != format!("{}_MASK", item.name())
+                    || !bool_mask.value.0.is_power_of_two()
+                    || item_names.contains(bool_mask.name.as_str())
+                    || !bool_mask_names.insert(bool_mask.name.as_str())
+                {
+                    anyhow::bail!(
+                        "selected Property Offset Alias {} has an invalid or duplicate packed-bool mask publication",
+                        item.name()
+                    );
+                }
             }
         }
         match item {
@@ -2270,19 +2415,10 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
     }
     for (name, value, source) in projections {
         match source {
-            SelectedProjectionSource::UObjectNameIndex { decoder, role } => {
-                let function = decoders.get(role).with_context(|| {
-                    format!("selected projection {name} cites a missing FName decoder role")
-                })?;
-                if name != "OBJECT_ID"
-                    || *role != FNameDecoderRole::Index
-                    || decoder != &function.name
-                    || value.0 != function.input_offset
-                {
-                    anyhow::bail!(
-                        "selected OBJECT_ID projection does not match its accepted UObject name-index decoder input"
-                    );
-                }
+            SelectedProjectionSource::UObjectLayout { member, evidence } => {
+                validate_uobject_layout_projection(
+                    catalog, &decoders, name, value.0, *member, evidence,
+                )?;
             }
         }
     }
@@ -2506,10 +2642,31 @@ fn validate_external_consumer_catalog(
 
     for entry in &coverage.entries {
         match &entry.mapping {
-            ExternalConsumerCoverageMapping::CanonicalItem { item, authority } => {
+            ExternalConsumerCoverageMapping::CanonicalItem {
+                item,
+                authority,
+                bool_mask,
+            } => {
                 validate_external_canonical_authority(catalog, item, *authority).with_context(
                     || format!("validate external consumer symbol {}", entry.external_name),
                 )?;
+                if let Some(required_mask) = bool_mask {
+                    let published_mask =
+                        catalog.items.iter().find_map(|candidate| match candidate {
+                            SelectedCatalogItem::Alias {
+                                name,
+                                bool_mask: Some(bool_mask),
+                                ..
+                            } if name == item => Some(bool_mask),
+                            _ => None,
+                        });
+                    if published_mask.is_none_or(|mask| mask.name != *required_mask) {
+                        anyhow::bail!(
+                            "external consumer symbol {} requires emitted packed-bool mask {required_mask}",
+                            entry.external_name
+                        );
+                    }
+                }
             }
             ExternalConsumerCoverageMapping::Compatibility { mapping } => match mapping {
                 ExternalConsumerCompatibility::GNamesRootAndInnerCheckpoint => {
@@ -2538,6 +2695,33 @@ fn validate_external_consumer_catalog(
                     {
                         anyhow::bail!(
                             "GNAMES_PTR_READ compatibility mapping has no typed GNAMES root operations"
+                        );
+                    }
+                }
+                ExternalConsumerCompatibility::GObjectsArrayPointer => {
+                    if !matches!(
+                        catalog
+                            .core
+                            .as_ref()
+                            .map(|core| core.gobjects.value.array_pointer),
+                        Some(PointerDecoding::Xe {
+                            key: Some(_),
+                            secondary: false,
+                        })
+                    ) {
+                        anyhow::bail!(
+                            "GOBJECTS_ARRAY_KEY compatibility mapping has no typed primary keyed array-pointer recipe"
+                        );
+                    }
+                }
+                ExternalConsumerCompatibility::GObjectsItemLayout => {
+                    if catalog.core.as_ref().is_none_or(|core| {
+                        core.gobjects.value.item_layout.stride.0 == 0
+                            || core.gobjects.value.item_layout.member_coordinate
+                                != CoordinateKind::MemberOffset
+                    }) {
+                        anyhow::bail!(
+                            "GOBJECT_ITEM_STRIDE compatibility mapping has no typed GObjects item layout"
                         );
                     }
                 }
@@ -2628,12 +2812,19 @@ fn validate_external_canonical_authority(
             }
         }
         ExternalConsumerAuthorityClass::CoreSupporting => match catalog
-            .items
-            .iter()
-            .find(|candidate| candidate.name() == item)
+            .core_supporting
+            .as_ref()
+            .filter(|_| matches!(item, "GOBJECTS_ARRAY_STORAGE" | "GOBJECTS_COUNT_STORAGE"))
         {
-            Some(SelectedCatalogItem::Projection { .. }) => {}
-            _ => anyhow::bail!("{item} is not an emitted typed Core Supporting projection"),
+            Some(_) => {}
+            None => match catalog
+                .items
+                .iter()
+                .find(|candidate| candidate.name() == item)
+            {
+                Some(SelectedCatalogItem::Projection { .. }) => {}
+                _ => anyhow::bail!("{item} is not an emitted typed Core Supporting projection"),
+            },
         },
         ExternalConsumerAuthorityClass::GObjectsReflection
         | ExternalConsumerAuthorityClass::DeterministicComposition => {
@@ -2696,12 +2887,18 @@ fn require_recipe(
 
 fn external_mapping_items(mapping: &ExternalConsumerCoverageMapping) -> Vec<String> {
     match mapping {
-        ExternalConsumerCoverageMapping::CanonicalItem { item, .. } => vec![item.clone()],
+        ExternalConsumerCoverageMapping::CanonicalItem {
+            item, bool_mask, ..
+        } => std::iter::once(item.clone())
+            .chain(bool_mask.iter().cloned())
+            .collect(),
         ExternalConsumerCoverageMapping::Compatibility { mapping } => match mapping {
             ExternalConsumerCompatibility::GNamesRootAndInnerCheckpoint => {
                 vec!["GNAMES".into(), "GNAMES_INNER_STORAGE".into()]
             }
             ExternalConsumerCompatibility::GNamesRootOperations => vec!["GNAMES".into()],
+            ExternalConsumerCompatibility::GObjectsArrayPointer
+            | ExternalConsumerCompatibility::GObjectsItemLayout => vec!["GOBJECTS".into()],
             ExternalConsumerCompatibility::LocalPlayersArray => {
                 vec!["LOCAL_PLAYERS".into(), "PLAYER_CONTROLLER_RECIPE".into()]
             }
@@ -2842,6 +3039,24 @@ fn missing_authority_diagnostic(discovery: RuntimeOffsetId) -> String {
         RuntimeOffsetId::TrajectoryGravityZ => {
             "Trajectory Gravity has no accepted current-invocation Runtime Semantic Discovery record"
         }
+        RuntimeOffsetId::WeaponPrivateField => {
+            "the weapon-private probe has no semantic role or accepted owner-qualified Runtime Semantic Discovery recipe"
+        }
+        RuntimeOffsetId::ActiveScopeSide => {
+            "Active Scope Side requires a bounded weapon/scope state-transition detector and has no accepted Runtime Semantic Discovery record"
+        }
+        RuntimeOffsetId::TimeSeconds => {
+            "World Time Seconds requires a unique owner-qualified temporal detector and has no accepted Runtime Semantic Discovery record"
+        }
+        RuntimeOffsetId::ProjectileExplodeState => {
+            "Projectile Explode State requires an enum-width state-transition detector and has no accepted Runtime Semantic Discovery record"
+        }
+        RuntimeOffsetId::MortarRotation => {
+            "Mortar Rotation requires a bounded exact-mortar rotation/state detector and has no accepted Runtime Semantic Discovery record"
+        }
+        RuntimeOffsetId::MortarEntity => {
+            "Mortar Entity has no established owner/path and therefore no admissible Runtime Semantic Discovery recipe"
+        }
         _ => "the requested item has no accepted current-invocation authority",
     }
     .into()
@@ -2932,6 +3147,62 @@ fn validate_supporting_projection(
         anyhow::bail!(
             "{name} is not the exact provenance-preserving projection of {derived_from}.{role}"
         );
+    }
+    Ok(())
+}
+
+fn validate_uobject_layout_projection(
+    catalog: &SelectedOffsetCatalog,
+    decoders: &BTreeMap<FNameDecoderRole, &GeneratedDecoderFunction>,
+    name: &str,
+    projected_offset: u32,
+    member: UObjectLayoutMember,
+    evidence: &UObjectLayoutEvidence,
+) -> anyhow::Result<()> {
+    let layout = evidence
+        .outcome
+        .value()
+        .context("selected UObject-layout projection lacks a unique layout")?;
+    if name != member.output_name()
+        || projected_offset != member.offset(layout)
+        || layout.member_coordinate != CoordinateKind::MemberOffset
+        || evidence.capture_id != catalog.capture_id
+        || evidence.build.game_version != catalog.build.game_version
+        || evidence.build.module.timestamp != catalog.build.timestamp.0
+        || evidence.build.module.image_size != catalog.build.image_size.0
+    {
+        anyhow::bail!(
+            "selected UObject-layout projection {name} does not match its accepted current-invocation evidence"
+        );
+    }
+
+    for (role, input_offset, program) in [
+        (
+            FNameDecoderRole::Index,
+            layout.name_index_offset,
+            layout.name_index_decoder,
+        ),
+        (
+            FNameDecoderRole::Number,
+            layout.name_number_offset,
+            layout.name_number_decoder,
+        ),
+    ] {
+        let function = decoders.get(&role).with_context(|| {
+            format!("selected UObject-layout projection {name} lacks its {role:?} decoder")
+        })?;
+        if Some(function.program) != program
+            || function.input_offset != input_offset
+            || function.provenance.id != BootstrapDiscoveryId::UObjectLayout
+            || function.provenance.accounting != evidence.accounting
+            || function.provenance.anchors != evidence.anchors
+            || function.provenance.validations != evidence.validations
+            || function.provenance.dependencies != evidence.dependencies
+        {
+            anyhow::bail!(
+                "selected UObject-layout projection {name} is detached from its accepted decoder provenance"
+            );
+        }
     }
     Ok(())
 }
@@ -3121,6 +3392,8 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct PropertyOffset(pub u64);\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct PropertyBoolMask(pub u8);\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct NativeOffset(pub u64);\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum RegistryRole { GNames, GObjects }\n\
@@ -3233,6 +3506,7 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                 SelectedCatalogItem::Alias {
                     value,
                     offset_kind,
+                    bool_mask,
                     authority,
                     ..
                 } => {
@@ -3246,6 +3520,15 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                         value.0,
                         alias_source_comment(authority)
                     )?;
+                    if let Some(bool_mask) = bool_mask {
+                        writeln!(
+                            output,
+                            "pub const {}: PropertyBoolMask = PropertyBoolMask(0x{:X}); // {} packed-bool mask",
+                            bool_mask.name,
+                            bool_mask.value.0,
+                            alias_source_comment(authority)
+                        )?;
+                    }
                 }
                 SelectedCatalogItem::Recipe {
                     target,
@@ -3290,13 +3573,14 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
                 }
                 SelectedCatalogItem::Projection {
                     value,
-                    source: SelectedProjectionSource::UObjectNameIndex { decoder, role: _ },
+                    source: SelectedProjectionSource::UObjectLayout { member, .. },
                     ..
                 } => {
                     writeln!(
                         output,
-                        "pub const {output_name}: u32 = 0x{:X}; // Bootstrap semantic discovery: UObjectLayout name-index input for {decoder}",
-                        value.0
+                        "pub const {output_name}: u32 = 0x{:X}; // Bootstrap semantic discovery: UObjectLayout {}",
+                        value.0,
+                        member.description(),
                     )?;
                 }
                 SelectedCatalogItem::Decoder { function } => {
@@ -3352,11 +3636,17 @@ fn validate_rust_provenance_bijection(
     if actual.len() != emitted.len() {
         anyhow::bail!("generated Rust contains duplicate public symbol identities");
     }
-    let mut expected = catalog
-        .items
-        .iter()
-        .map(|item| catalog.layout.output_name(item.name()))
-        .collect::<BTreeSet<_>>();
+    let mut expected = BTreeSet::new();
+    for item in &catalog.items {
+        expected.insert(catalog.layout.output_name(item.name()));
+        if let SelectedCatalogItem::Alias {
+            bool_mask: Some(bool_mask),
+            ..
+        } = item
+        {
+            expected.insert(bool_mask.name.as_str());
+        }
+    }
     if catalog.core.is_some() {
         expected.extend(CORE_ITEMS);
     }
@@ -4256,6 +4546,18 @@ mod tests {
             bool_mask: None,
             normalized_type: NormalizedType::default(),
         };
+        let bool_property = SdkProperty {
+            name: "RecentlyRendered".into(),
+            property_class: "BoolProperty".into(),
+            cpp_type: "bool".into(),
+            offset: 0x40,
+            element_size: 1,
+            array_dim: 1,
+            size: 1,
+            flags: 0,
+            bool_mask: Some(0x04),
+            normalized_type: NormalizedType::default(),
+        };
         let engine = snapshot.packages.get_mut("Engine").unwrap();
         engine
             .classes
@@ -4263,7 +4565,7 @@ mod tests {
             .find(|aggregate| aggregate.name == "World")
             .unwrap()
             .properties
-            .push(inline_property);
+            .extend([inline_property, bool_property]);
         engine.classes.extend([
             aggregate(
                 "PlayerController",
@@ -4452,18 +4754,31 @@ mod tests {
             "MESH",
             "WEAPON_PROCESSOR",
             "EQUIPPED_WEAPONS",
+            "WEAPON_TRAJECTORY_OVERRIDE",
             "WEAPON_TRAJECTORY_DATA",
             "TRAJECTORY_CONFIG",
             "MESH_3P_WEAPON",
+            "WEAPON_ATTACHMENT_SLOT_RECORDS",
+            "WEAPON_ATTACHMENT_ASSET_DATA",
+            "WEAPON_ATTACHED_ITEM_INDICES",
+            "ATTACHED_ITEMS",
             "FIRING_ATTACH_POINT",
             "SCOPING_ATTACH_POINT",
+            "ZEROING_STATE_ARRAY",
+            "DEFAULT_ZEROING_DISTANCES",
+            "ATTACHMENT_OBJECTS_BOUNDED",
+            "DISPROVED_PARTICLE_FIELD",
             "BALLISTIC_CURVE",
             "FLOAT_CURVES",
             "KEYS",
+            "BALLISTIC_DRAG_SCALE",
+            "BALLISTIC_DROP_SCALE",
             "ANIM_SCRIPT_INSTANCE",
             "VEHICLE_RIDER_COMPONENT",
             "LAST_VEHICLE_PAWN",
             "SEAT_INDEX",
+            "TIME_TILL_EXPLOSION",
+            "TRAINING_MAP_GRID",
         ];
         let composed = [
             "CAMERA_CACHE_FOV",
@@ -4477,12 +4792,14 @@ mod tests {
             .into_iter()
             .map(|name| ReflectionSelection {
                 name: name.into(),
+                bool_mask: None,
                 selector: ReflectionSelector::ExactPath {
                     path: vec![selector("World", "CurrentLevel")],
                 },
             })
             .chain(composed.into_iter().map(|name| ReflectionSelection {
                 name: name.into(),
+                bool_mask: None,
                 selector: ReflectionSelector::ExactPath {
                     path: vec![
                         selector("World", "CoverageInline"),
@@ -4497,6 +4814,7 @@ mod tests {
             }))
             .chain(std::iter::once(ReflectionSelection {
                 name: "GRAVITY_SCALE".into(),
+                bool_mask: None,
                 selector: ReflectionSelector::ExactPath {
                     path: vec![SdkSelector {
                         package: "TslGame".into(),
@@ -4508,6 +4826,7 @@ mod tests {
             }))
             .chain(std::iter::once(ReflectionSelection {
                 name: "TRAJECTORY_GRAVITY_Z".into(),
+                bool_mask: None,
                 selector: ReflectionSelector::ExactPath {
                     path: vec![SdkSelector {
                         package: "TslGame".into(),
@@ -4517,9 +4836,21 @@ mod tests {
                     }],
                 },
             }))
+            .chain(std::iter::once(ReflectionSelection {
+                name: "RECENTLY_RENDERED".into(),
+                bool_mask: Some("RECENTLY_RENDERED_MASK".into()),
+                selector: ReflectionSelector::ExactPath {
+                    path: vec![SdkSelector {
+                        package: "Engine".into(),
+                        owner_kind: AggregateKind::Class,
+                        owner: "World".into(),
+                        property: "RecentlyRendered".into(),
+                    }],
+                },
+            }))
             .collect();
         manifest.external_consumer_coverage =
-            Some(ExternalConsumerCoverageContract::external_address_table_v2());
+            Some(ExternalConsumerCoverageContract::external_address_table_v4());
         complete_layout(&mut manifest);
         manifest.layout.add_group("Weapons".into()).unwrap();
         manifest
@@ -4782,6 +5113,7 @@ mod tests {
         manifest.compatibility = RuntimeCompatibilityOptions::default();
         manifest.reflection = vec![ReflectionSelection {
             name: "WORLD_LEVEL".into(),
+            bool_mask: None,
             selector: ReflectionSelector::ExactPath {
                 path: vec![SdkSelector {
                     package: "Engine".into(),
@@ -4941,6 +5273,7 @@ mod tests {
         let (snapshot, mut manifest) = fixture();
         manifest.reflection.push(ReflectionSelection {
             name: "OPTIONAL_MISSING".into(),
+            bool_mask: None,
             selector: ReflectionSelector::ExactPath {
                 path: vec![SdkSelector {
                     package: "Engine".into(),
@@ -5059,7 +5392,23 @@ mod tests {
             .external_consumer_coverage
             .as_ref()
             .expect("coverage intent is retained in provenance");
-        assert_eq!(coverage.entries.len(), 44);
+        assert!(matches!(
+            catalog.items.iter().find(|item| item.name() == "RECENTLY_RENDERED"),
+            Some(SelectedCatalogItem::Alias {
+                value: HexU64(0x40),
+                bool_mask: Some(PublishedPropertyBoolMask {
+                    name,
+                    value: HexU8(0x04),
+                }),
+                ..
+            }) if name == "RECENTLY_RENDERED_MASK"
+        ));
+        let rust = render_rust(&catalog).unwrap();
+        let rust = String::from_utf8(rust).unwrap();
+        assert!(rust.contains(
+            "pub const RECENTLY_RENDERED_MASK: PropertyBoolMask = PropertyBoolMask(0x4);"
+        ));
+        assert_eq!(coverage.entries.len(), 71);
         assert_eq!(
             catalog
                 .items
@@ -5113,7 +5462,10 @@ mod tests {
             catalog.items.iter().find(|item| item.name() == "OBJECT_ID"),
             Some(SelectedCatalogItem::Projection {
                 value: HexU32(0x10),
-                source: SelectedProjectionSource::UObjectNameIndex { .. },
+                source: SelectedProjectionSource::UObjectLayout {
+                    member: UObjectLayoutMember::NameIndex,
+                    ..
+                },
                 ..
             })
         ));
@@ -5314,7 +5666,7 @@ mod tests {
         let coverage_report = report
             .external_consumer_coverage
             .expect("Discovery Report contains External Consumer Coverage");
-        assert_eq!(coverage_report.entries.len(), 44);
+        assert_eq!(coverage_report.entries.len(), 71);
         assert_eq!(
             coverage_report
                 .entries
@@ -5336,7 +5688,7 @@ mod tests {
                     ExternalConsumerCoverageOutcome::Unresolved { .. }
                 ))
                 .count(),
-            2
+            8
         );
         assert_eq!(
             coverage_report
@@ -5383,6 +5735,9 @@ mod tests {
         let rust = std::fs::read_to_string(&rust_path).unwrap();
         compile_rust_catalog(&rust);
         assert!(rust.contains("pub const OBJECT_ID: u32 = 0x10"));
+        assert!(rust.contains("pub const OBJECT_OUTER: u32 = 0x20"));
+        assert!(rust.contains("pub const OBJECT_CLASS: u32 = 0x8"));
+        assert!(rust.contains("pub const OBJECT_NAME_NUMBER: u32 = 0x14"));
         assert!(rust.contains("pub const COMPONENT_TO_WORLD: NativeOffset = NativeOffset(0xC0)"));
         assert!(rust.contains(
             "pub const ACTOR_ROOT_COMPONENT_POSITION: NativeOffset = NativeOffset(0xD0)"
@@ -5633,6 +5988,7 @@ mod tests {
         manifest.reflection.extend([
             ReflectionSelection {
                 name: "LIVE_WORLD".into(),
+                bool_mask: None,
                 selector: ReflectionSelector::SemanticAlias {
                     selector: SemanticAliasSelector {
                         owner: AggregateIdentity {
@@ -5652,6 +6008,7 @@ mod tests {
             },
             ReflectionSelection {
                 name: "MISSING_VALUE".into(),
+                bool_mask: None,
                 selector: ReflectionSelector::ExactPath {
                     path: vec![SdkSelector {
                         package: "Engine".into(),
@@ -6073,6 +6430,7 @@ mod tests {
             .reflection
             .push(crate::offset_generator::ReflectionSelection {
                 name: "ACKNOWLEDGED_PAWN".into(),
+                bool_mask: None,
                 selector: crate::offset_generator::ReflectionSelector::ExactPath {
                     path: vec![SdkSelector {
                         package: "Engine".into(),

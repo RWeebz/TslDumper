@@ -1,4 +1,4 @@
-schema_version: 11
+schema_version: 12
 profile: first_milestone
 runtime_targets:
   - local_pawn
@@ -160,6 +160,14 @@ reflection:
           owner_kind: struct
           owner: "*1b2cc5427b"
           property: "*0dcab2c586"
+  - name: WEAPON_TRAJECTORY_OVERRIDE
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslWeapon_Trajectory
+          property: "*cab03e2c04"
   - name: WEAPON_TRAJECTORY_DATA
     selector:
       kind: exact_path
@@ -192,6 +200,30 @@ reflection:
           owner_kind: class
           owner: TslWeapon
           property: "*a1810e71ce"
+  - name: WEAPON_ATTACHMENT_SLOT_RECORDS
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslWeapon
+          property: "*7eea2aaaca"
+  - name: WEAPON_ATTACHMENT_ASSET_DATA
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslWeapon
+          property: "*4ff8d3985d"
+  - name: WEAPON_ATTACHED_ITEM_INDICES
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslWeapon
+          property: "*bef858db88"
   - name: FIRING_ATTACH_POINT
     selector:
       kind: exact_path
@@ -208,6 +240,42 @@ reflection:
           owner_kind: class
           owner: TslWeapon_Gun
           property: ScopingAttachPoint
+  - name: ZEROING_STATE_ARRAY
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslWeapon_Gun
+          property: "*42d83c89af"
+  - name: DEFAULT_ZEROING_DISTANCES
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslWeapon
+          property: WeaponConfig
+        - package: TslGame
+          owner_kind: struct
+          owner: "*43f471a853"
+          property: "*db07fbd3ad"
+  - name: ATTACHMENT_OBJECTS_BOUNDED
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: "*4e3342c189"
+          property: "*17b43f1498"
+  - name: DISPROVED_PARTICLE_FIELD
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: "*4e3342c189"
+          property: "*742907176b"
   - name: WEAPON_CONFIG_WEAPON_CLASS
     selector:
       kind: exact_path
@@ -244,6 +312,22 @@ reflection:
           owner_kind: struct
           owner: RichCurve
           property: Keys
+  - name: BALLISTIC_DRAG_SCALE
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslSettings
+          property: BallisticDragScale
+  - name: BALLISTIC_DROP_SCALE
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslSettings
+          property: BallisticDropScale
   - name: ACKNOWLEDGED_PAWN
     selector:
       kind: exact_path
@@ -349,6 +433,7 @@ reflection:
           owner: TslTrainingWorldMapWidget
           property: TrainingMapGrid
   - name: RECENTLY_RENDERED
+    bool_mask: RECENTLY_RENDERED_MASK
     selector:
       kind: exact_path
       path:
@@ -909,7 +994,7 @@ reflection:
           owner: SkeletalMeshComponent
           property: GlobalAnimRateScale
 external_consumer_coverage:
-  version: 2
+  version: 4
   entries:
     - external_name: XENUINE_DECRYPT
       kind: canonical_item
@@ -931,6 +1016,22 @@ external_consumer_coverage:
       kind: canonical_item
       item: CHUNK_SIZE
       authority: core
+    - external_name: GOBJECTS_ARRAY_STORAGE
+      kind: canonical_item
+      item: GOBJECTS_ARRAY_STORAGE
+      authority: core_supporting
+    - external_name: GOBJECTS_COUNT_STORAGE
+      kind: canonical_item
+      item: GOBJECTS_COUNT_STORAGE
+      authority: core_supporting
+    - external_name: GOBJECTS_ARRAY_KEY
+      kind: compatibility
+      mapping:
+        kind: g_objects_array_pointer
+    - external_name: GOBJECT_ITEM_STRIDE
+      kind: compatibility
+      mapping:
+        kind: g_objects_item_layout
     - external_name: CURRENT_LEVEL
       kind: canonical_item
       item: CURRENT_LEVEL
@@ -1035,11 +1136,36 @@ external_consumer_coverage:
       kind: canonical_item
       item: TRAJECTORY_GRAVITY_Z
       authority: g_objects_reflection
+    - external_name: WEAPON_TRAJECTORY_OVERRIDE
+      kind: canonical_item
+      item: WEAPON_TRAJECTORY_OVERRIDE
+      authority: g_objects_reflection
+    - external_name: WEAPON_PRIVATE_FIELD_284
+      kind: unresolved
+      discovery: weapon_private_field
+      missing_authority: runtime_semantic_discovery
     - external_name: MESH_3P
       kind: compatibility
       mapping:
         kind: canonical_item
         item: MESH_3P_WEAPON
+    - external_name: WEAPON_ATTACHMENT_SLOT_RECORDS
+      kind: canonical_item
+      item: WEAPON_ATTACHMENT_SLOT_RECORDS
+      authority: g_objects_reflection
+    - external_name: WEAPON_ATTACHMENT_ASSET_DATA
+      kind: canonical_item
+      item: WEAPON_ATTACHMENT_ASSET_DATA
+      authority: g_objects_reflection
+    - external_name: WEAPON_ATTACHED_ITEM_INDICES
+      kind: canonical_item
+      item: WEAPON_ATTACHED_ITEM_INDICES
+      authority: g_objects_reflection
+    - external_name: WEAPON_ATTACHED_ITEMS
+      kind: compatibility
+      mapping:
+        kind: canonical_item
+        item: ATTACHED_ITEMS
     - external_name: FIRING_ATTACH_POINT
       kind: canonical_item
       item: FIRING_ATTACH_POINT
@@ -1047,6 +1173,26 @@ external_consumer_coverage:
     - external_name: SCOPING_ATTACH_POINT
       kind: canonical_item
       item: SCOPING_ATTACH_POINT
+      authority: g_objects_reflection
+    - external_name: ACTIVE_SCOPE_SIDE
+      kind: unresolved
+      discovery: active_scope_side
+      missing_authority: runtime_semantic_discovery
+    - external_name: ZEROING_STATE_ARRAY
+      kind: canonical_item
+      item: ZEROING_STATE_ARRAY
+      authority: g_objects_reflection
+    - external_name: DEFAULT_ZEROING_DISTANCES
+      kind: canonical_item
+      item: DEFAULT_ZEROING_DISTANCES
+      authority: g_objects_reflection
+    - external_name: ATTACHMENT_OBJECTS_BOUNDED
+      kind: canonical_item
+      item: ATTACHMENT_OBJECTS_BOUNDED
+      authority: g_objects_reflection
+    - external_name: DISPROVED_PARTICLE_FIELD
+      kind: canonical_item
+      item: DISPROVED_PARTICLE_FIELD
       authority: g_objects_reflection
     - external_name: WEAPON_CONFIG_WEAPON_CLASS
       kind: canonical_item
@@ -1063,6 +1209,14 @@ external_consumer_coverage:
     - external_name: KEYS
       kind: canonical_item
       item: KEYS
+      authority: g_objects_reflection
+    - external_name: BALLISTIC_DRAG_SCALE
+      kind: canonical_item
+      item: BALLISTIC_DRAG_SCALE
+      authority: g_objects_reflection
+    - external_name: BALLISTIC_DROP_SCALE
+      kind: canonical_item
+      item: BALLISTIC_DROP_SCALE
       authority: g_objects_reflection
     - external_name: ANIM_SCRIPT_INSTANCE
       kind: canonical_item
@@ -1088,6 +1242,47 @@ external_consumer_coverage:
       kind: canonical_item
       item: OBJECT_ID
       authority: core_supporting
+    - external_name: OBJECT_OUTER
+      kind: canonical_item
+      item: OBJECT_OUTER
+      authority: core_supporting
+    - external_name: OBJECT_CLASS
+      kind: canonical_item
+      item: OBJECT_CLASS
+      authority: core_supporting
+    - external_name: OBJECT_NAME_NUMBER
+      kind: canonical_item
+      item: OBJECT_NAME_NUMBER
+      authority: core_supporting
+    - external_name: TIME_SECONDS
+      kind: unresolved
+      discovery: time_seconds
+      missing_authority: runtime_semantic_discovery
+    - external_name: TIME_TILL_EXPLOSION
+      kind: canonical_item
+      item: TIME_TILL_EXPLOSION
+      authority: g_objects_reflection
+    - external_name: EXPLODE_STATE
+      kind: unresolved
+      discovery: projectile_explode_state
+      missing_authority: runtime_semantic_discovery
+    - external_name: TRAINING_MAP_GRID
+      kind: canonical_item
+      item: TRAINING_MAP_GRID
+      authority: g_objects_reflection
+    - external_name: RECENTLY_RENDERED
+      kind: canonical_item
+      item: RECENTLY_RENDERED
+      authority: g_objects_reflection
+      bool_mask: RECENTLY_RENDERED_MASK
+    - external_name: MORTAR_ROTATION
+      kind: unresolved
+      discovery: mortar_rotation
+      missing_authority: runtime_semantic_discovery
+    - external_name: MORTAR_ENTITY
+      kind: unresolved
+      discovery: mortar_entity
+      missing_authority: runtime_semantic_discovery
 layout:
   groups:
     - name: Core
@@ -1103,6 +1298,9 @@ layout:
     - name: Name Decoders
       items:
         - OBJECT_ID
+        - OBJECT_OUTER
+        - OBJECT_CLASS
+        - OBJECT_NAME_NUMBER
         - DecryptNameIndex
         - DecryptNameNumber
     - name: World
@@ -1173,18 +1371,28 @@ layout:
         - WEAPON_PROCESSOR
         - EQUIPPED_WEAPONS
         - CURRENT_WEAPON_INDEX
+        - WEAPON_TRAJECTORY_OVERRIDE
         - WEAPON_TRAJECTORY_DATA
         - TRAJECTORY_CONFIG
         - TRAJECTORY_GRAVITY_Z
+        - WEAPON_ATTACHMENT_SLOT_RECORDS
+        - WEAPON_ATTACHMENT_ASSET_DATA
+        - WEAPON_ATTACHED_ITEM_INDICES
+        - ATTACHED_ITEMS
+        - ZEROING_STATE_ARRAY
+        - DEFAULT_ZEROING_DISTANCES
+        - ATTACHMENT_OBJECTS_BOUNDED
+        - DISPROVED_PARTICLE_FIELD
         - BALLISTIC_CURVE
         - FLOAT_CURVES
         - KEYS
+        - BALLISTIC_DRAG_SCALE
+        - BALLISTIC_DROP_SCALE
         - MESH_3P_WEAPON
         - FIRING_ATTACH_POINT
         - SCOPING_ATTACH_POINT
         - WEAPON_CONFIG_WEAPON_CLASS
         - ITEM_PACKAGE_ITEMS
-        - ATTACHED_ITEMS
     - name: Vehicles
       items:
         - VEHICLE_RIDER_COMPONENT

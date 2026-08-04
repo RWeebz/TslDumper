@@ -657,7 +657,7 @@ fn run_selected_semantic_workflow(
                 if !interactive_terminal() {
                     if !manifest_existed {
                         anyhow::bail!(
-                            "Runtime Publication Selection requires a terminal or an existing schema-11 manifest; the enriched SDK index was preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
+                            "Runtime Publication Selection requires a terminal or an existing schema-12 manifest; the enriched SDK index was preserved. Resume with: dumper run --semantic-discovery --pattern-catalog \"{}\" --selections \"{}\" --output \"{}\"",
                             pattern_catalog.display(),
                             selections_path.display(),
                             output.display()

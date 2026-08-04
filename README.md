@@ -20,7 +20,7 @@ cargo build --release --bin dumper
 ## Dump the SDK and selected offsets
 
 This is the normal interactive workflow. It uses the reviewed Pattern Catalog
-and a reviewed schema-11 `offset-selections.yaml` manifest. Only schema-11 YAML
+and a reviewed schema-12 `offset-selections.yaml` manifest. Only schema-12 YAML
 is accepted; TOML and earlier schemas are rejected without migration.
 
 ```powershell

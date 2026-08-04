@@ -22,6 +22,45 @@ pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 7;
 pub const DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HexU8(pub u8);
+
+impl Serialize for HexU8 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&format!("0x{:X}", self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for HexU8 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let digits = encoded
+            .strip_prefix("0x")
+            .or_else(|| encoded.strip_prefix("0X"))
+            .ok_or_else(|| serde::de::Error::custom("hex value must start with 0x"))?;
+        if digits.is_empty()
+            || digits.starts_with('+')
+            || digits.starts_with('-')
+            || digits
+                .chars()
+                .any(|character| !character.is_ascii_hexdigit())
+        {
+            return Err(serde::de::Error::custom(
+                "hex value must contain unsigned hexadecimal digits",
+            ));
+        }
+        let value = u8::from_str_radix(digits, 16)
+            .map_err(|error| serde::de::Error::custom(format!("invalid u8 hex value: {error}")))?;
+        Ok(Self(value))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HexU32(pub u32);
 
 impl Serialize for HexU32 {
