@@ -1,12 +1,12 @@
 interface:
   display_name: "Refresh Pattern Catalog"
-  short_description: "Recover TslGame AOBs with static and live proof"
-  default_prompt: "Use $refresh-pattern-catalog to recover a stale TslGame locator through Ghidra MCP, read-only Cheat Engine MCP, typed decoding, and replay validation."
+  short_description: "Recover TslGame AOBs with CE-first evidence"
+  default_prompt: "Use $refresh-pattern-catalog to recover a stale TslGame locator with bounded Cheat Engine scans and probes, Ghidra only for static decompilation, and repository decoder/replay validation."
 dependencies:
   tools:
     - type: "mcp"
-      value: "ghidra_mcp"
-      description: "Static TslGame consumer analysis and signature scanning"
-    - type: "mcp"
       value: "cheatengine_mcp"
-      description: "Read-only live signature scanning and semantic probes"
+      description: "Primary bounded live signature scanning, disassembly, and semantic probes"
+    - type: "mcp"
+      value: "ghidra_mcp"
+      description: "Static decompilation of Cheat Engine-selected containing functions only"

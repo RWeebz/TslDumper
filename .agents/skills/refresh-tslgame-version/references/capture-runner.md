@@ -67,8 +67,9 @@ When a tool-hosted shell cannot surface UAC, stop after one
 administrator PowerShell 7 window. Do not retry with different quoting,
 `Start-Process`, scheduled tasks, or multiple sudo processes.
 
-The launcher performs no Cheat Engine or Ghidra operation. Those adapters remain
-separate read-only/static evidence sources governed by the MCP walkthrough.
+The launcher performs no Cheat Engine or Ghidra operation. Cheat Engine remains
+the primary read-only discovery/live adapter, while Ghidra remains a
+decompilation-only static evidence source governed by the MCP walkthrough.
 
 ## Surface snapshots
 

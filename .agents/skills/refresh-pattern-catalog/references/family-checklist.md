@@ -30,6 +30,17 @@ Historical decoder variants and catalog entries may remain for frozen replay.
 Record whether each is zero-match, unchanged-but-revalidated, or intentionally
 historical; do not delete it merely because a newer variant is current.
 
+## Tool boundary
+
+- Use Cheat Engine for process/module identity, searches capped at 100 results
+  where supported, AOB scans, bytes, disassembly, address/protection checks, and
+  bounded live probes.
+- Use Ghidra only to decompile a bounded static function selected by a CE-derived
+  module-relative RVA. Do not use Ghidra search, xrefs/references, instruction
+  listing, memory maps, or byte reads.
+- Use the repository driver transport for complete registry walks and bulk
+  capture so MCP timeouts do not turn partial reads into evidence.
+
 ## Semantic closure by family
 
 ### XeDecrypt
@@ -47,8 +58,8 @@ historical; do not delete it merely because a newer variant is current.
 - Decode the storage/root recipe and ordered decrypt/dereference steps from
   classified accessors or consumers.
 - Trace the element-count and chunk-count consumers separately and record their
-  instruction operand sizes. Root accessors that only recover the chunk pointer
-  do not prove count width.
+  CE instruction operand sizes and Ghidra-decompiled use. Root accessors that
+  only recover the chunk pointer do not prove count width.
 - Read eight bytes at each live count field and record the low and high dwords.
   A zero high dword is a padding hypothesis, not proof of a 64-bit field. When
   4-byte and 8-byte probes decode the same geometry, retain the narrowest
@@ -64,6 +75,10 @@ historical; do not delete it merely because a newer variant is current.
   and semantic pool identity agree.
 - Add a padding-poison replay: valid low dword counts, nonzero adjacent dwords,
   and a successful complete GNames walk through the 4-byte recipe.
+- Treat external `GNAMES_PTR_READ` as the derived
+  `GNAMES.chunks_member_offset`, not an independent search target. Validate
+  `ByteProperty`, `IntProperty`, and `BoolProperty` through name IDs 1, 2, and 3
+  rather than hard-coding live class addresses.
 
 ### GObjects
 
@@ -104,9 +119,11 @@ historical; do not delete it merely because a newer variant is current.
 For every attempted refresh, record:
 
 - PE timestamp, image size, and hash;
-- tool/program identity and whether static/live bytes agreed;
+- CE process/module identity, PE-dump/Ghidra program identity, and whether the
+  CE bytes agree with the dump;
 - exact candidate AOB and why each byte is fixed or wildcarded;
-- raw match counts and addresses from both tools;
+- complete bounded CE match counts and addresses plus the Ghidra decompilation
+  result for every containing static function;
 - decoded targets and their instruction relationships;
 - semantic probes, sample sizes, and pass/fail results;
 - normalized alias count and distinct viable identity count;

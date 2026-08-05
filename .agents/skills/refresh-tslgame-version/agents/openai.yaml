@@ -1,12 +1,12 @@
 interface:
   display_name: "Refresh TslGame Version"
-  short_description: "Refresh a TslGame build with resumable MCP evidence"
-  default_prompt: "Use $refresh-tslgame-version to recover a new TslGame build with Ghidra MCP and read-only Cheat Engine MCP, then complete the semantic and pinned acceptance routes."
+  short_description: "Refresh TslGame with CE-first live evidence"
+  default_prompt: "Use $refresh-tslgame-version to refresh a TslGame build with Cheat Engine for bounded discovery and live validation, Ghidra only for static decompilation, and driver-backed capture for full acceptance."
 dependencies:
   tools:
     - type: "mcp"
-      value: "ghidra_mcp"
-      description: "Static TslGame program analysis and cross-build evidence"
-    - type: "mcp"
       value: "cheatengine_mcp"
-      description: "Read-only live TslGame scanning and semantic validation"
+      description: "Primary bounded TslGame scanning, disassembly, and read-only live validation"
+    - type: "mcp"
+      value: "ghidra_mcp"
+      description: "Static decompilation of Cheat Engine-selected TslGame functions only"

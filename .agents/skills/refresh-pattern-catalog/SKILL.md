@@ -1,6 +1,6 @@
 ---
 name: refresh-pattern-catalog
-description: Recover, verify, and safely update this repository's TslGame Pattern Catalog AOB locators, replay tests, and research evidence for XeDecrypt, GNames, GObjects, UObjectLayout, ReflectionLayout, or GWorld. Use when a TslGame build change makes a catalog entry stale, missing, over-broad, or ambiguous; when asked to derive or verify an AOB with Cheat Engine and Ghidra; or when accepted and rejected signature research must be preserved for future agents.
+description: Recover, verify, and safely update this repository's TslGame Pattern Catalog AOB locators, replay tests, and research evidence with Cheat Engine MCP owning bounded AOB scans, disassembly, bytes, and live probes, while Ghidra MCP is used only to decompile CE-selected static functions. Use when a build change makes a XeDecrypt, GNames, GObjects, UObjectLayout, ReflectionLayout, or GWorld entry stale, missing, over-broad, or ambiguous, or when accepted and rejected signature research must be preserved.
 ---
 
 # Refresh Pattern Catalog
@@ -28,18 +28,21 @@ tool result, scan order, or uniqueness into production authority.
 
 ## Open one research session
 
-1. Before editing YAML or source, call Ghidra MCP and read-only Cheat Engine MCP
-   to identify the matching static program and live module. If either adapter is
-   unavailable, stop with `blocked`; never substitute an old RVA or a guessed
-   member offset.
-2. Resolve Ghidra's dynamic read/search/instruction/decompiler/reference tools
-   once and record them. Reuse the capability map for all families in the same
-   build.
+1. Before editing YAML or source, attach read-only Cheat Engine to the intended
+   process/module and bind it to the build's first PE dump. Then open the same
+   dump as the static Ghidra program. Never substitute an old RVA or guessed
+   member offset when either identity cannot be established.
+2. Resolve Cheat Engine process/module, AOB, disassembly, address/protection,
+   and bounded-read capabilities once. Resolve only Ghidra's decompiler tool.
+   Do not use Ghidra search, reference, instruction-listing, memory-map, or
+   byte-read tools for this workflow.
 3. Create the family evidence row before scanning. Update it after every raw
    match set, decoder result, live rejection, or accepted identity so a retry can
    resume from the last proven boundary.
-4. Batch independent Ghidra searches and Cheat Engine AOB scans when supported,
-   but preserve separate match/decoder accounting per catalog entry.
+4. Run one bounded CE search per entry. Begin with at most 100 results whenever
+   the tool exposes a limit; paginate or refine explicit truncation, and never
+   replace a timed-out bounded search with an unbounded retry. Preserve separate
+   match/decoder accounting per catalog entry.
 
 ## Reproduce and bound the failure
 
@@ -57,26 +60,31 @@ tool result, scan order, or uniqueness into production authority.
 
 ## Collect independent static and live evidence
 
-1. Inspect the static executable in Ghidra and the attached module in Cheat
-   Engine. Confirm that image identity and relevant bytes agree.
-2. Find xrefs and code consumers around the research anchor. Prefer a consumer
-   whose surrounding instructions expose the target's role and downstream use.
+1. Inspect PE identity, sections, candidate bytes, and instruction boundaries
+   through Cheat Engine and the PE dump. Confirm the Ghidra program is the same
+   dumped image before decompiling it.
+2. Use CE AOB results and bounded disassembly to nominate containing functions.
+   Convert each address to a module-relative RVA and decompile only those
+   functions in Ghidra. Prefer a consumer whose decompiled data flow exposes the
+   target's role and downstream use.
 3. Use data-table patterns only as navigation or corroboration when repeated
    tables cannot identify one semantic role.
 4. Generate candidate signatures from stable opcodes, register flow, and
    operand shapes. Wildcard relocations, RIP/branch displacements, addresses,
    keys, cookies, transform constants, and other build-varying immediates.
-5. Scan the exact candidate string with both tools and record every match count
-   and address in the research note. Explain disagreements before continuing.
+5. Scan the exact candidate string in Cheat Engine and record the complete
+   bounded match set. Read the exact bytes for every match, decompile each
+   containing static function in Ghidra, and explain any CE/decompiler role
+   disagreement before continuing.
 
 ## Decode before accepting
 
 1. Use the existing closed decoder kind for the target family. If the candidate
    needs a new decoder grammar, stop and treat that as a separate reviewed code
    change rather than smuggling semantics into the AOB.
-2. Decode every match. Check instruction boundaries, module ranges, readable
-   targets, executable placement where applicable, and family-specific
-   relationships from the checklist.
+2. Decode every CE match. Check instruction boundaries, module ranges, readable
+   targets, executable placement where applicable, the Ghidra-decompiled
+   consumer role, and family-specific relationships from the checklist.
 3. Canonicalize only proven aliases that resolve to the same semantic identity.
    Retain raw sites, decoded targets, and alias counts as evidence.
    Treat operand/read width as identity: a qword read that happens to share a
@@ -109,6 +117,11 @@ Only after semantic closure:
    the decoder and exactly-one semantic result close over their combined alias
    set. Otherwise keep successful and blocked entries explicitly separate.
 
+Use Cheat Engine for interactive bounded probes. Use the repository's driver
+transport and capture runner for complete GNames/GObjects walks, bulk reads, and
+authority-bearing captures; do not emulate those walks with thousands of MCP
+read calls.
+
 For a whole-build refresh, rerun semantic capture through
 `.agents/skills/refresh-tslgame-version/scripts/run_refresh_capture.ps1 -Mode semantic`.
 Generated offsets belong to that semantic route. Never add semantic or
@@ -117,15 +130,16 @@ post-SDK flags to the default pinned route.
 ## Verify the repository state
 
 1. Run `cargo fmt --all -- --check`.
-2. Run the focused catalog, decoder, and `LiveCapture` replay tests.
-3. Run `cargo test --all-targets` when focused tests pass.
-4. When an attached process and static program are available, rescan the exact
-   catalog string in Cheat Engine and Ghidra and perform the family-specific
-   read-only smoke check.
-5. Remove `TEMP_REFRESH`, debug-print, and manual live-research probes before
+2. Run `cargo clippy --all-targets -- -D warnings`.
+3. Run the focused catalog, decoder, and `LiveCapture` replay tests.
+4. Run `cargo test --all-targets` when focused tests pass.
+5. When an attached process and static program are available, rescan the exact
+   catalog string in Cheat Engine, decompile every accepted containing function
+   in Ghidra, and perform the family-specific read-only smoke check.
+6. Remove `TEMP_REFRESH`, debug-print, and manual live-research probes before
    final verification.
-6. Run `graphify update .` after code or documentation changes.
-7. Report the catalog change, semantic evidence, rejected candidates, test
+7. Run `graphify update .` after code or documentation changes.
+8. Report the catalog change, semantic evidence, rejected candidates, test
    results, and any verification that could not be performed.
 
 ## XeDecrypt worked example
@@ -134,8 +148,9 @@ Read the complete `XeDecrypt` section of
 `docs/research/tslgame-production-aob-research.md`. The current accepted example
 demonstrates the required distinction:
 
-- a function-level UObject-index consumer matches once in both Cheat Engine and
-  Ghidra;
+- a function-level UObject-index consumer matches once in Cheat Engine and its
+  containing static function closes the expected data flow in Ghidra's
+  decompiler;
 - its RIP-relative load at match offset `0x52` decodes the routine-storage
   research anchor;
 - a supplied zero-filled data table matches 59 times and its tail 297 times, so

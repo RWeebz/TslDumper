@@ -38,18 +38,20 @@ Keep PID and load addresses labeled ephemeral.
 
 | Adapter | Instance/process | Program/module | Exact tool/capability | Status |
 | --- | --- | --- | --- | --- |
-| Ghidra MCP | | | program identity/memory map | |
-| Ghidra MCP | | | byte read/search | |
-| Ghidra MCP | | | instructions/decompiler | |
-| Ghidra MCP | | | references | |
 | Cheat Engine MCP | | | process/module enumeration | |
-| Cheat Engine MCP | | | AOB/disassembly/read-only probes | |
+| Cheat Engine MCP | | | PE/section/address/protection reads | |
+| Cheat Engine MCP | | | bounded AOB/search/disassembly | |
+| Cheat Engine MCP | | | bounded read-only semantic probes | |
+| Ghidra MCP | | | bounded static function decompiler | |
+| Driver transport | | | complete registry walk/bulk capture | |
 | Repository | | | decoder/validator/replay entry point | |
 
-State that the Ghidra tools were resolved after connecting to the selected
-instance. Record missing capabilities as blockers. State that no Cheat Engine
-write, allocation, injection, Auto Assembler, debugger, pause, code-execution,
-or Lua tool was used.
+State that Cheat Engine owned discovery, match enumeration, disassembly, bytes,
+and live probes. State that Ghidra was used only to decompile CE-selected static
+functions and that no Ghidra search, reference, instruction-listing, memory-map,
+or byte-read tool was used. Record missing capabilities as blockers. State that
+no Cheat Engine write, allocation, injection, Auto Assembler, debugger, pause,
+code-execution, or Lua tool was used.
 
 ## Capture sessions and elevation
 
@@ -88,7 +90,7 @@ Use `changed`, `unchanged but revalidated`, `not applicable`, or `blocked`.
 
 Create one row per catalog entry, not merely one row per family.
 
-| Entry/family | Candidate AOB | Static matches | Live matches | Decoder result | Viable identities | Decision |
+| Entry/family | Candidate AOB | CE matches | Ghidra decompiled functions | Decoder result | Viable identities | Decision |
 | --- | --- | ---: | ---: | --- | ---: | --- |
 | | | | | | | |
 
@@ -99,7 +101,7 @@ note when the evidence is too large for this table.
 
 ### Static recovery trace
 
-| Entry/family | Semantic anchor | Ghidra consumer/data flow | Rejection witness | Candidate window |
+| Entry/family | CE search/anchor | Ghidra-decompiled consumer/data flow | Rejection witness | CE byte window |
 | --- | --- | --- | --- | --- |
 | | | | | |
 
@@ -117,14 +119,19 @@ bootstrap, reflection, name, runtime, or safety assumption.
 
 For GNames, include:
 
-| Field | Root-relative offset | Ghidra load/width | CE low dword | CE high dword | 4-byte decode | 8-byte decode | Decision |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
-| Element count | | | | | | | |
-| Chunk count | | | | | | | |
+| Field | Root-relative offset | CE load/width | Ghidra-decompiled use | CE low dword | CE high dword | 4-byte decode | 8-byte decode | Decision |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Element count | | | | | | | | |
+| Chunk count | | | | | | | | |
 
 Record `inner_storage_rva` and its resume operation separately as root-walk
 evidence. Cite the padding-poison replay that proves detached count reads do not
 depend on adjacent bytes.
+
+For legacy consumers, record `GNAMES_PTR_READ` as the derived
+`GNAMES.chunks_member_offset` compatibility projection. Record the driver/CE
+smoke check that resolves name IDs 1, 2, and 3 to `ByteProperty`, `IntProperty`,
+and `BoolProperty`; never preserve their live class addresses as constants.
 
 For every unreflected native field or candidate compatibility mirror, include:
 
@@ -189,10 +196,12 @@ discovery input.
 | Gate | Command/tool | Result |
 | --- | --- | --- |
 | Formatting | `cargo fmt -- --check` | |
+| Lints | `cargo clippy --all-targets -- -D warnings` | |
 | Focused tests | | |
 | Full tests | `cargo test --all-targets` | |
-| Static rescan | | |
-| Live read-only rescan | | |
+| CE bounded rescan | AOB/search limit 100 where supported | |
+| Ghidra static decompilation | accepted/rejected containing functions | |
+| Live read-only probes/driver capture | | |
 | Surface snapshot diff | | |
 | Temporary-probe cleanup | `rg -n "TEMP_REFRESH|operator research output|manual current-build.*research|DEBUG-.*refresh" src tests` | |
 | Semantic artifact set | capture state plus required files | |

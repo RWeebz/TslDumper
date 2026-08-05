@@ -1,4 +1,4 @@
-# Ghidra MCP and Cheat Engine MCP build-refresh walkthrough
+# Cheat Engine-first and Ghidra-decompiler build-refresh walkthrough
 
 Use this procedure to rediscover TslGame build-sensitive facts. Do not copy a
 previous build's RVA, member offset, key, transform, layout, or match index into
@@ -9,9 +9,9 @@ independently recovered result; it may not nominate or rank one.
 
 1. [Safety and authority](#1-safety-and-authority)
 2. [Open and lock one build](#2-open-and-lock-one-build)
-3. [Discover Ghidra MCP capabilities](#3-discover-ghidra-mcp-capabilities)
+3. [Discover the bounded MCP capabilities](#3-discover-the-bounded-mcp-capabilities)
 4. [Recover a candidate from static semantics](#4-recover-a-candidate-from-static-semantics)
-5. [Build and cross-scan an AOB](#5-build-and-cross-scan-an-aob)
+5. [Build and scan an AOB](#5-build-and-scan-an-aob)
 6. [Decode every match](#6-decode-every-match)
 7. [Close the candidate with live semantics](#7-close-the-candidate-with-live-semantics)
 8. [Family walkthroughs](#8-family-walkthroughs)
@@ -27,12 +27,16 @@ independently recovered result; it may not nominate or rank one.
   disassembly, address information, protection queries, and memory reads only.
 - Never call Cheat Engine tools for writes, allocation, injection, Auto
   Assembler, debugger control, pausing, code execution, or Lua evaluation.
+- Use Ghidra only to select/open the matching static program and decompile a
+  bounded function nominated by Cheat Engine evidence. Do not use Ghidra byte
+  search, references, instruction listing, memory-map inspection, or byte reads.
 - Treat every PID, virtual address, load base, and live pointer as ephemeral
   evidence. Record a module-relative RVA only in build-scoped research, never
   as semantic selection input.
-- Treat Ghidra and Cheat Engine as independent research adapters. The Pattern
-  Catalog enumerates typed candidates; repository decoders and exactly-one live
-  semantic validation establish Current-Invocation Semantic Authority.
+- Treat the Ghidra decompiler as static role evidence and Cheat Engine as the
+  primary enumeration/live adapter. The Pattern Catalog enumerates typed
+  candidates; repository decoders and exactly-one live semantic validation
+  establish Current-Invocation Semantic Authority.
 - Use the capture runner documented in `capture-runner.md` for repository
   captures. Check Windows elevation during the baseline phase and never launch
   more than one pending sudo/UAC handoff.
@@ -72,7 +76,12 @@ Verify `MZ`, read `e_lfanew`, then decode the PE signature, COFF timestamp, and
 optional-header `SizeOfImage`. These are PE-format fields, not TslGame offsets.
 Reject malformed or truncated headers.
 
-### 2.2 Open the matching static program
+### 2.2 PE-dump first, then open the matching static program
+
+Create the build-scoped PE dump before Ghidra analysis. Record its path,
+timestamp, image size, `.text` identity, and hash. The dumped image is the
+static handoff for this workflow; do not begin by searching an unrelated open
+program.
 
 Start with:
 
@@ -98,8 +107,8 @@ its filename matches.
 
 ### 2.3 Prove static/live identity
 
-Use the capability-discovery procedure below to obtain Ghidra program-info,
-memory-map, and byte-read tools. Record:
+Use Cheat Engine PE reads plus the dumped file and Ghidra's selected-program
+identity. Record:
 
 - program path and executable path;
 - image base and image range;
@@ -108,28 +117,35 @@ memory-map, and byte-read tools. Record:
 - SHA-256 of the authorized static file; and
 - the live module path, PID, base, and size.
 
-Compare the Ghidra and Cheat Engine PE-header bytes and at least one candidate
-code window byte-for-byte. Explain any mapped-image versus file-layout
-difference. Do not proceed when the timestamp, image size, `.text` identity, or
-inspected code bytes identify different builds.
+Compare the dump and Cheat Engine PE identity and at least one candidate code
+window byte-for-byte. Ghidra must be opened on that same dump. Explain any
+mapped-image versus file-layout difference. Do not proceed when the timestamp,
+image size, `.text` identity, or inspected code bytes identify different builds.
 
-## 3. Discover Ghidra MCP capabilities
+## 3. Discover the bounded MCP capabilities
 
-Ghidra analysis tools are registered dynamically after connecting to an
-instance. Never hardcode their names into this workflow. Search the connected
-instance's catalog with short capability queries:
+Resolve Cheat Engine capabilities first and reuse them for the build:
 
 ```text
-mcp__ghidra_mcp__search_tools({query: "program info", limit: 10})
-mcp__ghidra_mcp__search_tools({query: "memory blocks", limit: 10})
-mcp__ghidra_mcp__search_tools({query: "read bytes", limit: 10})
-mcp__ghidra_mcp__search_tools({query: "search bytes", limit: 10})
-mcp__ghidra_mcp__search_tools({query: "instructions", limit: 10})
-mcp__ghidra_mcp__search_tools({query: "decompile", limit: 10})
-mcp__ghidra_mcp__search_tools({query: "references", limit: 10})
+process/module enumeration
+AOB module scan with a bounded result limit
+bounded disassembly
+address/section/protection information
+bounded byte, integer, pointer, and string reads
 ```
 
-For each required capability:
+Start scans and tool searches with a limit of 100 whenever supported. When a
+result says it is truncated, paginate or refine while retaining the earlier
+accounting. Never retry a timed-out bounded search without a limit.
+
+Ghidra analysis tools are registered dynamically after connecting. Resolve only
+the decompiler capability with a short query:
+
+```text
+mcp__ghidra_mcp__search_tools({query: "decompile", limit: 10})
+```
+
+For the decompiler:
 
 1. Select the smallest read-only tool whose returned schema fits the task.
 2. Load its group with `mcp__ghidra_mcp__load_tool_group` if the search result
@@ -138,10 +154,10 @@ For each required capability:
 4. Record the exact selected tool name and argument schema in the evidence note.
 5. Use the returned schema exactly; do not guess argument names.
 
-Require tools for program identity, memory blocks, byte reads, wildcard byte
-search, instruction listing, decompilation, and incoming/outgoing references.
-If `search_tools` returns no matches, first verify that `connect_instance`
-succeeded. Stop rather than substituting remembered tool names.
+Do not resolve or invoke Ghidra byte search, reference search, instruction
+listing, memory-map, or byte-read tools. If decompiler search returns no match,
+first verify that `connect_instance` succeeded. Static promotion is blocked
+until bounded function decompilation works.
 
 Resolve this capability map once per connected build and reuse it across every
 family. Re-resolve only after the instance, program, or loaded tool groups
@@ -157,25 +173,28 @@ Repeat this loop for every catalog entry and every pinned locator:
 2. Read the family research listed by `$refresh-pattern-catalog`. Extract only
    stable behavioral anchors: caller/callee roles, branch relationships,
    register flow, data structure relationships, and downstream consumers.
-3. Locate the new consumer independently. Prefer reference traversal,
-   call-graph neighborhoods, stable strings or imports, repeated operand shape,
-   and decompiler data flow. Use an old address only after independent recovery
-   to measure relocation or confirm equivalence.
-4. Inspect the complete containing function and all relevant callers/callees.
-   A plausible isolated load, store, mask, or table is not a role proof.
+3. Locate candidate consumers through bounded Cheat Engine AOB scans and
+   disassembly. Convert each live address to a module-relative RVA, map that RVA
+   into the dumped static image, and decompile the containing function in
+   Ghidra. Use an old address only after independent recovery to measure
+   relocation or confirm equivalence.
+4. Decompile the complete containing function and any additional bounded
+   function nominated by its calls. A plausible isolated CE load, store, mask,
+   or table is not a role proof.
 5. Trace each candidate value from its load or computation to its immediate
    consumer. Record source register, width, signedness, transform order, branch
    control, RIP-relative target, and downstream use.
 6. Find at least one rejection witness: a nearby instruction or function with a
    similar byte shape but the wrong data flow. This prevents overfitting the AOB
    to a single positive site.
-7. Save the minimal static window that contains the role-defining data flow.
+7. Save the minimal CE byte/disassembly window and the corresponding bounded
+   Ghidra decompilation that contain the role-defining data flow.
 
-Use static decompilation to understand the function and instruction listings to
-derive exact bytes. When they disagree, trust neither until the instruction
-boundaries and types are corrected.
+Use Ghidra decompilation to understand the function. Derive exact bytes and
+instruction boundaries from Cheat Engine. When CE disassembly and decompiled
+types disagree, trust neither until the role and operand width are reconciled.
 
-## 5. Build and cross-scan an AOB
+## 5. Build and scan an AOB
 
 ### 5.1 Classify every byte
 
@@ -194,14 +213,7 @@ Do not wildcard until one match remains. Start from semantics, then measure
 match cardinality. Conversely, do not fix a current key or displacement merely
 because it makes the pattern unique.
 
-### 5.2 Scan in Ghidra
-
-Call the dynamically discovered wildcard byte-search tool against executable
-memory blocks. Record the exact pattern, block scope, raw match count, every
-match address, containing function, and instruction alignment. Inspect every
-match with the selected instruction/decompiler tools.
-
-### 5.3 Scan the live module
+### 5.2 Scan the live module
 
 Use the same pattern, without converting it to a second syntax:
 
@@ -212,8 +224,11 @@ mcp__cheatengine_mcp__aob_scan_module({
 })
 ```
 
-Do not use the `*_unique` variant as an acceptance shortcut. Paginate or refine
-only when the returned result is explicitly truncated. For every match call:
+Pass `limit: 100` or the adapter's equivalent only when the discovered schema
+supports it. If no result-bound parameter exists, first narrow the executable
+section/window or strengthen the semantic prefix before scanning. Do not
+use the `*_unique` variant as an acceptance shortcut. Paginate or refine only
+when the returned result is explicitly truncated. For every match call:
 
 ```text
 mcp__cheatengine_mcp__get_address_info({address: "<match>", include_modules: true, include_sections: true})
@@ -222,12 +237,13 @@ mcp__cheatengine_mcp__disassemble({address: "<match>", count: <bounded instructi
 mcp__cheatengine_mcp__read_memory({address: "<match>", size: <exact candidate window>})
 ```
 
-Require static/live match counts, RVAs, instruction boundaries, and bytes to
-agree. Investigate a mismatch before changing the pattern.
+Require every CE match to have an accounted RVA, instruction boundary, exact
+byte window, repository decoder result, and containing-function decompilation.
+Investigate a CE/decompiler role mismatch before changing the pattern.
 
-When several families are ready, batch independent static searches and live AOB
-scans in the same MCP round trip where the adapter permits it. Keep each
-family's raw matches and decoder results separate in evidence.
+Prefer one family and one bounded scan at a time so a broad request cannot time
+out and discard unrelated progress. Keep each family's raw matches and decoder
+results separate in evidence.
 
 ## 6. Decode every match
 
@@ -249,8 +265,9 @@ validator, add that seam and its fixture before catalog promotion.
 2. Capture exact bytes as a positive replay fixture and add truncated,
    malformed, out-of-range, and alias/ambiguity negatives.
 3. For each RIP-relative instruction, independently verify
-   `target = next_instruction + sign_extended_displacement` in both disassembly
-   views. This check audits the decoder; it does not replace it.
+   `target = next_instruction + sign_extended_displacement` from the CE bytes
+   and disassembly, then confirm the target's role in Ghidra's decompilation.
+   This check audits the decoder; it does not replace it.
 4. Record every decoded storage target, pointer recipe, transform program,
    layout tuple, or direct-store target with its raw-site provenance.
 5. Canonicalize sites only when their complete typed decoded identity is equal.
@@ -285,13 +302,13 @@ equality, or familiar string is insufficient.
 
 ### 8.1 XeDecrypt
 
-1. In Ghidra, recover consumers that load or guard a callable routine through
-   storage and then apply it to pointer-shaped values. Trace RIP-relative
-   storage, optional keyed slots, key materialization, calling convention, and
-   bounded function extent.
+1. In Cheat Engine, enumerate bounded consumer candidates that load or guard a
+   callable routine through storage. Decompile each containing function in
+   Ghidra and trace RIP-relative storage, optional keyed slots, key
+   materialization, calling convention, and bounded function extent.
 2. Reject zero-filled/repeated tables and bare prologues that lack the consumer
    relationship. Treat data signatures as navigation only.
-3. Cross-scan the consumer AOB, decode every storage/ABI candidate, and
+3. Scan the consumer AOB in Cheat Engine, decode every storage/ABI candidate, and
    canonicalize aliases only when routine entry points, keyed roles, ABI shape,
    and executable extent agree.
 4. In Cheat Engine, read storage and routine bytes, confirm executable
@@ -301,9 +318,11 @@ equality, or familiar string is insufficient.
 
 ### 8.2 GNames
 
-1. In Ghidra, recover FName accessors or constructors whose data flow exposes
-   ordered root dereferences, count/chunk relationships, and entry lookup. Trace
-   the complete root recipe rather than one intermediate global.
+1. In Cheat Engine, enumerate FName accessor/constructor candidates and inspect
+   their bounded disassembly. Decompile the containing functions in Ghidra and
+   retain those whose data flow exposes ordered root dereferences, count/chunk
+   relationships, and entry lookup. Trace the complete root recipe rather than
+   one intermediate global.
 2. Find the coherent consumers of the element and chunk counts. Record the exact
    load instructions, operand sizes, signedness, and downstream comparisons.
    An accessor that reads only `root + chunks_offset` does not prove either
@@ -319,7 +338,8 @@ equality, or familiar string is insufficient.
    readable bounded chunks.
 6. If dword and qword candidates produce the same complete geometry, retain the
    narrowest sufficient semantic read and preserve the alias in evidence. Do
-   not promote a build-pinned width until Ghidra's consumer operand size agrees.
+   not promote a build-pinned width until CE instruction width and the Ghidra
+   decompiled use agree.
 7. Resolve samples across multiple chunks through the decoded entry layout.
    Require valid headers/payloads and independent Unreal anchors including
    `None`; printability alone is not acceptance.
@@ -328,11 +348,17 @@ equality, or familiar string is insufficient.
    the poisoned field.
 9. Normalize duplicate consumers only when their full root recipe and live pool
    identity agree.
+10. When publishing legacy external compatibility constants, derive
+    `GNAMES` from the accepted `inner_storage_rva` only for a consumer that
+    explicitly resumes at that checkpoint, and derive `GNAMES_PTR_READ` from
+    `chunks_member_offset`. Validate IDs `1`, `2`, and `3` as `ByteProperty`,
+    `IntProperty`, and `BoolProperty`; do not hard-code live class addresses.
 
 ### 8.3 GObjects
 
-1. In Ghidra, start from consumers that decode a UObject InternalIndex and
-   compare it with a global count. Trace the coherent nearby array storage,
+1. In Cheat Engine, enumerate bounded consumers that decode a UObject
+   InternalIndex and compare it with a global count. Decompile each containing
+   function in Ghidra and trace the coherent nearby array storage,
    count/capacity relationship, and item access; do not combine globals from
    unrelated functions.
 2. Decode array storage and count relationships from every matching site.
@@ -344,9 +370,10 @@ equality, or familiar string is insufficient.
 
 ### 8.4 UObjectLayout
 
-1. In Ghidra, recover repeated UObject consumers for InternalIndex, Class,
-   FName index/number, Outer, flags, object size, and every transform. Follow
-   each decoded field to its role-specific consumer; adjacency is insufficient.
+1. Use Cheat Engine to enumerate repeated UObject consumer sites for
+   InternalIndex, Class, FName index/number, Outer, flags, object size, and every
+   transform. Decompile their containing functions in Ghidra and follow each
+   decoded field to its role-specific consumer; adjacency is insufficient.
 2. Construct one coherent layout tuple per consumer family. Never build a
    cross-product from individually plausible offsets or transforms.
 3. In Cheat Engine, apply each tuple to several exact GObjects members spread
@@ -358,7 +385,8 @@ equality, or familiar string is insufficient.
 
 ### 8.5 ReflectionLayout
 
-1. Classify the current reflection ABI before decoding member roles. In Ghidra,
+1. Classify the current reflection ABI before decoding member roles. Enumerate
+   bounded consumer sites in Cheat Engine, then use Ghidra decompilation to
    recover coherent aggregate link walks, property link/setup-offset consumers,
    enum-name consumers, Boolean encoding, and native-dispatch FunctionFlags
    consumers.
@@ -375,10 +403,11 @@ equality, or familiar string is insufficient.
 
 ### 8.6 GWorld
 
-1. In Ghidra, recover world-lifecycle code and enumerate its direct
-   RIP-relative stores. Preserve all store targets that fit the closed decoder;
+1. Use Cheat Engine to enumerate bounded direct RIP-relative store candidates in
+   world-lifecycle code. Decompile each containing function in Ghidra to prove
+   its lifecycle role. Preserve all store targets that fit the closed decoder;
    do not pick the most familiar address.
-2. Cross-scan and decode every direct-store target. Canonicalize sites only when
+2. Scan and decode every direct-store target in Cheat Engine. Canonicalize sites only when
    they identify the same typed storage recipe.
 3. In Cheat Engine, read each candidate storage using its decoded Raw/Xe recipe.
    Require the result to be the exact retained `World` identity.
@@ -401,9 +430,9 @@ equality, or familiar string is insufficient.
 3. Close the candidate through its role-specific grammar: exact retained
    GObjects identities where applicable, array Data/Count/Capacity bounds,
    pointer-element recipes, ownership, ordering, and required head or class
-   identities. Use Ghidra consumers to prove width, recipe, and downstream use
-   when such code evidence exists; a readable Cheat Engine value is not a role
-   proof by itself.
+   identities. Use CE instruction width and Ghidra-decompiled consumers to prove
+   recipe and downstream use when code evidence exists; a readable Cheat Engine
+   value is not a role proof by itself.
 4. When reflection already declares the role, keep that coordinate primary. An
    unreflected coordinate holding the same encrypted qword or decoded pointer is
    only a mirror candidate until the complete typed identity and recipe agree.
@@ -434,7 +463,8 @@ Promote a family only when all gates are green:
 1. static and live image identity agrees;
 2. the semantic consumer is explained;
 3. the AOB has a byte-level wildcard rationale;
-4. both tools report accounted match sets;
+4. Cheat Engine reports one complete bounded match set and every containing
+   function has an accounted Ghidra decompilation;
 5. the closed decoder handles every raw match;
 6. aliases normalize by complete typed identity;
 7. exactly one distinct candidate passes all live invariants;
@@ -461,12 +491,12 @@ unresolved ambiguity. Preserve the investigation either way.
 
 In the build-scoped research note, include:
 
-- exact Ghidra instance/project/program and selected dynamic tool names;
+- exact Ghidra instance/project/program and selected decompiler tool name;
 - exact Cheat Engine process/module identity and read-only declaration;
 - static/live PE and `.text` identity comparison;
 - semantic anchor and complete consumer/data-flow explanation;
 - candidate AOB plus fixed/wildcard rationale;
-- all static/live raw matches and containing functions;
+- all CE raw matches, bytes, disassembly, and containing static functions;
 - decoder output for every match and alias normalization;
 - bounded live probe observations and sample counts;
 - accepted identity or explicit rejection/blocker;

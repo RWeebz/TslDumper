@@ -1,6 +1,6 @@
 ---
 name: refresh-tslgame-version
-description: Rediscover and refresh this repository for a newly updated TslGame build by walking Ghidra MCP static analysis and read-only Cheat Engine MCP live validation, then updating Reviewed Build-Pinned SDK Authority, the semantic Pattern Catalog, non-AOB discovery envelopes including unreflected native fields and compatibility mirrors, canonical names, selectors, fixtures, tests, and research evidence. Use when a TslGame update causes a pinned identity mismatch, stale or ambiguous AOBs, semantic capture failures, changed reflection/runtime layouts, uncertain native fields or mirrors, or a request to recover, onboard, or certify a complete new game version rather than copy old offsets or refresh one locator family.
+description: Rediscover and refresh this repository for a newly updated TslGame build with Cheat Engine MCP as the primary process, module, AOB, disassembly, and bounded live-memory research tool; use Ghidra MCP only to decompile static functions selected from Cheat Engine evidence. Then update Reviewed Build-Pinned SDK Authority, the semantic Pattern Catalog, non-AOB discovery envelopes, compatibility projections, canonical names, selectors, fixtures, tests, and research evidence. Use when a TslGame update causes a pinned identity mismatch, stale or ambiguous AOBs, semantic capture failures, changed reflection/runtime layouts, uncertain native fields or mirrors, or a request to recover, onboard, or certify a complete new game version.
 ---
 
 # Refresh TslGame Version
@@ -19,17 +19,19 @@ build-pinned and current-invocation semantic authority models separate.
 4. Read [references/version-surfaces.md](references/version-surfaces.md) and the
    latest hardcoded/pattern audit under `docs/research/`.
 5. Read [references/mcp-build-refresh-walkthrough.md](references/mcp-build-refresh-walkthrough.md)
-   completely before opening a Ghidra program or attaching Cheat Engine. Use
-   its capability-discovery step rather than assuming dynamic Ghidra tool names.
+   completely before attaching Cheat Engine or opening Ghidra. Keep its tool
+   boundary: Cheat Engine owns discovery/scanning/live reads; Ghidra only
+   decompiles bounded static functions selected by module-relative CE evidence.
 6. Read [references/capture-runner.md](references/capture-runner.md) before the
    first live capture. Use its deterministic launcher instead of assembling
    elevated commands by hand.
 7. Inspect the worktree and preserve unrelated changes. Never treat dirty graph
    output as a reason to skip graph queries.
-8. Smoke-test both adapters before building or capturing: identify one reachable
-   Ghidra instance/program and one reachable Cheat Engine process/module. Record
-   the result once in the evidence note. If either bridge is unavailable, stop
-   live/static promotion immediately and continue only explicitly offline work.
+8. Smoke-test Cheat Engine first: identify the process/module and perform one
+   bounded read. Then identify one reachable Ghidra instance/program and prove
+   that one CE-derived function RVA can be decompiled. Record the result once.
+   Missing CE blocks live promotion; missing Ghidra blocks static promotion but
+   does not forbid explicitly labeled CE-only evidence collection.
 
 ## Define completion before changing code
 
@@ -62,25 +64,34 @@ gate remains blocked.
 
 ## Preflight capture and elevation
 
-1. Choose unique output paths for the pinned baseline, semantic iterations, and
+1. Perform `pe-dump` first into a build-scoped output directory. Record the
+   dumped file, PE timestamp, image size, and hash before pattern research or
+   Ghidra import. Do not begin with a broad MCP search.
+
+   ```text
+   cargo run -- pe-dump --memory-transport driver --driver 127.0.0.1:9095 --process TslGame.exe --output <build-output>/TslGame_dump.exe
+   ```
+
+   Change the transport only when the user selected another supported route.
+2. Choose unique output paths for the pinned baseline, semantic iterations, and
    final pinned acceptance. Never reuse one output directory across authority
    routes.
-2. Render both commands without attachment:
+3. Render both commands without attachment:
 
    ```text
    pwsh -NoProfile -File .agents/skills/refresh-tslgame-version/scripts/run_refresh_capture.ps1 -Mode semantic -Output <semantic-output> -PlanOnly
    pwsh -NoProfile -File .agents/skills/refresh-tslgame-version/scripts/run_refresh_capture.ps1 -Mode pinned -Output <pinned-output> -PlanOnly
    ```
 
-3. Use the same launcher for every actual live capture. It builds once, requests
+4. Use the same launcher for every actual live capture. It builds once, requests
    Windows elevation when needed, records `<output>.capture-state.json`, logs to
    `<output>.capture.log`, and validates the route-specific artifact set.
-4. Check elevation at the first baseline capture, not at the final release gate.
+5. Check elevation at the first baseline capture, not at the final release gate.
    If the state remains `awaiting_elevation` and no elevated child or dumper
    starts, do not start another sudo process. Ask the user to approve UAC or run
    the exact launcher from an administrator PowerShell 7 session. Continue only
    offline/static work until that handoff closes.
-5. Never add `--generate`, a selection manifest, a Pattern Catalog, or semantic
+6. Never add `--generate`, a selection manifest, a Pattern Catalog, or semantic
    runtime options to pinned mode. Semantic mode owns offset generation; pinned
    mode intentionally stops after transactional SDK publication.
 
@@ -88,24 +99,33 @@ gate remains blocked.
 
 Execute the walkthrough in this order for the new build:
 
-1. Resolve the live Cheat Engine process and static Ghidra program, then prove
-   they represent the same PE image before inspecting candidate values.
-2. Discover the Ghidra analysis tools exposed by the connected instance and
-   record their exact names. Stop if byte search, instruction/decompiler,
-   reference, memory-map, or byte-read capabilities are unavailable.
+1. Resolve the live Cheat Engine process/module, verify its PE identity, and
+   bind it to the first PE dump. Then open that dump in Ghidra for decompilation.
+2. Resolve only the Ghidra decompiler capability. Do not use Ghidra byte search,
+   reference search, instruction listing, memory reads, or pattern scanning.
+   Resolve Cheat Engine process/module, AOB, disassembly, protection, address,
+   and bounded read capabilities instead.
 3. Reproduce the old catalog and pinned failures without seeding the recovery
    with old RVAs, offsets, keys, transforms, match indices, or generated output.
-4. Recover each target from its semantic consumer and data flow in Ghidra;
-   construct an explained candidate AOB; scan it in both tools; decode every
-   match; and exercise the family-specific live probes through read-only Cheat
-   Engine reads and the repository's typed validator.
-5. Require one distinct live-semantic identity after equivalent aliases are
+4. Use Cheat Engine to enumerate candidate AOBs, inspect bounded disassembly,
+   read exact bytes, and perform live probes. Start every search at a maximum of
+   100 results where the adapter supports a limit; paginate or refine when the
+   result is truncated, and never retry the same search unbounded after timeout.
+5. Convert CE addresses to module-relative RVAs and use Ghidra only to decompile
+   the containing static functions. Use the decompiler to explain consumer data
+   flow and rejection witnesses; return to CE for all additional searches,
+   bytes, instructions, match enumeration, and memory observations.
+6. Decode every CE match with the repository-owned decoder and close each
+   candidate with bounded CE reads plus the repository's typed validator. Use
+   the repository driver transport for complete registry walks or bulk capture;
+   do not turn Cheat Engine into an unbounded GNames/GObjects dumper.
+7. Require one distinct live-semantic identity after equivalent aliases are
    normalized. Preserve zero-match, rejected, and ambiguous investigations.
-6. Treat operand width as part of a typed identity. In particular, never infer a
+8. Treat operand width as part of a typed identity. In particular, never infer a
    GNames count width from a successful wider read: its high bytes may be
    padding. Prove the load width statically, inspect both dwords live, and retain
    the narrowest sufficient semantic read when 4-byte and 8-byte probes alias.
-7. Promote only facts that crossed the complete static, decode, live-semantic,
+9. Promote only facts that crossed the complete static, decode, live-semantic,
    replay, and authority-specific gates described by the walkthrough.
 
 Do not invoke Cheat Engine write, allocation, injection, Auto Assembler,
@@ -155,12 +175,13 @@ family against the new build:
 - GWorld
 
 For each family, follow the matching family section in the MCP walkthrough.
-Record both static and live match counts, decode every match, retain rejected
-candidates, canonicalize only proven aliases, and require exactly one
-live-semantic identity. Refresh the AOB and closed decoder grammar as one
-contract. If the current decoder cannot express the new instruction shape, make
-that a separately reviewed code-and-fixture change; never embed extraction logic
-or an accepted address in YAML.
+Record the complete bounded CE match set and the Ghidra decompilation result for
+each containing function; decode every match, retain rejected candidates,
+canonicalize only proven aliases, and require exactly one live-semantic
+identity. Refresh the AOB and closed decoder grammar as one contract. If the
+current decoder cannot express the new instruction shape, make that a separately
+reviewed code-and-fixture change; never embed extraction logic or an accepted
+address in YAML.
 
 ## Revalidate non-AOB discovery
 
@@ -225,6 +246,12 @@ never generate, rank, select, or repair semantic discovery.
    aliases, and selected layout losslessly.
 3. Never write resolved numeric offsets into the selection manifest.
 4. Re-prove that the full semantic route rejects a supplied selection manifest.
+5. Treat legacy external GNames scalars as named projections, not independent
+   discoveries: external `GNAMES` may map to the accepted
+   `GNAMES_INNER_STORAGE` checkpoint when that consumer resumes there, while
+   `GNAMES_PTR_READ` maps to `GNAMES.chunks_member_offset`. Validate the reader
+   with name IDs `1 = ByteProperty`, `2 = IntProperty`, and
+   `3 = BoolProperty`; never hard-code their ephemeral live class addresses.
 
 ## Refresh evidence, tests, and duplicate surfaces
 
@@ -244,24 +271,27 @@ never generate, rank, select, or repair semantic discovery.
 ## Run integrity gates
 
 1. Run `cargo fmt --all -- --check`.
-2. Run focused pinned, catalog, decoder, bootstrap, reflection, runtime, and
+2. Run `cargo clippy --all-targets -- -D warnings` so commit hooks do not expose
+   avoidable lint failures after the expensive refresh.
+3. Run focused pinned, catalog, decoder, bootstrap, reflection, runtime, and
    `LiveCapture` replay tests affected by the diff.
-3. For every changed GNames count recipe, require a replay whose valid 32-bit
+4. For every changed GNames count recipe, require a replay whose valid 32-bit
    counts have nonzero adjacent padding; an accidental 8-byte count read must
    fail that fixture.
-4. Run `cargo test --all-targets` after focused tests pass.
-5. Rescan the exact accepted catalog strings in both static and live tools and
-   perform read-only family smoke checks when those tools are available.
-6. Remove temporary probes and verify none remain:
+5. Run `cargo test --all-targets` after focused tests pass.
+6. Rescan the exact accepted catalog strings in Cheat Engine, decompile each
+   accepted containing function in Ghidra, and perform bounded read-only family
+   smoke checks.
+7. Remove temporary probes and verify none remain:
 
    ```text
    rg -n "TEMP_REFRESH|operator research output|manual current-build.*research|DEBUG-.*refresh" src tests
    ```
 
-7. Run the post-edit surface snapshot, compare it with
+8. Run the post-edit surface snapshot, compare it with
    `scripts/compare_version_surfaces.py`, and account for every difference.
-8. Run `graphify update .` after code or documentation changes.
-9. Inspect the final diff for copied RVAs, offsets, keys, transforms, generated
+9. Run `graphify update .` after code or documentation changes.
+10. Inspect the final diff for copied RVAs, offsets, keys, transforms, generated
    output, or reference-project values entering semantic inputs.
 
 ## Report the authorization boundary

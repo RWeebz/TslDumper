@@ -697,6 +697,22 @@ reflection:
           owner_kind: class
           owner: ItemPackage
           property: Items
+  - name: DROPPED_ITEM_GROUP_MANAGER
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslGameModeBase
+          property: DroppedItemGroupManager
+  - name: DROPPED_ITEM_GROUP_ACTORS
+    selector:
+      kind: exact_path
+      path:
+        - package: TslGame
+          owner_kind: class
+          owner: TslDroppedItemGroupManager
+          property: AttachedItems
   - name: ATTACHED_ITEMS
     selector:
       kind: exact_path
@@ -1393,6 +1409,10 @@ layout:
         - FIRING_ATTACH_POINT
         - SCOPING_ATTACH_POINT
         - WEAPON_CONFIG_WEAPON_CLASS
+    - name: Dropped Item Collections
+      items:
+        - DROPPED_ITEM_GROUP_MANAGER
+        - DROPPED_ITEM_GROUP_ACTORS
         - ITEM_PACKAGE_ITEMS
     - name: Vehicles
       items:
