@@ -8,7 +8,7 @@ keeps each authority route in a separate output directory.
 
 | Mode | Launcher behavior | Successful artifacts |
 | --- | --- | --- |
-| `semantic` | Adds `--semantic-discovery`, the reviewed Pattern Catalog, the selection manifest, and `--generate` | SDK dumps/index plus `offsets.rs`, provenance, and discovery report |
+| `semantic` | Adds `--semantic-discovery`, the reviewed Pattern Catalog, and `--generate`; the fixed publication route intentionally excludes the selection manifest | SDK dumps/index plus `offsets.rs`, provenance, and discovery report |
 | `pinned` | Uses the default build-pinned route and refuses semantic/post-SDK options | Transactional SDK dumps/index and canonical overlay; no offsets |
 
 Render a command without building, elevating, attaching, or writing state:

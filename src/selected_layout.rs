@@ -12,11 +12,12 @@ pub const CORE_GROUP: &str = "Core";
 pub const UNASSIGNED_GROUP: &str = "Unassigned";
 pub const DECRYPT_NAME_INDEX: &str = "DecryptNameIndex";
 pub const DECRYPT_NAME_NUMBER: &str = "DecryptNameNumber";
-pub const CORE_ITEMS: [&str; 8] = [
+pub const CORE_ITEMS: [&str; 9] = [
     "XENUINE_DECRYPT",
     "UWORLD",
     "GNAMES",
     "GNAMES_INNER_STORAGE",
+    "GNAMES_PTR_READ",
     "CHUNK_SIZE",
     "GOBJECTS",
     "GOBJECTS_ARRAY_STORAGE",

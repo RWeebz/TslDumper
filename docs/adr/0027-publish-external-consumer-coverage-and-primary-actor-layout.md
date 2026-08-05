@@ -36,7 +36,8 @@ Semantic Discovery, deterministic composition, an explicit compatibility
 mapping, or a typed unresolved Runtime Discovery requirement. Unknown,
 missing, duplicate, or changed mappings fail validation. The legacy GNames
 scalar maps to the complete `GNAMES` recipe and its separately validated inner
-checkpoint; `GNAMES_PTR_READ` maps to typed root operations; `LOCAL_PLAYER`
+checkpoint; `GNAMES_PTR_READ` maps to the typed recipe's derived
+chunks-pointer member-offset projection; `LOCAL_PLAYER`
 maps to the canonical `LOCAL_PLAYERS` array; the flattened Actors entry maps to
 the complete Actor List split; and `MESH_3P` maps to `MESH_3P_WEAPON`.
 

@@ -3015,6 +3015,39 @@ mod tests {
         }
     }
 
+    fn refreshed_build_module() -> CapturedModule {
+        CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A70_5790,
+                image_size: 0x19C6_6000,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".text.reflection-20260805".into(),
+                    rva: 0x0064_F2C0,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/reflection_layout/current_build_20260805_linker.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.setup-offset-20260805".into(),
+                    rva: 0x00A9_766C,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/reflection_layout/current_build_20260805_setup_offset.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.function-flags-20260805".into(),
+                    rva: 0x002C_C186,
+                    bytes: parse_hex(include_str!(
+                        "../tests/fixtures/reflection_layout/current_build_20260805_function_flags.hex"
+                    )),
+                },
+            ],
+            writable_sections: Vec::new(),
+        }
+    }
+
     fn former_generic_function_flag_nominations(
         module: &CapturedModule,
         site_rva: u32,
@@ -3882,6 +3915,43 @@ mod tests {
             .expect("varied EFunctionFlags semantics must reject the small non-flag member");
 
         assert_eq!(selected.value.ufunction_flags, 0xE8);
+    }
+
+    #[test]
+    fn refreshed_reflection_sites_recover_setup_offset_and_function_flags() {
+        let module = refreshed_build_module();
+        let catalog = reflection_catalog_where(&module, |entry| entry.id.ends_with("-v5"));
+        let entries = catalog
+            .entries_for(PatternTargetKind::ReflectionLayout)
+            .collect::<Vec<_>>();
+        let facts =
+            decoded_reflection_facts(&module, &entries).expect("decode refreshed reflection facts");
+
+        assert_eq!(
+            facts.function_flags_consumers,
+            BTreeSet::from([FunctionFlagsConsumerFact {
+                site_rva: 0x002C_C186,
+                member_offset: 0xE8,
+            }])
+        );
+        assert_eq!(facts.property_offset_programs.len(), 1);
+        assert_eq!(
+            facts.property_offset_programs[0].shape(),
+            PropertyOffsetProgramShape {
+                selector_offset: 0x50,
+                selector_modulus: 50,
+                storage_offsets: [0x66, 0x64, 0x6C, 0x65],
+                array_dim_offset: 0x38,
+                element_size_offset: 0x60,
+            }
+        );
+        assert_eq!(
+            facts.property_offset_programs[0].shape().selector_offset,
+            0x50
+        );
+        for offset in [0x98, 0xB0, 0xC0, 0xE8, 0xF0] {
+            assert!(facts.offsets.contains(&offset), "missing +0x{offset:X}");
+        }
     }
 
     #[test]

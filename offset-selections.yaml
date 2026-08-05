@@ -994,7 +994,7 @@ reflection:
           owner: SkeletalMeshComponent
           property: GlobalAnimRateScale
 external_consumer_coverage:
-  version: 4
+  version: 5
   entries:
     - external_name: XENUINE_DECRYPT
       kind: canonical_item
@@ -1011,7 +1011,7 @@ external_consumer_coverage:
     - external_name: GNAMES_PTR_READ
       kind: compatibility
       mapping:
-        kind: g_names_root_operations
+        kind: g_names_pointer_read
     - external_name: CHUNK_SIZE
       kind: canonical_item
       item: CHUNK_SIZE
@@ -1291,6 +1291,7 @@ layout:
         - UWORLD
         - GNAMES
         - GNAMES_INNER_STORAGE
+        - GNAMES_PTR_READ
         - CHUNK_SIZE
         - GOBJECTS
         - GOBJECTS_ARRAY_STORAGE

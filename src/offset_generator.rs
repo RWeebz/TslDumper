@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 pub const SELECTION_SCHEMA_VERSION: u32 = 12;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
-pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 4;
+pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 5;
 
 const UOBJECT_LAYOUT_PROJECTION_ITEMS: &[&str] = &[
     "OBJECT_ID",
@@ -171,7 +171,7 @@ impl ExternalConsumerCoverageContract {
     /// The reviewed semantic inventory from the external `address.rs` audit.
     /// It intentionally contains no numeric value, address, RVA, pointer
     /// recipe, or previous capture result.
-    pub fn external_address_table_v4() -> Self {
+    pub fn external_address_table_v5() -> Self {
         use ExternalConsumerAuthorityClass as Authority;
         use ExternalConsumerCompatibility as Compatibility;
         use ExternalConsumerCoverageMapping as Mapping;
@@ -212,7 +212,7 @@ impl ExternalConsumerCoverageContract {
                 canonical("XENUINE_DECRYPT", "XENUINE_DECRYPT", Authority::Core),
                 canonical("UWORLD", "UWORLD", Authority::Core),
                 compatibility("GNAMES", Compatibility::GNamesRootAndInnerCheckpoint),
-                compatibility("GNAMES_PTR_READ", Compatibility::GNamesRootOperations),
+                compatibility("GNAMES_PTR_READ", Compatibility::GNamesPointerRead),
                 canonical("CHUNK_SIZE", "CHUNK_SIZE", Authority::Core),
                 canonical(
                     "GOBJECTS_ARRAY_STORAGE",
@@ -529,12 +529,16 @@ pub enum ExternalConsumerAuthorityClass {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExternalConsumerCompatibility {
     GNamesRootAndInnerCheckpoint,
-    GNamesRootOperations,
+    /// Compatibility member offset for readers that resume from
+    /// `GNAMES_INNER_STORAGE` and then read the chunks-table pointer.
+    GNamesPointerRead,
     GObjectsArrayPointer,
     GObjectsItemLayout,
     LocalPlayersArray,
     ActorListSplit,
-    CanonicalItem { item: String },
+    CanonicalItem {
+        item: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -995,7 +999,7 @@ pub fn validate_external_consumer_coverage(
             EXTERNAL_CONSUMER_COVERAGE_VERSION
         );
     }
-    let expected = ExternalConsumerCoverageContract::external_address_table_v4()
+    let expected = ExternalConsumerCoverageContract::external_address_table_v5()
         .entries
         .into_iter()
         .map(|entry| (entry.external_name, entry.mapping))
@@ -1071,8 +1075,8 @@ pub fn external_coverage_required_items(
                 ExternalConsumerCompatibility::GNamesRootAndInnerCheckpoint => {
                     items.extend(["GNAMES".into(), "GNAMES_INNER_STORAGE".into()]);
                 }
-                ExternalConsumerCompatibility::GNamesRootOperations => {
-                    items.insert("GNAMES".into());
+                ExternalConsumerCompatibility::GNamesPointerRead => {
+                    items.insert("GNAMES_PTR_READ".into());
                 }
                 ExternalConsumerCompatibility::GObjectsArrayPointer
                 | ExternalConsumerCompatibility::GObjectsItemLayout => {
@@ -2354,7 +2358,7 @@ mod tests {
 
     #[test]
     fn external_consumer_coverage_is_a_complete_typed_seventy_one_symbol_contract() {
-        let contract = ExternalConsumerCoverageContract::external_address_table_v4();
+        let contract = ExternalConsumerCoverageContract::external_address_table_v5();
         assert_eq!(contract.entries.len(), 71);
         validate_external_consumer_coverage(&contract).unwrap();
         assert_eq!(

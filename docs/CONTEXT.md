@@ -309,9 +309,12 @@ registry, including each Raw or Xe transformation and dereference. Its roles are
 ordered outer storage, zero or more intermediate storage links, inner storage,
 then the ephemeral live root; an intermediate module cell or pointer is not by
 itself the GNames Root Recipe. The Core Offset Catalog publishes this typed
-recipe directly as `GNAMES`; it does not publish scalar `GNAMES_PTR_READ` or
-`GNAMES_INNER_STORAGE` compatibility aliases. Absolute live roots remain
-ephemeral and are never generated.
+recipe directly as `GNAMES` and also exposes two explicitly derived
+compatibility projections: `GNAMES_INNER_STORAGE` (the validated
+module-resident checkpoint) and `GNAMES_PTR_READ` (the GNames root's
+chunks-pointer member offset). Neither is independent authority or a
+replacement for the complete recipe. Absolute live roots remain ephemeral and
+are never generated.
 
 _Avoid_: GNames offset, GNames pointer.
 

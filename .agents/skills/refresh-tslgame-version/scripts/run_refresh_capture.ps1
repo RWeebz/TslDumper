@@ -13,7 +13,6 @@ param(
     [string]$Process = "TslGame.exe",
     [string]$Driver = "127.0.0.1:9095",
     [string]$PatternCatalog = "pattern-catalog.yaml",
-    [string]$Selections = "offset-selections.yaml",
     [Nullable[int]]$RuntimeSampleLimit,
     [Nullable[int]]$RuntimeIntervalMs,
     [switch]$DumpPe,
@@ -93,7 +92,6 @@ Set-Location -LiteralPath $repoRoot
 
 $resolvedOutput = Resolve-WorkspacePath -Path $Output -Root $repoRoot
 $resolvedCatalog = Resolve-WorkspacePath -Path $PatternCatalog -Root $repoRoot
-$resolvedSelections = Resolve-WorkspacePath -Path $Selections -Root $repoRoot
 $statePath = "$resolvedOutput.capture-state.json"
 $logPath = "$resolvedOutput.capture.log"
 $dumperPath = Join-Path $repoRoot "target\debug\dumper.exe"
@@ -106,9 +104,6 @@ if ($Mode -eq "pinned") {
 else {
     if (-not (Test-Path -LiteralPath $resolvedCatalog -PathType Leaf)) {
         throw "Pattern Catalog does not exist: $resolvedCatalog"
-    }
-    if (-not (Test-Path -LiteralPath $resolvedSelections -PathType Leaf)) {
-        throw "Selection manifest does not exist: $resolvedSelections"
     }
 }
 
@@ -132,8 +127,6 @@ if ($Mode -eq "semantic") {
     $runArguments.Add("--semantic-discovery")
     $runArguments.Add("--pattern-catalog")
     $runArguments.Add($resolvedCatalog)
-    $runArguments.Add("--selections")
-    $runArguments.Add($resolvedSelections)
     $runArguments.Add("--generate")
     if ($null -ne $RuntimeSampleLimit) {
         $runArguments.Add("--runtime-sample-limit")
@@ -253,8 +246,6 @@ if (-not (Test-Administrator)) {
             $Driver,
             "-PatternCatalog",
             $resolvedCatalog,
-            "-Selections",
-            $resolvedSelections,
             "-SkipBuild",
             "-ElevatedChild"
         )) {

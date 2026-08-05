@@ -6005,7 +6005,7 @@ mod tests {
         index.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        index.provenance.build.game_version = "build-pinned-6A6366E0".into();
+        index.provenance.build.game_version = "build-pinned-6A705790".into();
         index.provenance.build.module.timestamp = binding.module.timestamp;
         index.provenance.build.module.image_size = binding.module.image_size;
         index.bootstrap_discoveries.clear();

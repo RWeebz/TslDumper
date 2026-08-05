@@ -1,6 +1,10 @@
 schema_version = 2
-catalog_version = "tslgame-canonical-names-2026-07-29-v1"
+catalog_version = "tslgame-canonical-names-2026-08-05-v1"
 engine = "TslGame"
+
+[[scopes]]
+module_timestamp = 1785747344 # 0x6A705790
+module_image_size = 432431104  # 0x19C66000
 
 [[scopes]]
 module_timestamp = 1784899296 # 0x6A6366E0
@@ -46,13 +50,13 @@ id = "engine-player-controller-acknowledged-pawn-v1"
 canonical_alias = "AcknowledgedPawn"
 evidence = [
   "Exact directly declaring Engine.PlayerController owner in the current captured inheritance graph",
-  "Encrypted UObject-reference property targets exact Engine.Pawn at offset 0x4C0 with the complete captured fingerprint",
+  "Encrypted UObject-reference property targets exact Engine.Pawn at offset 0x4B0 with the complete captured fingerprint",
 ]
 
 [aliases.selector]
 kind = "property"
 raw_name = "*f354dd8dab"
-offset = 1216
+offset = 1200
 size = 16
 array_dim = 1
 cpp_type = "TEncryptedObjectPtr<APawn>"

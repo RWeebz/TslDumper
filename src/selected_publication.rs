@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 16;
+pub const SELECTED_PROVENANCE_SCHEMA_VERSION: u32 = 17;
 pub const SELECTED_DISCOVERY_REPORT_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +91,8 @@ pub struct CombinedCoreSection {
 pub struct CombinedCoreSupportingSection {
     #[serde(rename = "GNAMES_INNER_STORAGE")]
     pub gnames_inner_storage: CoreSupportingProjection,
+    #[serde(rename = "GNAMES_PTR_READ")]
+    pub gnames_ptr_read: CoreSupportingProjection,
     #[serde(rename = "GOBJECTS_ARRAY_STORAGE")]
     pub gobjects_array_storage: CoreSupportingProjection,
     #[serde(rename = "GOBJECTS_COUNT_STORAGE")]
@@ -1109,6 +1111,18 @@ fn resolve_combined_core(
             derived_from: "GNAMES".into(),
             role: "inner_storage".into(),
             resume_operation: Some(resume_operation),
+            provenance: core.gnames.provenance.clone(),
+        },
+        // Legacy external readers resume from GNAMES_INNER_STORAGE, decrypt
+        // the root, then read the chunks pointer at this member offset.
+        // Keep the scalar as a derived projection of the typed recipe.
+        gnames_ptr_read: CoreSupportingProjection {
+            coordinate: CoordinateKind::MemberOffset,
+            authority: AuthorityKind::BootstrapSemantic,
+            value: core.gnames.value.chunks_member_offset,
+            derived_from: "GNAMES".into(),
+            role: "chunks_member_offset".into(),
+            resume_operation: None,
             provenance: core.gnames.provenance.clone(),
         },
         gobjects_array_storage: CoreSupportingProjection {
@@ -2687,14 +2701,16 @@ fn validate_external_consumer_catalog(
                         );
                     }
                 }
-                ExternalConsumerCompatibility::GNamesRootOperations => {
-                    if catalog
-                        .core
-                        .as_ref()
-                        .is_none_or(|core| core.gnames.value.operations.is_empty())
-                    {
+                ExternalConsumerCompatibility::GNamesPointerRead => {
+                    let core = catalog.core.as_ref().context(
+                        "GNAMES_PTR_READ compatibility mapping has no typed GNAMES recipe",
+                    )?;
+                    let supporting = catalog.core_supporting.as_ref().context(
+                        "GNAMES_PTR_READ compatibility mapping has no Core supporting projection",
+                    )?;
+                    if supporting.gnames_ptr_read.value != core.gnames.value.chunks_member_offset {
                         anyhow::bail!(
-                            "GNAMES_PTR_READ compatibility mapping has no typed GNAMES root operations"
+                            "GNAMES_PTR_READ compatibility mapping does not retain the typed GNAMES chunks member offset"
                         );
                     }
                 }
@@ -2896,7 +2912,7 @@ fn external_mapping_items(mapping: &ExternalConsumerCoverageMapping) -> Vec<Stri
             ExternalConsumerCompatibility::GNamesRootAndInnerCheckpoint => {
                 vec!["GNAMES".into(), "GNAMES_INNER_STORAGE".into()]
             }
-            ExternalConsumerCompatibility::GNamesRootOperations => vec!["GNAMES".into()],
+            ExternalConsumerCompatibility::GNamesPointerRead => vec!["GNAMES_PTR_READ".into()],
             ExternalConsumerCompatibility::GObjectsArrayPointer
             | ExternalConsumerCompatibility::GObjectsItemLayout => vec!["GOBJECTS".into()],
             ExternalConsumerCompatibility::LocalPlayersArray => {
@@ -3100,52 +3116,80 @@ fn validate_combined_core(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()>
     validate_supporting_projection(
         "GNAMES_INNER_STORAGE",
         &supporting.gnames_inner_storage,
-        expected_inner,
-        "GNAMES",
-        "inner_storage",
-        Some(expected_resume),
-        &core.gnames.provenance,
+        SupportingProjectionExpectation {
+            value: expected_inner,
+            coordinate: CoordinateKind::StorageRva,
+            derived_from: "GNAMES",
+            role: "inner_storage",
+            resume_operation: Some(expected_resume),
+            provenance: &core.gnames.provenance,
+        },
+    )?;
+    validate_supporting_projection(
+        "GNAMES_PTR_READ",
+        &supporting.gnames_ptr_read,
+        SupportingProjectionExpectation {
+            value: core.gnames.value.chunks_member_offset,
+            coordinate: CoordinateKind::MemberOffset,
+            derived_from: "GNAMES",
+            role: "chunks_member_offset",
+            resume_operation: None,
+            provenance: &core.gnames.provenance,
+        },
     )?;
     validate_supporting_projection(
         "GOBJECTS_ARRAY_STORAGE",
         &supporting.gobjects_array_storage,
-        core.gobjects.value.array_storage_rva,
-        "GOBJECTS",
-        "array_storage",
-        None,
-        &core.gobjects.provenance,
+        SupportingProjectionExpectation {
+            value: core.gobjects.value.array_storage_rva,
+            coordinate: CoordinateKind::StorageRva,
+            derived_from: "GOBJECTS",
+            role: "array_storage",
+            resume_operation: None,
+            provenance: &core.gobjects.provenance,
+        },
     )?;
     validate_supporting_projection(
         "GOBJECTS_COUNT_STORAGE",
         &supporting.gobjects_count_storage,
-        core.gobjects.value.count_storage_rva,
-        "GOBJECTS",
-        "count_storage",
-        None,
-        &core.gobjects.provenance,
+        SupportingProjectionExpectation {
+            value: core.gobjects.value.count_storage_rva,
+            coordinate: CoordinateKind::StorageRva,
+            derived_from: "GOBJECTS",
+            role: "count_storage",
+            resume_operation: None,
+            provenance: &core.gobjects.provenance,
+        },
     )?;
     Ok(())
+}
+
+struct SupportingProjectionExpectation<'a> {
+    value: HexU32,
+    coordinate: CoordinateKind,
+    derived_from: &'a str,
+    role: &'a str,
+    resume_operation: Option<u32>,
+    provenance: &'a AuthorityEvidence,
 }
 
 fn validate_supporting_projection(
     name: &str,
     projection: &CoreSupportingProjection,
-    value: HexU32,
-    derived_from: &str,
-    role: &str,
-    resume_operation: Option<u32>,
-    provenance: &AuthorityEvidence,
+    expected: SupportingProjectionExpectation<'_>,
 ) -> anyhow::Result<()> {
-    if projection.value != value
-        || projection.coordinate != CoordinateKind::StorageRva
+    if projection.value != expected.value
+        || projection.coordinate != expected.coordinate
         || projection.authority != AuthorityKind::BootstrapSemantic
-        || projection.derived_from != derived_from
-        || projection.role != role
-        || projection.resume_operation != resume_operation
-        || &projection.provenance != provenance
+        || projection.derived_from != expected.derived_from
+        || projection.role != expected.role
+        || projection.resume_operation != expected.resume_operation
+        || &projection.provenance != expected.provenance
     {
         anyhow::bail!(
-            "{name} is not the exact provenance-preserving projection of {derived_from}.{role}"
+            "{name} is not the exact provenance-preserving projection of {}.{}",
+            expected.derived_from,
+            expected.role,
         );
     }
     Ok(())
@@ -3709,6 +3753,11 @@ fn render_combined_core_item(
             output,
             "pub const GNAMES_INNER_STORAGE: StorageRva = StorageRva {{ value: 0x{:X}, authority: AuthorityKind::{:?} }};",
             supporting.gnames_inner_storage.value.0, supporting.gnames_inner_storage.authority
+        )?,
+        "GNAMES_PTR_READ" => writeln!(
+            output,
+            "pub const GNAMES_PTR_READ: u32 = 0x{:X}; // Bootstrap semantic compatibility projection: GNAMES chunks pointer member offset.",
+            supporting.gnames_ptr_read.value.0
         )?,
         "CHUNK_SIZE" => writeln!(
             output,
@@ -4850,7 +4899,7 @@ mod tests {
             }))
             .collect();
         manifest.external_consumer_coverage =
-            Some(ExternalConsumerCoverageContract::external_address_table_v4());
+            Some(ExternalConsumerCoverageContract::external_address_table_v5());
         complete_layout(&mut manifest);
         manifest.layout.add_group("Weapons".into()).unwrap();
         manifest
@@ -5101,7 +5150,7 @@ mod tests {
         snapshot.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        snapshot.provenance.build.game_version = "build-pinned-6A6366E0".into();
+        snapshot.provenance.build.game_version = "build-pinned-6A705790".into();
         snapshot.provenance.build.module.timestamp = binding.module.timestamp;
         snapshot.provenance.build.module.image_size = binding.module.image_size;
         snapshot.bootstrap_discoveries.clear();
@@ -5153,6 +5202,14 @@ mod tests {
             core.gnames.value.inner_storage_rva.unwrap()
         );
         assert_eq!(
+            supporting.gnames_ptr_read.value,
+            core.gnames.value.chunks_member_offset
+        );
+        assert_eq!(
+            supporting.gnames_ptr_read.coordinate,
+            CoordinateKind::MemberOffset
+        );
+        assert_eq!(
             supporting.gobjects_array_storage.value,
             core.gobjects.value.array_storage_rva
         );
@@ -5193,6 +5250,10 @@ mod tests {
             );
         }
         assert!(rust.contains("inner_resume_operation: 2"));
+        assert!(rust.contains(&format!(
+            "pub const GNAMES_PTR_READ: u32 = 0x{:X}",
+            core.gnames.value.chunks_member_offset.0
+        )));
         assert!(rust.contains("slot_identity: None"));
         assert!(rust.contains("pub const CURRENT_LEVEL: PropertyOffset = PropertyOffset(0x30)"));
         assert!(rust.contains("pub const ACTOR_CONTAINER: NativeOffset"));

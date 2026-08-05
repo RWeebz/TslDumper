@@ -34,11 +34,11 @@ const RESEARCH_SEED_DRAFT: &str = r#"# Research-seeded Pattern Catalog review dr
 # layouts, transforms, match ordering, or fallback values.
 schema_version: 1
 patterns:
-  - id: tslgame-xedecrypt-uobject-index-consumer-v3
+  - id: tslgame-xedecrypt-direct-cold-consumers-v4
     target: xe_decrypt
-    aob: "48 89 5C 24 08 57 41 56 41 57 48 83 EC 20 48 8B F9 84 D2 75 ?? 8B 41 08 8B D8 81 F3 ?? ?? ?? ?? C1 E0 ?? C1 CB ?? 25 ?? ?? ?? ?? 33 D8 81 F3 ?? ?? ?? ?? 3B 1D ?? ?? ?? ?? 0F 8D ?? ?? ?? ?? 48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 0F 84 ?? ?? ?? ??"
-    decoder: xe_decrypt_storage_v2
-    max_matches: 4
+    aob: "48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0 E9 ?? ?? ?? ??"
+    decoder: xe_decrypt_storage_v3
+    max_matches: 16
   - id: tslgame-gnames-unreal-names-accessor-v2
     target: g_names
     aob: "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??"
@@ -93,6 +93,9 @@ pub enum PatternDecoderKind {
     /// Follows the guarded current-build hot consumer into its far cold block,
     /// where the RIP-relative routine load and keyed call remain contiguous.
     XeDecryptStorageV2,
+    /// Decodes every direct cold consumer and canonicalizes their RIP-relative
+    /// routine loads. Multiple sites may name one semantic storage identity.
+    XeDecryptStorageV3,
     /// Follows classified UnrealNames consumers into their bounded accessor
     /// and recovers only the encrypted root's keyed dereference recipe.
     GNamesUnrealNamesAccessorV1,
@@ -124,6 +127,7 @@ impl PatternDecoderKind {
             (self, target),
             (Self::XeDecryptStorageV1, PatternTargetKind::XeDecrypt)
                 | (Self::XeDecryptStorageV2, PatternTargetKind::XeDecrypt)
+                | (Self::XeDecryptStorageV3, PatternTargetKind::XeDecrypt)
                 | (Self::GNamesUnrealNamesAccessorV1, PatternTargetKind::GNames)
                 | (Self::GNamesUnrealNamesAccessorV2, PatternTargetKind::GNames)
                 | (Self::GObjectsStorageV1, PatternTargetKind::GObjects)
@@ -477,6 +481,7 @@ fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
     match value {
         "xe_decrypt_storage_v1" => Ok(PatternDecoderKind::XeDecryptStorageV1),
         "xe_decrypt_storage_v2" => Ok(PatternDecoderKind::XeDecryptStorageV2),
+        "xe_decrypt_storage_v3" => Ok(PatternDecoderKind::XeDecryptStorageV3),
         "gnames_unreal_names_accessor_v1" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV1),
         "gnames_unreal_names_accessor_v2" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV2),
         "g_objects_storage_v1" => Ok(PatternDecoderKind::GObjectsStorageV1),
@@ -727,6 +732,53 @@ fn decode_xe_decrypt_cold_storage_candidates(
         .collect()
 }
 
+fn decode_xe_decrypt_direct_cold_storage_candidates(
+    module: &CapturedModule,
+    decoded: &DecodedCandidateCatalog,
+) -> Vec<DecodedXeDecryptStorageCandidate> {
+    decoded
+        .raw_site_rvas
+        .iter()
+        .filter_map(|site_rva| decode_instruction_prefix(module, *site_rva, 6))
+        .filter_map(|instructions| {
+            let [
+                routine,
+                source_argument,
+                key_argument,
+                call,
+                result,
+                exit,
+                ..,
+            ] = instructions.as_slice()
+            else {
+                return None;
+            };
+            let keyed = key_argument.mnemonic() == Mnemonic::Mov
+                && key_argument.op0_kind() == OpKind::Register
+                && key_argument.op0_register() == Register::ECX
+                && key_argument.op1_kind() == OpKind::Immediate32;
+            let rejoins_consumer = exit.mnemonic() == Mnemonic::Jmp
+                && exit.op0_kind() == OpKind::NearBranch64
+                && u32::try_from(exit.near_branch_target())
+                    .ok()
+                    .is_some_and(|target| executable_tail(module, target).is_some());
+            (register_move(source_argument, Register::RDX, Register::RCX)
+                && keyed
+                && indirect_rax_call(call)
+                && register_move(result, Register::RDX, Register::RAX)
+                && rejoins_consumer)
+                .then(|| rip_load(routine, Register::RAX))
+                .flatten()
+                .filter(|rva| *rva != 0 && *rva < module.identity.image_size)
+                .map(|routine_storage_rva| DecodedXeDecryptStorageCandidate {
+                    routine_storage_rva,
+                })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn register_move(instruction: &Instruction, target: Register, source: Register) -> bool {
     instruction.mnemonic() == Mnemonic::Mov
         && instruction.op0_kind() == OpKind::Register
@@ -807,7 +859,11 @@ fn find_keyed_call(
         })
 }
 
-fn find_rax_dereference(instructions: &[Instruction], start: usize, limit: usize) -> Option<usize> {
+fn find_rax_dereference(
+    instructions: &[Instruction],
+    start: usize,
+    limit: usize,
+) -> Option<(usize, Register)> {
     instructions
         .iter()
         .enumerate()
@@ -815,8 +871,23 @@ fn find_rax_dereference(instructions: &[Instruction], start: usize, limit: usize
         .take(limit)
         .take_while(|(_, instruction)| instruction.mnemonic() != Mnemonic::Ret)
         .find_map(|(index, instruction)| {
-            rax_dereference_into(instruction, Register::RDX).then_some(index)
+            [Register::RDX, Register::R8]
+                .into_iter()
+                .find(|target| rax_dereference_into(instruction, *target))
+                .map(|target| (index, target))
         })
+}
+
+fn dereference_flows_to_rdx(
+    instructions: &[Instruction],
+    dereference_index: usize,
+    dereference_register: Register,
+    keyed_call_index: usize,
+) -> bool {
+    dereference_register == Register::RDX
+        || instructions[dereference_index + 1..keyed_call_index.saturating_sub(2)]
+            .iter()
+            .any(|instruction| register_move(instruction, Register::RDX, dereference_register))
 }
 
 fn decode_bounded_gnames_root_recipes(
@@ -841,7 +912,8 @@ fn decode_bounded_gnames_root_recipes(
         {
             continue;
         }
-        let Some(first_dereference) = find_rax_dereference(&instructions, first_call + 1, 96)
+        let Some((first_dereference, first_register)) =
+            find_rax_dereference(&instructions, first_call + 1, 96)
         else {
             continue;
         };
@@ -850,13 +922,31 @@ fn decode_bounded_gnames_root_recipes(
         else {
             continue;
         };
-        let Some(second_dereference) = find_rax_dereference(&instructions, second_call + 1, 96)
+        if !dereference_flows_to_rdx(
+            &instructions,
+            first_dereference,
+            first_register,
+            second_call,
+        ) {
+            continue;
+        }
+        let Some((second_dereference, second_register)) =
+            find_rax_dereference(&instructions, second_call + 1, 96)
         else {
             continue;
         };
-        let Some((_, third)) = find_keyed_call(&instructions, second_dereference + 1, 16) else {
+        let Some((third_call, third)) = find_keyed_call(&instructions, second_dereference + 1, 16)
+        else {
             continue;
         };
+        if !dereference_flows_to_rdx(
+            &instructions,
+            second_dereference,
+            second_register,
+            third_call,
+        ) {
+            continue;
+        }
         if storage_rva == 0
             || storage_rva >= module.identity.image_size
             || [
@@ -946,7 +1036,8 @@ fn decode_helper_gnames_root_recipes(
         else {
             continue;
         };
-        let Some(first_dereference) = find_rax_dereference(&instructions, first_call + 1, 128)
+        let Some((first_dereference, first_register)) =
+            find_rax_dereference(&instructions, first_call + 1, 128)
         else {
             continue;
         };
@@ -955,13 +1046,31 @@ fn decode_helper_gnames_root_recipes(
         else {
             continue;
         };
-        let Some(second_dereference) = find_rax_dereference(&instructions, second_call + 1, 128)
+        if !dereference_flows_to_rdx(
+            &instructions,
+            first_dereference,
+            first_register,
+            second_call,
+        ) {
+            continue;
+        }
+        let Some((second_dereference, second_register)) =
+            find_rax_dereference(&instructions, second_call + 1, 128)
         else {
             continue;
         };
-        let Some((_, third)) = find_keyed_call(&instructions, second_dereference + 1, 16) else {
+        let Some((third_call, third)) = find_keyed_call(&instructions, second_dereference + 1, 16)
+        else {
             continue;
         };
+        if !dereference_flows_to_rdx(
+            &instructions,
+            second_dereference,
+            second_register,
+            third_call,
+        ) {
+            continue;
+        }
         if storage_rva == 0
             || storage_rva >= module.identity.image_size
             || [
@@ -1019,12 +1128,12 @@ fn decode_gnames_helper_root_recipes(
 /// identity-gated counterpart to the V2 Pattern Catalog decoder and preserves
 /// the same raw-site and exactly-one-recipe boundaries used by semantic
 /// discovery.
-pub(crate) fn decode_unique_gnames_helper_root_recipe(
+pub(crate) fn decode_gnames_helper_root_recipe_candidates(
     module: &CapturedModule,
     pattern_family_id: &str,
     pattern: &str,
     max_matches: usize,
-) -> anyhow::Result<DecodedGNamesRootRecipe> {
+) -> anyhow::Result<Vec<DecodedGNamesRootRecipe>> {
     let decoded = crate::bootstrap::decode_pattern_candidates(module, pattern_family_id, pattern)
         .with_context(|| format!("decode {pattern_family_id} GNames helper consumers"))?;
     let raw_site_count = usize::try_from(decoded.raw_site_count).unwrap_or(usize::MAX);
@@ -1033,37 +1142,50 @@ pub(crate) fn decode_unique_gnames_helper_root_recipe(
             "{pattern_family_id} GNames helper locator failed: raw match count {raw_site_count} is outside 1..={max_matches}"
         );
     }
-    let recipes = decode_gnames_helper_root_recipes(module, &decoded);
+    Ok(decode_gnames_helper_root_recipes(module, &decoded))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_unique_gnames_helper_root_recipe(
+    module: &CapturedModule,
+    pattern_family_id: &str,
+    pattern: &str,
+    max_matches: usize,
+) -> anyhow::Result<DecodedGNamesRootRecipe> {
+    let recipes = decode_gnames_helper_root_recipe_candidates(
+        module,
+        pattern_family_id,
+        pattern,
+        max_matches,
+    )?;
     if recipes.len() != 1 {
         anyhow::bail!(
-            "{pattern_family_id} GNames helper locator decoded {} canonical root recipes from {raw_site_count} raw sites; expected exactly one",
+            "{pattern_family_id} GNames helper locator decoded {} canonical root recipes; expected exactly one",
             recipes.len()
         );
     }
     Ok(recipes.into_iter().next().expect("one checked recipe"))
 }
 
-/// Decode one canonical current cold-block XeDecrypt routine-storage
-/// candidate. The returned RVA is still only instruction-derived evidence;
-/// the caller must retain the keyed live-routine ABI and executable probes.
-pub(crate) fn decode_unique_xe_decrypt_cold_storage_candidate(
+pub(crate) fn decode_unique_xe_decrypt_direct_storage_candidate(
     module: &CapturedModule,
     pattern_family_id: &str,
     pattern: &str,
     max_matches: usize,
 ) -> anyhow::Result<DecodedXeDecryptStorageCandidate> {
-    let decoded = crate::bootstrap::decode_pattern_candidates(module, pattern_family_id, pattern)
-        .with_context(|| format!("decode {pattern_family_id} XeDecrypt consumers"))?;
+    let decoded =
+        crate::bootstrap::decode_pattern_candidates(module, pattern_family_id, pattern)
+            .with_context(|| format!("decode {pattern_family_id} direct XeDecrypt consumers"))?;
     let raw_site_count = usize::try_from(decoded.raw_site_count).unwrap_or(usize::MAX);
     if raw_site_count == 0 || raw_site_count > max_matches {
         anyhow::bail!(
-            "{pattern_family_id} XeDecrypt locator failed: raw match count {raw_site_count} is outside 1..={max_matches}"
+            "{pattern_family_id} direct XeDecrypt locator failed: raw match count {raw_site_count} is outside 1..={max_matches}"
         );
     }
-    let candidates = decode_xe_decrypt_cold_storage_candidates(module, &decoded);
+    let candidates = decode_xe_decrypt_direct_cold_storage_candidates(module, &decoded);
     if candidates.len() != 1 {
         anyhow::bail!(
-            "{pattern_family_id} XeDecrypt locator decoded {} canonical cold-block routine-storage candidates from {raw_site_count} raw sites; expected exactly one",
+            "{pattern_family_id} direct XeDecrypt locator decoded {} canonical routine-storage candidates from {raw_site_count} raw sites; expected exactly one",
             candidates.len()
         );
     }
@@ -1156,6 +1278,12 @@ impl ValidatedPatternCatalog {
                     PatternDecoderKind::XeDecryptStorageV2 => {
                         let candidates =
                             decode_xe_decrypt_cold_storage_candidates(module, &decoded);
+                        let count = candidates.len().try_into().unwrap_or(u32::MAX);
+                        (candidates, Vec::new(), Some(count))
+                    }
+                    PatternDecoderKind::XeDecryptStorageV3 => {
+                        let candidates =
+                            decode_xe_decrypt_direct_cold_storage_candidates(module, &decoded);
                         let count = candidates.len().try_into().unwrap_or(u32::MAX);
                         (candidates, Vec::new(), Some(count))
                     }
@@ -1301,7 +1429,9 @@ impl DecodedPatternCatalog {
         for entry in self.entries_for(target) {
             if matches!(
                 entry.decoder,
-                PatternDecoderKind::XeDecryptStorageV1 | PatternDecoderKind::XeDecryptStorageV2
+                PatternDecoderKind::XeDecryptStorageV1
+                    | PatternDecoderKind::XeDecryptStorageV2
+                    | PatternDecoderKind::XeDecryptStorageV3
             ) {
                 // XeDecrypt has a closed candidate type and a target-specific
                 // accessor; never reinterpret its other RIP operands here.
@@ -1359,7 +1489,9 @@ mod tests {
     use crate::bootstrap::ExecutableSection;
     use crate::engine::ModuleIdentity;
 
-    const CURRENT_XE_CONSUMER_AOB: &str = "48 89 5C 24 08 57 41 56 41 57 48 83 EC 20 48 8B F9 84 D2 75 ?? 8B 41 08 8B D8 81 F3 ?? ?? ?? ?? C1 E0 ?? C1 CB ?? 25 ?? ?? ?? ?? 33 D8 81 F3 ?? ?? ?? ?? 3B 1D ?? ?? ?? ?? 0F 8D ?? ?? ?? ?? 48 83 3D ?? ?? ?? ?? 00 48 8B 0D ?? ?? ?? ?? 0F 84 ?? ?? ?? ??";
+    const CURRENT_XE_DIRECT_COLD_AOB: &str =
+        "48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0 E9 ?? ?? ?? ??";
+    const CURRENT_GOBJECTS_CONSUMER_AOB: &str = "4D 8B B6 B8 01 00 00 4D 85 F6 74 ?? 41 8B 46 20 8B F0 81 F6 ?? ?? ?? ?? C1 E0 ?? D1 CE 25 ?? ?? ?? ?? 33 F0 81 F6 ?? ?? ?? ?? 3B 35 ?? ?? ?? ?? 7D ?? 48 39 1D ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 75 ??";
     const VERIFIED_GNAMES_CONSUMER_AOB: &str = "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??";
 
     fn materialize_aob(source: &str) -> Vec<u8> {
@@ -1555,11 +1687,11 @@ patterns:
             0x48, 0x8B, 0x15, 0, 0, 0, 0, // mov rdx, [rip+root]
         ];
         write_rel32(&mut code, 3, root_storage_rva - helper as u32);
-        append_keyed_call(&mut code, helper, 0x483E_CE78, routine_storage_rva);
-        code.extend_from_slice(&[0x48, 0x8B, 0x10]);
-        append_keyed_call(&mut code, helper, 0x483E_CE93, routine_storage_rva);
-        code.extend_from_slice(&[0x48, 0x8B, 0x10]);
-        append_keyed_call(&mut code, helper, 0x483E_CEAA, routine_storage_rva);
+        append_keyed_call(&mut code, helper, 0x483E_C4DF, routine_storage_rva);
+        code.extend_from_slice(&[0x4C, 0x8B, 0x00, 0x49, 0x8B, 0xD0]);
+        append_keyed_call(&mut code, helper, 0x483E_C4F6, routine_storage_rva);
+        code.extend_from_slice(&[0x4C, 0x8B, 0x00, 0x49, 0x8B, 0xD0]);
+        append_keyed_call(&mut code, helper, 0x483E_C711, routine_storage_rva);
         code.push(0xC3);
         bytes[helper..helper + code.len()].copy_from_slice(&code);
     }
@@ -1626,17 +1758,17 @@ patterns:
                 storage_rva: root_storage_rva,
                 steps: vec![
                     DecodedGNamesXeStep {
-                        key: 0x483E_CE78,
+                        key: 0x483E_C4DF,
                         routine_storage_rva,
                         dereference_after: true,
                     },
                     DecodedGNamesXeStep {
-                        key: 0x483E_CE93,
+                        key: 0x483E_C4F6,
                         routine_storage_rva,
                         dereference_after: true,
                     },
                     DecodedGNamesXeStep {
-                        key: 0x483E_CEAA,
+                        key: 0x483E_C711,
                         routine_storage_rva,
                         dereference_after: false,
                     },
@@ -1655,7 +1787,7 @@ patterns:
         );
 
         let mut broken = module.clone();
-        broken.sections[0].bytes[helper + 38] = 0x90;
+        broken.sections[0].bytes[helper + 41] = 0x90;
         assert!(
             catalog
                 .decode_all(&broken)
@@ -1714,7 +1846,7 @@ patterns:
     }
 
     #[test]
-    fn repository_catalog_keeps_the_verified_xedecrypt_consumer_contract() {
+    fn repository_catalog_keeps_the_verified_xedecrypt_direct_consumer_contract() {
         let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
             .unwrap()
             .validate()
@@ -1724,56 +1856,40 @@ patterns:
             .iter()
             .find(|entry| entry.target == PatternTargetKind::XeDecrypt)
             .expect("repository catalog has an XeDecrypt locator");
-        assert_eq!(entry.id, "tslgame-xedecrypt-uobject-index-consumer-v3");
-        assert_eq!(entry.aob, CURRENT_XE_CONSUMER_AOB);
-        assert_eq!(entry.decoder, PatternDecoderKind::XeDecryptStorageV2);
-        assert_eq!(entry.max_matches, 4);
+        assert_eq!(entry.id, "tslgame-xedecrypt-direct-cold-consumers-v4");
+        assert_eq!(entry.aob, CURRENT_XE_DIRECT_COLD_AOB);
+        assert_eq!(entry.decoder, PatternDecoderKind::XeDecryptStorageV3);
+        assert_eq!(entry.max_matches, 16);
 
         let site_rva = 0x1000u32;
-        let cold_rva = 0x2000u32;
         let storage_rva = 0x3000u32;
-        let mut hot = materialize_aob(&entry.aob);
-        assert_eq!(hot.len(), 0x54);
-        assert_eq!(&hot[0x3F..0x47], &[0x48, 0x83, 0x3D, 0, 0, 0, 0, 0]);
-        assert_eq!(&hot[0x47..0x4A], &[0x48, 0x8B, 0x0D]);
-        assert_eq!(&hot[0x4E..0x50], &[0x0F, 0x84]);
-        let cold_displacement = i64::from(cold_rva) - i64::from(site_rva + 0x54);
-        hot[0x50..0x54].copy_from_slice(&(cold_displacement as i32).to_le_bytes());
-
-        let mut cold = vec![
-            0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip+routine]
-            0x48, 0x8B, 0xD1, // mov rdx, rcx
-            0xB9, 0x3F, 0xC9, 0x3E, 0x48, // mov ecx, key
-            0xFF, 0xD0, // call rax
-            0x48, 0x8B, 0xD0, // mov rdx, rax
-            0xE9, 0, 0, 0, 0, // jmp hot continuation
-        ];
-        let storage_displacement = i64::from(storage_rva) - i64::from(cold_rva + 7);
-        cold[3..7].copy_from_slice(&(storage_displacement as i32).to_le_bytes());
-        let continuation_displacement = i64::from(site_rva + 0x20) - i64::from(cold_rva + 25);
-        cold[21..25].copy_from_slice(&(continuation_displacement as i32).to_le_bytes());
+        let mut bytes = vec![0x90; 0x80];
+        for start in [0usize, 0x30] {
+            let mut site = materialize_aob(&entry.aob);
+            assert_eq!(site.len(), 25);
+            let site_start_rva = site_rva + u32::try_from(start).unwrap();
+            let storage_displacement = i64::from(storage_rva) - i64::from(site_start_rva + 7);
+            site[3..7].copy_from_slice(&(storage_displacement as i32).to_le_bytes());
+            let continuation_displacement =
+                i64::from(site_start_rva + 0x20) - i64::from(site_start_rva + 25);
+            site[21..25].copy_from_slice(&(continuation_displacement as i32).to_le_bytes());
+            bytes[start..start + site.len()].copy_from_slice(&site);
+        }
         let module = CapturedModule {
             identity: ModuleIdentity {
                 timestamp: 1,
                 image_size: 0x4000,
             },
-            sections: vec![
-                ExecutableSection {
-                    name: ".text.hot".into(),
-                    rva: site_rva,
-                    bytes: hot,
-                },
-                ExecutableSection {
-                    name: ".text.cold".into(),
-                    rva: cold_rva,
-                    bytes: cold,
-                },
-            ],
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: site_rva,
+                bytes,
+            }],
             writable_sections: vec![],
         };
 
         let decoded = catalog.decode_all(&module).unwrap();
-        assert_eq!(decoded.raw_site_count(PatternTargetKind::XeDecrypt), 1);
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::XeDecrypt), 2);
         assert_eq!(
             decoded.decoded_candidate_count(PatternTargetKind::XeDecrypt),
             1
@@ -1783,7 +1899,7 @@ patterns:
             BTreeSet::from([DecodedXeDecryptStorageCandidate {
                 routine_storage_rva: storage_rva,
             }]),
-            "the closed XeDecrypt decoder must exclude guard and source-data RIP operands"
+            "all direct consumers must canonicalize to one routine-storage target"
         );
         assert!(
             decoded
@@ -1792,11 +1908,11 @@ patterns:
             "typed XeDecrypt candidates must not leak through the generic RIP-target accessor"
         );
         assert_eq!(
-            decode_unique_xe_decrypt_cold_storage_candidate(
+            decode_unique_xe_decrypt_direct_storage_candidate(
                 &module,
                 "current-xedecrypt",
-                CURRENT_XE_CONSUMER_AOB,
-                4,
+                CURRENT_XE_DIRECT_COLD_AOB,
+                16,
             )
             .unwrap(),
             DecodedXeDecryptStorageCandidate {
@@ -1805,7 +1921,11 @@ patterns:
         );
 
         let mut broken = module.clone();
-        broken.sections[1].bytes[21..25].copy_from_slice(&0i32.to_le_bytes());
+        for start in [0usize, 0x30] {
+            let instruction_end = i64::from(site_rva + u32::try_from(start).unwrap() + 7);
+            broken.sections[0].bytes[start + 3..start + 7]
+                .copy_from_slice(&(-(instruction_end as i32)).to_le_bytes());
+        }
         let rejected = catalog.decode_all(&broken).unwrap();
         assert!(rejected.xe_decrypt_storage_candidates().is_empty());
     }
@@ -1821,8 +1941,8 @@ patterns:
             .iter()
             .find(|entry| entry.target == PatternTargetKind::GObjects)
             .expect("repository catalog has a GObjects locator");
-        assert_eq!(entry.id, "tslgame-gobjects-index-guard-and-storage-v2");
-        assert_eq!(entry.aob, CURRENT_XE_CONSUMER_AOB);
+        assert_eq!(entry.id, "tslgame-gobjects-index-guard-and-storage-v3");
+        assert_eq!(entry.aob, CURRENT_GOBJECTS_CONSUMER_AOB);
         assert_eq!(entry.decoder, PatternDecoderKind::GObjectsStorageV1);
 
         let site_rva = 0x1000u32;
@@ -1831,9 +1951,9 @@ patterns:
         let array_rva = 0x3000u32;
         let mut bytes = materialize_aob(&entry.aob);
         for (offset, instruction_end, target) in [
-            (0x35usize, 0x39u32, count_rva),
-            (0x42usize, 0x47u32, flag_rva),
-            (0x4Ausize, 0x4Eu32, array_rva),
+            (0x2Cusize, 0x30u32, count_rva),
+            (0x35usize, 0x39u32, flag_rva),
+            (0x3Cusize, 0x40u32, array_rva),
         ] {
             let displacement = i64::from(target) - i64::from(site_rva + instruction_end);
             bytes[offset..offset + 4].copy_from_slice(&(displacement as i32).to_le_bytes());

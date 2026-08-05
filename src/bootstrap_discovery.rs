@@ -388,11 +388,11 @@ fn ordered_word_programs(
 fn immediate_u32(instruction: &iced_x86::Instruction) -> Option<u32> {
     use iced_x86::OpKind;
     match instruction.op_kind(1) {
-        OpKind::Immediate8
-        | OpKind::Immediate8to16
-        | OpKind::Immediate8to32
-        | OpKind::Immediate32
-        | OpKind::Immediate32to64 => Some(instruction.immediate32()),
+        OpKind::Immediate8 => Some(u32::from(instruction.immediate8())),
+        OpKind::Immediate8to16 => Some(u32::from(instruction.immediate8to16() as u16)),
+        OpKind::Immediate8to32 => Some(instruction.immediate8to32() as u32),
+        OpKind::Immediate32 => Some(instruction.immediate32()),
+        OpKind::Immediate32to64 => Some(instruction.immediate32to64() as u32),
         _ => None,
     }
 }
@@ -417,6 +417,20 @@ fn register_immediate(
         return None;
     }
     Some((instruction.op_register(0), immediate_u32(instruction)?))
+}
+
+fn next_instruction_index(
+    instructions: &[iced_x86::Instruction],
+    start: usize,
+    limit: usize,
+    predicate: impl Fn(&iced_x86::Instruction) -> bool,
+) -> Option<usize> {
+    instructions
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(limit)
+        .find_map(|(index, instruction)| predicate(instruction).then_some(index))
 }
 
 fn rotate_fold_word_program(
@@ -545,6 +559,174 @@ fn split_register_word_programs(
                     final_xor,
                 });
             }
+        }
+
+        // A current protected-header consumer emits the same masked-left
+        // split with two independent instructions scheduled between data-flow
+        // steps. It also masks the raw seed before shifting it, instead of
+        // shifting first and masking afterward. Canonicalize both spellings to
+        // BitMix32 while keeping the register roles and short instruction gaps
+        // closed.
+        for index in 0..instructions.len() {
+            let Some((rotate_register, seed)) = instructions
+                .get(index)
+                .and_then(|instruction| binary_registers(instruction, Mnemonic::Mov))
+            else {
+                continue;
+            };
+            if rotate_register == seed || !is_gpr32(rotate_register) || !is_gpr32(seed) {
+                continue;
+            }
+            let Some((xor_target, xor_key)) = instructions
+                .get(index + 1)
+                .and_then(|instruction| register_immediate(instruction, Mnemonic::Xor))
+                .filter(|(target, _)| *target == rotate_register)
+            else {
+                continue;
+            };
+            debug_assert_eq!(xor_target, rotate_register);
+            let Some(rotate_index) =
+                next_instruction_index(&instructions, index + 2, 4, |instruction| {
+                    register_immediate(instruction, Mnemonic::Ror)
+                        .is_some_and(|(target, count)| target == rotate_register && count < 32)
+                })
+            else {
+                continue;
+            };
+            let (_, rotate_right) =
+                register_immediate(&instructions[rotate_index], Mnemonic::Ror).unwrap();
+            let Some(mask_index) =
+                next_instruction_index(&instructions, rotate_index + 1, 3, |instruction| {
+                    register_immediate(instruction, Mnemonic::And)
+                        .is_some_and(|(target, _)| target == seed)
+                })
+            else {
+                continue;
+            };
+            let (_, seed_mask) =
+                register_immediate(&instructions[mask_index], Mnemonic::And).unwrap();
+            let Some(shift_index) =
+                next_instruction_index(&instructions, mask_index + 1, 2, |instruction| {
+                    register_immediate(instruction, Mnemonic::Shl)
+                        .is_some_and(|(target, count)| target == seed && count < 32)
+                })
+            else {
+                continue;
+            };
+            let (_, shift_left) =
+                register_immediate(&instructions[shift_index], Mnemonic::Shl).unwrap();
+            let Some(merge_index) =
+                next_instruction_index(&instructions, shift_index + 1, 2, |instruction| {
+                    binary_registers(instruction, Mnemonic::Xor) == Some((rotate_register, seed))
+                })
+            else {
+                continue;
+            };
+            let Some(final_index) =
+                next_instruction_index(&instructions, merge_index + 1, 4, |instruction| {
+                    register_immediate(instruction, Mnemonic::Xor)
+                        .is_some_and(|(target, _)| target == rotate_register)
+                })
+            else {
+                continue;
+            };
+            let (_, observed_final_xor) =
+                register_immediate(&instructions[final_index], Mnemonic::Xor).unwrap();
+            let shifted_mask = seed_mask.wrapping_shl(shift_left);
+            let branch_delta = (xor_key & seed_mask).wrapping_shl(shift_left);
+            programs.insert(crate::engine::BitMix32 {
+                xor_key,
+                rotate_right,
+                shift_left,
+                left_mask: shifted_mask,
+                shift_right: 0,
+                right_mask: 0,
+                final_xor: observed_final_xor ^ branch_delta,
+            });
+        }
+
+        // The companion word uses the right-mask/left-shift split already
+        // accepted above, but a hoisted pointer-key MOV is scheduled between
+        // the terminal fold and its final register merge. Preserve the exact
+        // word data flow while tolerating that one independent instruction.
+        for index in 0..instructions.len().saturating_sub(9) {
+            let Some((seed, xor_key)) = register_immediate(&instructions[index], Mnemonic::Xor)
+                .filter(|(register, _)| is_gpr32(*register))
+            else {
+                continue;
+            };
+            let Some((right_register, right_source)) =
+                binary_registers(&instructions[index + 1], Mnemonic::Mov)
+            else {
+                continue;
+            };
+            let Some((rotate_register, rotate_source)) =
+                binary_registers(&instructions[index + 2], Mnemonic::Mov)
+            else {
+                continue;
+            };
+            let Some((right_target, shift_right)) =
+                register_immediate(&instructions[index + 3], Mnemonic::Shr)
+            else {
+                continue;
+            };
+            let Some((mask_target, right_mask)) =
+                register_immediate(&instructions[index + 4], Mnemonic::And)
+            else {
+                continue;
+            };
+            let Some((left_target, shift_left)) =
+                register_immediate(&instructions[index + 5], Mnemonic::Shl)
+            else {
+                continue;
+            };
+            let Some((fold_target, fold_source)) =
+                binary_registers(&instructions[index + 6], Mnemonic::Or)
+            else {
+                continue;
+            };
+            let Some((rotate_target, rotate_right)) =
+                register_immediate(&instructions[index + 7], Mnemonic::Ror)
+            else {
+                continue;
+            };
+            let Some((final_target, final_xor)) =
+                register_immediate(&instructions[index + 8], Mnemonic::Xor)
+            else {
+                continue;
+            };
+            let Some(_merge_index) =
+                next_instruction_index(&instructions, index + 9, 3, |instruction| {
+                    binary_registers(instruction, Mnemonic::Xor)
+                        == Some((rotate_register, right_register))
+                })
+            else {
+                continue;
+            };
+            if right_source != seed
+                || rotate_source != seed
+                || right_target != right_register
+                || mask_target != right_register
+                || left_target != seed
+                || fold_target != right_register
+                || fold_source != seed
+                || rotate_target != rotate_register
+                || final_target != right_register
+                || shift_right >= 32
+                || shift_left >= 32
+                || rotate_right >= 32
+            {
+                continue;
+            }
+            programs.insert(crate::engine::BitMix32 {
+                xor_key,
+                rotate_right,
+                shift_left,
+                left_mask: u32::MAX,
+                shift_right,
+                right_mask,
+                final_xor,
+            });
         }
 
         for index in 0..instructions.len() {
@@ -1133,6 +1315,24 @@ fn xor_register_constant(
     Some((target, value))
 }
 
+fn and_register_constant(
+    instructions: &[iced_x86::Instruction],
+    index: usize,
+) -> Option<(iced_x86::Register, u64)> {
+    use iced_x86::{Mnemonic, OpKind};
+    let instruction = instructions.get(index)?;
+    if instruction.mnemonic() != Mnemonic::And || instruction.op_kind(0) != OpKind::Register {
+        return None;
+    }
+    let target = instruction.op_register(0);
+    let value = immediate_u64(instruction).or_else(|| {
+        (instruction.op_kind(1) == OpKind::Register)
+            .then(|| register_constant_before(instructions, index, instruction.op_register(1)))
+            .flatten()
+    })?;
+    Some((target, value))
+}
+
 fn preceding_xor_key(
     instructions: &[iced_x86::Instruction],
     before: usize,
@@ -1563,6 +1763,213 @@ fn split_register_pointer_programs(
                 left_mask: seed_mask.wrapping_shl(shift_left as u32),
                 shift_right: 0,
                 right_mask: 0,
+                final_xor,
+            });
+        }
+
+        // The refreshed protected-header consumer schedules independent word
+        // operations between the two pointer arms. One arm keeps the raw seed
+        // for a mask-before-shift fold while the copied arm receives the XOR
+        // key and rotate. Follow the closed register roles across only short
+        // gaps and normalize the raw-seed branch into BitMix64's keyed form.
+        for index in 0..instructions.len() {
+            let Some((rotate_register, seed)) = instructions
+                .get(index)
+                .and_then(|instruction| binary_registers(instruction, Mnemonic::Mov))
+            else {
+                continue;
+            };
+            if rotate_register == seed || !is_gpr64(rotate_register) || !is_gpr64(seed) {
+                continue;
+            }
+            let Some(mask_index) =
+                next_instruction_index(&instructions, index + 1, 5, |instruction| {
+                    register_immediate_u64(instruction, Mnemonic::And)
+                        .is_some_and(|(target, _)| target == seed)
+                })
+            else {
+                continue;
+            };
+            let (_, seed_mask) =
+                register_immediate_u64(&instructions[mask_index], Mnemonic::And).unwrap();
+            let mut key_index = None;
+            for candidate in index + 1..(index + 7).min(instructions.len()) {
+                if xor_register_constant(&instructions, candidate)
+                    .is_some_and(|(target, _)| target == rotate_register)
+                {
+                    key_index = Some(candidate);
+                    break;
+                }
+            }
+            let Some(key_index) = key_index else {
+                continue;
+            };
+            let (_, xor_key) = xor_register_constant(&instructions, key_index).unwrap();
+            let cursor = mask_index.max(key_index) + 1;
+            let Some(shift_index) =
+                next_instruction_index(&instructions, cursor, 4, |instruction| {
+                    register_immediate_u64(instruction, Mnemonic::Shl)
+                        .is_some_and(|(target, count)| target == seed && count < 64)
+                })
+            else {
+                continue;
+            };
+            let (_, shift_left) =
+                register_immediate_u64(&instructions[shift_index], Mnemonic::Shl).unwrap();
+            let Some(rotate_index) =
+                next_instruction_index(&instructions, shift_index + 1, 4, |instruction| {
+                    register_immediate_u64(instruction, Mnemonic::Ror)
+                        .is_some_and(|(target, count)| target == rotate_register && count < 64)
+                })
+            else {
+                continue;
+            };
+            let (_, rotate_right) =
+                register_immediate_u64(&instructions[rotate_index], Mnemonic::Ror).unwrap();
+            let mut final_index = None;
+            for candidate in rotate_index + 1..(rotate_index + 7).min(instructions.len()) {
+                if xor_register_constant(&instructions, candidate)
+                    .is_some_and(|(target, _)| target == seed)
+                {
+                    final_index = Some(candidate);
+                    break;
+                }
+            }
+            let Some(final_index) = final_index else {
+                continue;
+            };
+            let (_, observed_final_xor) =
+                xor_register_constant(&instructions, final_index).unwrap();
+            let Some(_merge_index) =
+                next_instruction_index(&instructions, final_index + 1, 4, |instruction| {
+                    binary_registers(instruction, Mnemonic::Xor) == Some((rotate_register, seed))
+                })
+            else {
+                continue;
+            };
+            let shifted_mask = seed_mask.wrapping_shl(shift_left as u32);
+            let branch_delta = (xor_key & seed_mask).wrapping_shl(shift_left as u32);
+            programs.insert(crate::engine::BitMix64 {
+                xor_key,
+                rotate_right: rotate_right as u32,
+                shift_left: shift_left as u32,
+                left_mask: shifted_mask,
+                shift_right: 0,
+                right_mask: 0,
+                final_xor: observed_final_xor ^ branch_delta,
+            });
+        }
+
+        // A second refreshed pointer program keeps both shifted branches in
+        // keyed registers but schedules the left shift before the right mask.
+        // This is data-flow equivalent to the existing direct split grammar.
+        for key_index in 0..instructions.len() {
+            let Some((seed, xor_key)) = xor_register_constant(&instructions, key_index)
+                .filter(|(register, _)| is_gpr64(*register))
+            else {
+                continue;
+            };
+            let Some(rotate_copy_index) =
+                next_instruction_index(&instructions, key_index + 1, 32, |instruction| {
+                    binary_registers(instruction, Mnemonic::Mov)
+                        .is_some_and(|(target, source)| source == seed && target != seed)
+                })
+            else {
+                continue;
+            };
+            let (rotate_register, _) =
+                binary_registers(&instructions[rotate_copy_index], Mnemonic::Mov).unwrap();
+            let Some(right_copy_index) =
+                next_instruction_index(&instructions, rotate_copy_index + 1, 3, |instruction| {
+                    binary_registers(instruction, Mnemonic::Mov).is_some_and(|(target, source)| {
+                        source == seed && target != seed && target != rotate_register
+                    })
+                })
+            else {
+                continue;
+            };
+            let (right_register, _) =
+                binary_registers(&instructions[right_copy_index], Mnemonic::Mov).unwrap();
+            let Some(rotate_index) =
+                next_instruction_index(&instructions, right_copy_index + 1, 3, |instruction| {
+                    register_immediate_u64(instruction, Mnemonic::Ror)
+                        .is_some_and(|(target, count)| target == rotate_register && count < 64)
+                })
+            else {
+                continue;
+            };
+            let (_, rotate_right) =
+                register_immediate_u64(&instructions[rotate_index], Mnemonic::Ror).unwrap();
+            let Some(right_shift_index) =
+                next_instruction_index(&instructions, rotate_index + 1, 3, |instruction| {
+                    register_immediate_u64(instruction, Mnemonic::Shr)
+                        .is_some_and(|(target, count)| target == right_register && count < 64)
+                })
+            else {
+                continue;
+            };
+            let (_, shift_right) =
+                register_immediate_u64(&instructions[right_shift_index], Mnemonic::Shr).unwrap();
+            let Some(left_shift_index) =
+                next_instruction_index(&instructions, right_shift_index + 1, 4, |instruction| {
+                    register_immediate_u64(instruction, Mnemonic::Shl)
+                        .is_some_and(|(target, count)| target == seed && count < 64)
+                })
+            else {
+                continue;
+            };
+            let (_, shift_left) =
+                register_immediate_u64(&instructions[left_shift_index], Mnemonic::Shl).unwrap();
+            let Some(mask_index) =
+                next_instruction_index(&instructions, left_shift_index + 1, 3, |instruction| {
+                    instruction.mnemonic() == Mnemonic::And
+                        && instruction.op_register(0) == right_register
+                })
+            else {
+                continue;
+            };
+            let Some((mask_target, right_mask)) = and_register_constant(&instructions, mask_index)
+            else {
+                continue;
+            };
+            if mask_target != right_register {
+                continue;
+            }
+            let Some(fold_index) =
+                next_instruction_index(&instructions, mask_index + 1, 2, |instruction| {
+                    binary_registers(instruction, Mnemonic::Or) == Some((right_register, seed))
+                })
+            else {
+                continue;
+            };
+            let mut final_index = None;
+            for candidate in fold_index + 1..(fold_index + 4).min(instructions.len()) {
+                if xor_register_constant(&instructions, candidate)
+                    .is_some_and(|(target, _)| target == right_register)
+                {
+                    final_index = Some(candidate);
+                    break;
+                }
+            }
+            let Some(final_index) = final_index else {
+                continue;
+            };
+            let (_, final_xor) = xor_register_constant(&instructions, final_index).unwrap();
+            let Some(_merge_index) =
+                next_instruction_index(&instructions, final_index + 1, 4, |instruction| {
+                    binary_registers(instruction, Mnemonic::Xor)
+                        == Some((rotate_register, right_register))
+                })
+            else {
+                continue;
+            };
+            programs.insert(crate::engine::BitMix64 {
+                xor_key,
+                rotate_right: rotate_right as u32,
+                shift_left: shift_left as u32,
+                left_mask: u64::MAX,
+                shift_right: shift_right as u32,
+                right_mask,
                 final_xor,
             });
         }
@@ -5200,6 +5607,80 @@ mod tests {
             right_mask: 0x0000_0001_0000_0000,
             final_xor: 0xFF4B_14C5_8EAF_5E37,
         }));
+    }
+
+    #[test]
+    fn refreshed_protected_header_programs_survive_interleaved_scheduling() {
+        let bytes = include_str!(
+            "../tests/fixtures/pinned_sdk/current_uobject_protected_header_6A705790.hex"
+        )
+        .split_ascii_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).expect("protected-header fixture byte"))
+        .collect::<Vec<_>>();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A70_5790,
+                image_size: 0x19C6_6000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0x0459_98CC,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let words = decoded_word_programs(&module);
+        let pointers = decoded_pointer_programs(&module);
+
+        assert!(
+            words.contains(&crate::engine::BitMix32 {
+                xor_key: 0xBBEE_ADB7,
+                rotate_right: 25,
+                shift_left: 23,
+                left_mask: u32::MAX,
+                shift_right: 9,
+                right_mask: 0x007F_0000,
+                final_xor: 0x1EFE_8AB3,
+            }),
+            "decoded word programs: {words:#X?}"
+        );
+        assert!(
+            words.contains(&crate::engine::BitMix32 {
+                xor_key: 0x5787_E63E,
+                rotate_right: 7,
+                shift_left: 9,
+                left_mask: 0xFFFF_0000,
+                shift_right: 0,
+                right_mask: 0,
+                final_xor: 0x9D1D_3327,
+            }),
+            "decoded word programs: {words:#X?}"
+        );
+        assert!(
+            pointers.contains(&crate::engine::BitMix64 {
+                xor_key: 0x1694_5895_4BEE_ADB4,
+                rotate_right: 21,
+                shift_left: 11,
+                left_mask: 0xFFFF_FFFF_0000_0000,
+                shift_right: 0,
+                right_mask: 0,
+                final_xor: 0xDAA3_85CC_444D_8AA6,
+            }),
+            "decoded pointer programs: {pointers:#X?}"
+        );
+        assert!(
+            pointers.contains(&crate::engine::BitMix64 {
+                xor_key: 0x82C4_A971_C370_8F68,
+                rotate_right: 63,
+                shift_left: 33,
+                left_mask: u64::MAX,
+                shift_right: 31,
+                right_mask: 0x0000_0001_0000_0000,
+                final_xor: 0x9FFF_DF13_55D8_8A79,
+            }),
+            "decoded pointer programs: {pointers:#X?}"
+        );
     }
 
     #[test]

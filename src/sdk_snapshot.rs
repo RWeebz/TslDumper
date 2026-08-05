@@ -6089,7 +6089,7 @@ mod tests {
         };
         snapshot.provenance = SdkProvenance {
             build: BuildIdentity {
-                game_version: "build-pinned-6A6366E0".into(),
+                game_version: "build-pinned-6A705790".into(),
                 module: crate::engine::ModuleIdentity {
                     timestamp: binding.module.timestamp,
                     image_size: binding.module.image_size,
