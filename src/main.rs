@@ -11,6 +11,7 @@ mod generated_format;
 mod gnames_replay;
 mod gworld;
 mod live_capture;
+mod loot_item_evidence;
 mod managed_publication;
 mod memory;
 mod names;
@@ -799,6 +800,7 @@ fn capture_interactive_sdk_baseline(
         Some(&result.capture.registries),
         &canonical_catalog,
     )?;
+    result.loot_item_evidence.write_to_directory(sdk_output)?;
     managed_publication::promote_sdk(sdk_output, output, args.dump_pe)
         .context("transactionally publish the SDK baseline before opening the TUI")?;
     let published_index = output.join("sdk-index.json");
@@ -1362,6 +1364,7 @@ where
             Some(&result.capture.registries),
             &canonical_catalog,
         )?;
+        result.loot_item_evidence.write_to_directory(&sdk_output)?;
         tracing::info!(
             pid = attached.pid,
             output = %sdk_output.display(),

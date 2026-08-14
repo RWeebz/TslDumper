@@ -1485,6 +1485,27 @@ fn cohort(objects: &ObjectSnapshot, predicate: impl Fn(&ObjectInfo) -> bool) -> 
         .collect()
 }
 
+fn retained_class_name_diagnostic(objects: &ObjectSnapshot) -> String {
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut unresolved = 0usize;
+    for object in &objects.objects {
+        if let Some(class) = objects.get(object.class_ptr) {
+            *counts.entry(class.name.clone()).or_default() += 1;
+        } else {
+            unresolved += 1;
+        }
+    }
+    let mut ranked = counts.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let retained = ranked
+        .into_iter()
+        .take(32)
+        .map(|(name, count)| format!("{name:?}:{count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("top retained class identities [{retained}]; unresolved={unresolved}")
+}
+
 fn require_one<T>(label: &str, candidates: BTreeSet<T>, examined: usize) -> anyhow::Result<T>
 where
     T: Ord + std::fmt::Debug,
@@ -1551,7 +1572,10 @@ fn select_aggregate_roles(
 ) -> anyhow::Result<(u32, u32, u32)> {
     let aggregates = cohort(objects, |object| is_aggregate(objects, object));
     if aggregates.len() < 2 {
-        anyhow::bail!("reflection selection requires at least two retained aggregate objects");
+        anyhow::bail!(
+            "reflection selection requires at least two retained aggregate objects; {}",
+            retained_class_name_diagnostic(objects)
+        );
     }
     let aggregate_addresses = aggregates
         .iter()

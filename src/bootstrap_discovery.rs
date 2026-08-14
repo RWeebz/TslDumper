@@ -884,6 +884,118 @@ fn split_register_word_programs(
             });
         }
 
+        // The refreshed protected-header consumer overlaps two independent
+        // split word programs. One program's key and terminal XOR may be
+        // scheduled between the other program's copies and shifts. Follow
+        // each keyed seed through a bounded register-local graph instead of
+        // requiring all ten operations to remain adjacent.
+        for key_index in 0..instructions.len() {
+            let Some((seed, xor_key)) = instructions
+                .get(key_index)
+                .and_then(|instruction| register_immediate(instruction, Mnemonic::Xor))
+                .filter(|(register, _)| is_gpr32(*register))
+            else {
+                continue;
+            };
+            let end = key_index.saturating_add(48).min(instructions.len());
+            for right_copy_index in key_index + 1..end {
+                let Some((right_register, right_source)) =
+                    binary_registers(&instructions[right_copy_index], Mnemonic::Mov)
+                else {
+                    continue;
+                };
+                if right_source != seed || right_register == seed || !is_gpr32(right_register) {
+                    continue;
+                }
+                for rotate_copy_index in key_index + 1..end {
+                    let Some((rotate_register, rotate_source)) =
+                        binary_registers(&instructions[rotate_copy_index], Mnemonic::Mov)
+                    else {
+                        continue;
+                    };
+                    if rotate_source != seed
+                        || rotate_register == seed
+                        || rotate_register == right_register
+                        || !is_gpr32(rotate_register)
+                    {
+                        continue;
+                    }
+                    let Some(right_shift_index) = (right_copy_index + 1..end).find(|candidate| {
+                        register_immediate(&instructions[*candidate], Mnemonic::Shr)
+                            .is_some_and(|(target, count)| target == right_register && count < 32)
+                    }) else {
+                        continue;
+                    };
+                    let (_, shift_right) =
+                        register_immediate(&instructions[right_shift_index], Mnemonic::Shr)
+                            .unwrap();
+                    let Some(mask_index) = (right_shift_index + 1..end).find(|candidate| {
+                        register_immediate(&instructions[*candidate], Mnemonic::And)
+                            .is_some_and(|(target, _)| target == right_register)
+                    }) else {
+                        continue;
+                    };
+                    let (_, right_mask) =
+                        register_immediate(&instructions[mask_index], Mnemonic::And).unwrap();
+                    let Some(left_shift_index) = (key_index + 1..end).find(|candidate| {
+                        register_immediate(&instructions[*candidate], Mnemonic::Shl)
+                            .is_some_and(|(target, count)| target == seed && count < 32)
+                    }) else {
+                        continue;
+                    };
+                    let (_, shift_left) =
+                        register_immediate(&instructions[left_shift_index], Mnemonic::Shl).unwrap();
+                    let Some(fold_index) =
+                        (mask_index.max(left_shift_index) + 1..end).find(|candidate| {
+                            binary_registers(&instructions[*candidate], Mnemonic::Or)
+                                == Some((right_register, seed))
+                        })
+                    else {
+                        continue;
+                    };
+                    let Some(rotate_index) = (rotate_copy_index + 1..end).find(|candidate| {
+                        register_immediate(&instructions[*candidate], Mnemonic::Ror)
+                            .is_some_and(|(target, count)| target == rotate_register && count < 32)
+                    }) else {
+                        continue;
+                    };
+                    let (_, rotate_right) =
+                        register_immediate(&instructions[rotate_index], Mnemonic::Ror).unwrap();
+                    let Some(merge_index) =
+                        (fold_index.max(rotate_index) + 1..end).find(|candidate| {
+                            binary_registers(&instructions[*candidate], Mnemonic::Xor)
+                                == Some((rotate_register, right_register))
+                        })
+                    else {
+                        continue;
+                    };
+                    let right_final = (fold_index + 1..merge_index).find_map(|candidate| {
+                        register_immediate(&instructions[candidate], Mnemonic::Xor)
+                            .filter(|(target, _)| *target == right_register)
+                            .map(|(_, value)| value)
+                    });
+                    let merged_final =
+                        (merge_index + 1..end.min(merge_index + 7)).find_map(|candidate| {
+                            register_immediate(&instructions[candidate], Mnemonic::Xor)
+                                .filter(|(target, _)| *target == rotate_register)
+                                .map(|(_, value)| value)
+                        });
+                    let Some(final_xor) = right_final.or(merged_final) else {
+                        continue;
+                    };
+                    programs.insert(crate::engine::BitMix32 {
+                        xor_key,
+                        rotate_right,
+                        shift_left,
+                        left_mask: u32::MAX,
+                        shift_right,
+                        right_mask,
+                        final_xor,
+                    });
+                }
+            }
+        }
+
         // Recognize a synthesized rotate followed by an XOR fold. This is an
         // algebraically equivalent spelling used by another current FName
         // consumer and gives a canonical BitMix32 instead of an address-bound
@@ -1124,6 +1236,161 @@ fn decoded_pointer_programs(
         )
     });
     programs
+}
+
+/// Retain the UObject member displacement that supplied each decoded pointer
+/// program. A transform is not role evidence by itself: applying the valid
+/// Class transform to Outer (or vice versa) can still manufacture a coherent
+/// registry closure when a build uses terminal pointer sentinels.
+fn pointer_program_source_offsets(
+    captured_module: &crate::bootstrap::CapturedModule,
+    programs: &[crate::engine::BitMix64],
+) -> BTreeMap<crate::engine::BitMix64, BTreeSet<usize>> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+
+    let mut sources = BTreeMap::<crate::engine::BitMix64, BTreeSet<usize>>::new();
+    for section in &captured_module.sections {
+        let mut decoder = Decoder::with_ip(
+            64,
+            &section.bytes,
+            u64::from(section.rva),
+            DecoderOptions::NONE,
+        );
+        let mut instructions = Vec::new();
+        while decoder.can_decode() {
+            let instruction = decoder.decode();
+            if instruction.is_invalid() {
+                break;
+            }
+            instructions.push(instruction);
+        }
+        for index in 0..instructions.len() {
+            let Some((target, xor_key)) = xor_register_constant(&instructions, index) else {
+                continue;
+            };
+            if !is_gpr64(target) {
+                continue;
+            }
+            let matching = programs
+                .iter()
+                .copied()
+                .filter(|program| program.xor_key == xor_key)
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
+                continue;
+            }
+            let mut origin = target;
+            let mut member_offset = None;
+            for instruction in instructions[index.saturating_sub(32)..index].iter().rev() {
+                if instruction.mnemonic() != Mnemonic::Mov
+                    || instruction.op_kind(0) != OpKind::Register
+                    || instruction.op_register(0) != origin
+                {
+                    continue;
+                }
+                match instruction.op_kind(1) {
+                    OpKind::Register => {
+                        let source = instruction.op_register(1);
+                        if !is_gpr64(source) {
+                            break;
+                        }
+                        origin = source;
+                    }
+                    OpKind::Memory => {
+                        let displacement = instruction.memory_displacement64();
+                        if instruction.memory_base() != Register::RIP
+                            && instruction.memory_base() != Register::EIP
+                            && displacement <= 0x40
+                        {
+                            member_offset = usize::try_from(displacement).ok();
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let Some(member_offset) = member_offset else {
+                continue;
+            };
+            for program in matching {
+                sources.entry(program).or_default().insert(member_offset);
+            }
+        }
+    }
+    sources
+}
+
+fn pointer_program_applies_to_offset(
+    sources: &BTreeMap<crate::engine::BitMix64, BTreeSet<usize>>,
+    decoder: Option<crate::engine::BitMix64>,
+    offset: usize,
+) -> bool {
+    decoder.is_none_or(|program| {
+        sources
+            .get(&program)
+            .is_none_or(|offsets| offsets.contains(&offset))
+    })
+}
+
+/// Identify pointer programs whose decoded value is compared with another
+/// UObject in the catalog-authorized linker window. In the current linker this
+/// comparison proves that a field belongs to its owning aggregate, so it is
+/// independent `Outer`-role evidence. A generic register comparison must not be
+/// promoted to Class evidence: doing so reverses Class and Outer while both
+/// pointer graphs can still close over the bounded registry cohort.
+fn owner_comparison_pointer_programs(
+    captured_module: &crate::bootstrap::CapturedModule,
+    programs: &[crate::engine::BitMix64],
+) -> BTreeSet<crate::engine::BitMix64> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+
+    let mut owner_programs = BTreeSet::new();
+    for section in &captured_module.sections {
+        let mut decoder = Decoder::with_ip(
+            64,
+            &section.bytes,
+            u64::from(section.rva),
+            DecoderOptions::NONE,
+        );
+        let mut instructions = Vec::new();
+        while decoder.can_decode() {
+            let instruction = decoder.decode();
+            if instruction.is_invalid() {
+                break;
+            }
+            instructions.push(instruction);
+        }
+        for index in 0..instructions.len() {
+            let Some((decoded_register, xor_key)) = xor_register_constant(&instructions, index)
+            else {
+                continue;
+            };
+            if !is_gpr64(decoded_register) {
+                continue;
+            }
+            let compared_as_object = instructions
+                [index + 1..index.saturating_add(24).min(instructions.len())]
+                .iter()
+                .any(|instruction| {
+                    instruction.mnemonic() == Mnemonic::Cmp
+                        && instruction.op_kind(0) == OpKind::Register
+                        && instruction.op_kind(1) == OpKind::Register
+                        && ((instruction.op_register(0) == decoded_register
+                            && is_gpr64(instruction.op_register(1)))
+                            || (instruction.op_register(1) == decoded_register
+                                && is_gpr64(instruction.op_register(0))))
+                });
+            if compared_as_object {
+                owner_programs.extend(
+                    programs
+                        .iter()
+                        .copied()
+                        .filter(|program| program.xor_key == xor_key),
+                );
+            }
+        }
+    }
+    owner_programs
 }
 
 fn ordered_pointer_programs(
@@ -1972,6 +2239,187 @@ fn split_register_pointer_programs(
                 right_mask,
                 final_xor,
             });
+        }
+
+        // The current Class program keeps the raw value in the shifted arm,
+        // applies the key only to its rotated copy, and places the terminal
+        // XOR after the arms merge. Normalize the raw arm's key delta into
+        // BitMix64's terminal XOR while preserving the bounded register flow.
+        for index in 0..instructions.len() {
+            let Some((rotate_register, seed)) = instructions
+                .get(index)
+                .and_then(|instruction| binary_registers(instruction, Mnemonic::Mov))
+            else {
+                continue;
+            };
+            if rotate_register == seed || !is_gpr64(rotate_register) || !is_gpr64(seed) {
+                continue;
+            }
+            let end = index.saturating_add(16).min(instructions.len());
+            let Some(key_index) = (index + 1..end).find(|candidate| {
+                xor_register_constant(&instructions, *candidate)
+                    .is_some_and(|(target, _)| target == rotate_register)
+            }) else {
+                continue;
+            };
+            let (_, xor_key) = xor_register_constant(&instructions, key_index).unwrap();
+            let Some(mask_index) = (index + 1..end).find(|candidate| {
+                register_immediate_u64(&instructions[*candidate], Mnemonic::And)
+                    .is_some_and(|(target, _)| target == seed)
+            }) else {
+                continue;
+            };
+            let (_, seed_mask) =
+                register_immediate_u64(&instructions[mask_index], Mnemonic::And).unwrap();
+            let Some(shift_index) = (mask_index + 1..end).find(|candidate| {
+                register_immediate_u64(&instructions[*candidate], Mnemonic::Shl)
+                    .is_some_and(|(target, count)| target == seed && count < 64)
+            }) else {
+                continue;
+            };
+            let (_, shift_left) =
+                register_immediate_u64(&instructions[shift_index], Mnemonic::Shl).unwrap();
+            let Some(rotate_index) = (key_index + 1..end).find(|candidate| {
+                register_immediate_u64(&instructions[*candidate], Mnemonic::Ror)
+                    .is_some_and(|(target, count)| target == rotate_register && count < 64)
+            }) else {
+                continue;
+            };
+            let (_, rotate_right) =
+                register_immediate_u64(&instructions[rotate_index], Mnemonic::Ror).unwrap();
+            let Some(merge_index) = (shift_index.max(rotate_index) + 1..end).find(|candidate| {
+                binary_registers(&instructions[*candidate], Mnemonic::Xor)
+                    == Some((rotate_register, seed))
+            }) else {
+                continue;
+            };
+            let Some(final_index) = (merge_index + 1..end).find(|candidate| {
+                xor_register_constant(&instructions, *candidate)
+                    .is_some_and(|(target, _)| target == rotate_register)
+            }) else {
+                continue;
+            };
+            let (_, observed_final_xor) =
+                xor_register_constant(&instructions, final_index).unwrap();
+            let shifted_mask = seed_mask.wrapping_shl(shift_left as u32);
+            let branch_delta = (xor_key & seed_mask).wrapping_shl(shift_left as u32);
+            programs.insert(crate::engine::BitMix64 {
+                xor_key,
+                rotate_right: rotate_right as u32,
+                shift_left: shift_left as u32,
+                left_mask: shifted_mask,
+                shift_right: 0,
+                right_mask: 0,
+                final_xor: observed_final_xor ^ branch_delta,
+            });
+        }
+
+        // A keyed split pointer program may copy the right-shift arm before
+        // or after the rotate arm. Classify the copies by their subsequent
+        // operations so instruction scheduling cannot change the recipe.
+        for key_index in 0..instructions.len() {
+            let Some((seed, xor_key)) = xor_register_constant(&instructions, key_index)
+                .filter(|(register, _)| is_gpr64(*register))
+            else {
+                continue;
+            };
+            let end = key_index.saturating_add(48).min(instructions.len());
+            for right_copy_index in key_index + 1..end {
+                let Some((right_register, right_source)) =
+                    binary_registers(&instructions[right_copy_index], Mnemonic::Mov)
+                else {
+                    continue;
+                };
+                if right_source != seed || right_register == seed || !is_gpr64(right_register) {
+                    continue;
+                }
+                for rotate_copy_index in key_index + 1..end {
+                    let Some((rotate_register, rotate_source)) =
+                        binary_registers(&instructions[rotate_copy_index], Mnemonic::Mov)
+                    else {
+                        continue;
+                    };
+                    if rotate_source != seed
+                        || rotate_register == seed
+                        || rotate_register == right_register
+                        || !is_gpr64(rotate_register)
+                    {
+                        continue;
+                    }
+                    let Some(right_shift_index) = (right_copy_index + 1..end).find(|candidate| {
+                        register_immediate_u64(&instructions[*candidate], Mnemonic::Shr)
+                            .is_some_and(|(target, count)| target == right_register && count < 64)
+                    }) else {
+                        continue;
+                    };
+                    let (_, shift_right) =
+                        register_immediate_u64(&instructions[right_shift_index], Mnemonic::Shr)
+                            .unwrap();
+                    let Some(mask_index) = (right_shift_index + 1..end).find(|candidate| {
+                        and_register_constant(&instructions, *candidate)
+                            .is_some_and(|(target, _)| target == right_register)
+                    }) else {
+                        continue;
+                    };
+                    let (_, right_mask) = and_register_constant(&instructions, mask_index).unwrap();
+                    let Some(left_shift_index) = (key_index + 1..end).find(|candidate| {
+                        register_immediate_u64(&instructions[*candidate], Mnemonic::Shl)
+                            .is_some_and(|(target, count)| target == seed && count < 64)
+                    }) else {
+                        continue;
+                    };
+                    let (_, shift_left) =
+                        register_immediate_u64(&instructions[left_shift_index], Mnemonic::Shl)
+                            .unwrap();
+                    let Some(fold_index) =
+                        (mask_index.max(left_shift_index) + 1..end).find(|candidate| {
+                            binary_registers(&instructions[*candidate], Mnemonic::Or)
+                                == Some((right_register, seed))
+                        })
+                    else {
+                        continue;
+                    };
+                    let Some(rotate_index) = (rotate_copy_index + 1..end).find(|candidate| {
+                        register_immediate_u64(&instructions[*candidate], Mnemonic::Ror)
+                            .is_some_and(|(target, count)| target == rotate_register && count < 64)
+                    }) else {
+                        continue;
+                    };
+                    let (_, rotate_right) =
+                        register_immediate_u64(&instructions[rotate_index], Mnemonic::Ror).unwrap();
+                    let Some(merge_index) =
+                        (fold_index.max(rotate_index) + 1..end).find(|candidate| {
+                            binary_registers(&instructions[*candidate], Mnemonic::Xor)
+                                == Some((rotate_register, right_register))
+                        })
+                    else {
+                        continue;
+                    };
+                    let right_final = (fold_index + 1..merge_index).find_map(|candidate| {
+                        xor_register_constant(&instructions, candidate)
+                            .filter(|(target, _)| *target == right_register)
+                            .map(|(_, value)| value)
+                    });
+                    let merged_final =
+                        (merge_index + 1..end.min(merge_index + 7)).find_map(|candidate| {
+                            xor_register_constant(&instructions, candidate)
+                                .filter(|(target, _)| *target == rotate_register)
+                                .map(|(_, value)| value)
+                        });
+                    let Some(final_xor) = right_final.or(merged_final) else {
+                        continue;
+                    };
+                    programs.insert(crate::engine::BitMix64 {
+                        xor_key,
+                        rotate_right: rotate_right as u32,
+                        shift_left: shift_left as u32,
+                        left_mask: u64::MAX,
+                        shift_right: shift_right as u32,
+                        right_mask,
+                        final_xor,
+                    });
+                }
+            }
         }
     }
     let mut programs = programs.into_iter().collect::<Vec<_>>();
@@ -3775,6 +4223,10 @@ impl SemanticUObjectTuple {
 const UOBJECT_PROBE_SLOTS: usize = 96;
 const UOBJECT_PROBE_MIN_AGREEMENT: usize = 4;
 
+fn are_adjacent_u32_members(left: usize, right: usize) -> bool {
+    left.abs_diff(right) == std::mem::size_of::<u32>()
+}
+
 fn probe_uobject_layout(
     [
         object_size,
@@ -3825,10 +4277,17 @@ fn has_acyclic_outer_chain(
     layout: &crate::engine::Ue4Layout,
 ) -> bool {
     let mut seen = BTreeSet::from([object.addr]);
+    let mut current = object.addr;
     let mut outer = object.outer_ptr;
     for _ in 0..32 {
         if outer == 0 {
             return true;
+        }
+        // Some builds represent a terminal package/root by pointing its Outer
+        // back to itself.  Treat only the immediate self-link as a terminator;
+        // longer cycles still fail through `seen` below.
+        if outer == current {
+            return closes_to_gobjects_slot(memory, decrypt, objects, outer, item, layout);
         }
         if !seen.insert(outer) {
             return false;
@@ -3836,6 +4295,7 @@ fn has_acyclic_outer_chain(
         if !closes_to_gobjects_slot(memory, decrypt, objects, outer, item, layout) {
             return false;
         }
+        let current_outer = outer;
         let Ok(raw_next) = memory.read_u64(outer.saturating_add(layout.uobject_outer)) else {
             return false;
         };
@@ -3844,6 +4304,7 @@ fn has_acyclic_outer_chain(
             .outer
             .map(|program| program.decrypt(raw_next))
             .unwrap_or_else(|| decrypt.decrypt_ptr(raw_next));
+        current = current_outer;
     }
     false
 }
@@ -3856,6 +4317,12 @@ fn has_metaclass_closure(
     item: &crate::engine::GObjectsItemLayout,
     layout: &crate::engine::Ue4Layout,
 ) -> bool {
+    // Current builds can expose bootstrap class roots before assigning them a
+    // metaclass.  A null Class is therefore a terminal root, not an invalid
+    // heap pointer.  Non-null Class values must still close through GObjects.
+    if object.class_ptr == 0 {
+        return true;
+    }
     if !closes_to_gobjects_slot(memory, decrypt, objects, object.class_ptr, item, layout) {
         return false;
     }
@@ -3871,7 +4338,7 @@ fn has_metaclass_closure(
         .class
         .map(|program| program.decrypt(raw_metaclass))
         .unwrap_or_else(|| decrypt.decrypt_ptr(raw_metaclass));
-    closes_to_gobjects_slot(memory, decrypt, objects, metaclass, item, layout)
+    metaclass == 0 || closes_to_gobjects_slot(memory, decrypt, objects, metaclass, item, layout)
 }
 
 fn closes_to_gobjects_slot(
@@ -3904,14 +4371,21 @@ fn closes_to_gobjects_slot(
 /// agree on slot indices, cached names, readable class pointers, and valid
 /// outer pointers. Encrypted decoder-program candidates are composed by the
 /// later code-semantic pass over this same bounded cohort.
+#[derive(Clone, Copy)]
+pub(crate) struct UObjectProbePrograms<'a> {
+    word: &'a [crate::engine::BitMix32],
+    pointer: &'a [crate::engine::BitMix64],
+    pointer_sources: &'a BTreeMap<crate::engine::BitMix64, BTreeSet<usize>>,
+    owner_pointer: &'a BTreeSet<crate::engine::BitMix64>,
+}
+
 pub(crate) fn probe_plain_uobject_tuples(
     memory: &impl crate::memory::MemoryReader,
     decrypt: &impl crate::decrypt::PointerDecrypt,
     module_base: u64,
     gobjects_recipe: &DiscoveredGObjects,
     names: &crate::names::GNames,
-    word_programs: &[crate::engine::BitMix32],
-    pointer_programs: &[crate::engine::BitMix64],
+    programs: UObjectProbePrograms<'_>,
 ) -> anyhow::Result<Vec<SemanticUObjectTuple>> {
     let objects = crate::objects::GObjects::initialize_from_discovery(
         memory,
@@ -3952,7 +4426,7 @@ pub(crate) fn probe_plain_uobject_tuples(
                     continue;
                 }
                 let decoders = std::iter::once(None)
-                    .chain(word_programs.iter().copied().map(Some))
+                    .chain(programs.word.iter().copied().map(Some))
                     .collect::<Vec<_>>();
                 let internal_offsets = (0usize..0x40)
                     .step_by(4)
@@ -4035,11 +4509,22 @@ pub(crate) fn probe_plain_uobject_tuples(
                     })
                     .collect::<Vec<_>>();
                 let pointer_decoders = std::iter::once(None)
-                    .chain(pointer_programs.iter().copied().map(Some))
+                    .chain(programs.pointer.iter().copied().map(Some))
                     .collect::<Vec<_>>();
                 let class_offsets = (0usize..0x40).step_by(8).flat_map(|offset| {
                     let raw_objects = &raw_objects;
                     pointer_decoders.iter().copied().filter_map(move |decoder| {
+                        if !pointer_program_applies_to_offset(
+                            programs.pointer_sources,
+                            decoder,
+                            offset,
+                        ) {
+                            return None;
+                        }
+                        if decoder.is_some_and(|program| programs.owner_pointer.contains(&program))
+                        {
+                            return None;
+                        }
                         (raw_objects
                             .iter()
                             .filter(|(_, _, raw)| {
@@ -4060,6 +4545,13 @@ pub(crate) fn probe_plain_uobject_tuples(
                 let outer_offsets = (0usize..0x40).step_by(8).flat_map(|offset| {
                     let raw_objects = &raw_objects;
                     pointer_decoders.iter().copied().filter_map(move |decoder| {
+                        if !pointer_program_applies_to_offset(
+                            programs.pointer_sources,
+                            decoder,
+                            offset,
+                        ) {
+                            return None;
+                        }
                         let decoded = raw_objects
                             .iter()
                             .map(|(_, _, raw)| {
@@ -4098,13 +4590,15 @@ pub(crate) fn probe_plain_uobject_tuples(
                             // prove that this catalog window carries a protected
                             // FName pair. A raw or half-decoded pair is weaker
                             // padding evidence, not a complete typed role.
-                            || (word_programs.len() >= 2
+                            || (programs.word.len() >= 2
                                 && (name_decoder.is_none() || number_decoder.is_none()))
                             // Zero is a valid FName number. When the bounded
                             // cohort contains only zeroes, retain it only as the
                             // decoded adjacent companion of the accepted index.
+                            // Protected builds may store Number before or after
+                            // ComparisonIndex, so adjacency is order-independent.
                             || (!number_has_non_zero
-                                && *name_number != name_index.saturating_add(4))
+                                && !are_adjacent_u32_members(*name_number, *name_index))
                             {
                                 continue;
                             }
@@ -4506,14 +5000,22 @@ pub(crate) fn discover_uobject_tuple_after_gnames<M: crate::memory::MemoryReader
     }
     let decoder_programs = decoded_word_programs(captured_module);
     let pointer_programs = decoded_pointer_programs(captured_module);
+    let pointer_program_sources =
+        pointer_program_source_offsets(captured_module, &pointer_programs);
+    let owner_pointer_programs =
+        owner_comparison_pointer_programs(captured_module, &pointer_programs);
     let tuples = probe_plain_uobject_tuples(
         memory,
         decrypt,
         module_base,
         &gobjects,
         names,
-        &decoder_programs,
-        &pointer_programs,
+        UObjectProbePrograms {
+            word: &decoder_programs,
+            pointer: &pointer_programs,
+            pointer_sources: &pointer_program_sources,
+            owner_pointer: &owner_pointer_programs,
+        },
     )?;
     match tuples.as_slice() {
         [] => anyhow::bail!(
@@ -4610,6 +5112,8 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
     }
     let decoder_programs = decoded_word_programs(&windows);
     let pointer_programs = decoded_pointer_programs(&windows);
+    let pointer_program_sources = pointer_program_source_offsets(&windows, &pointer_programs);
+    let owner_pointer_programs = owner_comparison_pointer_programs(&windows, &pointer_programs);
     let gobjects_examined = u32::try_from(gobjects_candidates.len()).unwrap_or(u32::MAX);
     tracing::debug!(
         gobjects_storage_recipes = gobjects_candidates.len(),
@@ -4625,8 +5129,12 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
             module_base,
             gobjects,
             names,
-            &decoder_programs,
-            &pointer_programs,
+            UObjectProbePrograms {
+                word: &decoder_programs,
+                pointer: &pointer_programs,
+                pointer_sources: &pointer_program_sources,
+                owner_pointer: &owner_pointer_programs,
+            },
         )
         .with_context(|| {
             format!(
@@ -4665,10 +5173,36 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
             pointer_programs.len(),
         ),
         [tuple] => Ok(tuple.clone()),
-        tuples => anyhow::bail!(
-            "catalog-authorized GObjects/UObject locator produced {} distinct complete semantic tuples; role or catalog order cannot resolve the ambiguity",
-            tuples.len(),
-        ),
+        tuples => {
+            let summaries = tuples
+                .iter()
+                .enumerate()
+                .map(|(index, tuple)| {
+                    format!(
+                        "#{index}: item(stride=0x{:X}, object=+0x{:X}, pointer={:?}); UObject(size=0x{:X}, index=+0x{:X}/{:?}, class=+0x{:X}/{:?}, name-index=+0x{:X}/{:?}, name-number=+0x{:X}/{:?}, outer=+0x{:X}/{:?})",
+                        tuple.item_layout.stride,
+                        tuple.item_layout.object_pointer_offset,
+                        tuple.item_layout.object_pointer,
+                        tuple.layout.uobject_size,
+                        tuple.layout.uobject_internal_index,
+                        tuple.layout.uobject_decrypt.internal_index,
+                        tuple.layout.uobject_class,
+                        tuple.layout.uobject_decrypt.class,
+                        tuple.layout.uobject_name_index,
+                        tuple.layout.uobject_decrypt.name_low,
+                        tuple.layout.uobject_name_number,
+                        tuple.layout.uobject_decrypt.name_high,
+                        tuple.layout.uobject_outer,
+                        tuple.layout.uobject_decrypt.outer,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            anyhow::bail!(
+                "catalog-authorized GObjects/UObject locator produced {} distinct complete semantic tuples; role or catalog order cannot resolve the ambiguity: {summaries}; pointer-program source bindings: {pointer_program_sources:?}; owner-comparison bindings: {owner_pointer_programs:?}",
+                tuples.len(),
+            )
+        }
     }
 }
 
@@ -5240,6 +5774,115 @@ mod tests {
         }
     }
 
+    fn closure_test_object(
+        addr: u64,
+        index: i32,
+        class_ptr: u64,
+        outer_ptr: u64,
+    ) -> crate::objects::ObjectInfo {
+        crate::objects::ObjectInfo {
+            addr,
+            index,
+            class_ptr,
+            name: format!("Object{index}"),
+            outer_ptr,
+            field_next: 0,
+        }
+    }
+
+    #[test]
+    fn protected_fname_members_accept_both_adjacent_storage_orders() {
+        assert!(are_adjacent_u32_members(0x10, 0x14));
+        assert!(are_adjacent_u32_members(0x14, 0x10));
+        assert!(!are_adjacent_u32_members(0x10, 0x18));
+    }
+
+    #[test]
+    fn metaclass_closure_accepts_null_bootstrap_roots_but_not_unregistered_classes() {
+        let array = 0x5000;
+        let root = 0x9000;
+        let child = 0xA000;
+        let unregistered = 0xB000;
+        let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
+        let layout = probe_uobject_layout([0x30, 0x20, 0x08, 0x14, 0x10, 0x18]);
+        let objects = crate::objects::GObjects::new(array, 2);
+        let mut memory = FakeMemory::new();
+        memory.write_u64(array, root);
+        memory.write_u64(array + 0x18, child);
+        memory.write_u32(root + 0x20, 0);
+        memory.write_u32(child + 0x20, 1);
+        memory.write_u64(root + 0x08, 0);
+
+        assert!(has_metaclass_closure(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &closure_test_object(root, 0, 0, 0),
+            &item,
+            &layout,
+        ));
+        assert!(has_metaclass_closure(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &closure_test_object(child, 1, root, 0),
+            &item,
+            &layout,
+        ));
+        assert!(!has_metaclass_closure(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &closure_test_object(child, 1, unregistered, 0),
+            &item,
+            &layout,
+        ));
+    }
+
+    #[test]
+    fn outer_closure_accepts_terminal_self_links_but_rejects_longer_cycles() {
+        let array = 0x5000;
+        let root = 0x9000;
+        let child = 0xA000;
+        let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
+        let layout = probe_uobject_layout([0x30, 0x20, 0x08, 0x14, 0x10, 0x18]);
+        let objects = crate::objects::GObjects::new(array, 2);
+        let mut memory = FakeMemory::new();
+        memory.write_u64(array, root);
+        memory.write_u64(array + 0x18, child);
+        memory.write_u32(root + 0x20, 0);
+        memory.write_u32(child + 0x20, 1);
+        memory.write_u64(root + 0x18, root);
+
+        assert!(has_acyclic_outer_chain(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &closure_test_object(root, 0, 0, root),
+            &item,
+            &layout,
+        ));
+        assert!(has_acyclic_outer_chain(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &closure_test_object(child, 1, 0, root),
+            &item,
+            &layout,
+        ));
+
+        memory.write_u64(root + 0x18, child);
+        memory.write_u64(child + 0x18, root);
+        assert!(!has_acyclic_outer_chain(
+            &memory,
+            &IdentityDecrypt,
+            &objects,
+            &closure_test_object(child, 1, 0, root),
+            &item,
+            &layout,
+        ));
+    }
+
     #[test]
     fn gnames_key_aliases_collapse_only_when_runtime_behavior_agrees() {
         let keys =
@@ -5680,6 +6323,126 @@ mod tests {
                 final_xor: 0x9FFF_DF13_55D8_8A79,
             }),
             "decoded pointer programs: {pointers:#X?}"
+        );
+    }
+
+    #[test]
+    fn current_protected_header_programs_survive_overlapped_word_and_class_scheduling() {
+        let bytes = include_str!(
+            "../tests/fixtures/pinned_sdk/current_uobject_protected_header_6A79AC3D.hex"
+        )
+        .split_ascii_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).expect("protected-header fixture byte"))
+        .collect::<Vec<_>>();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A79_AC3D,
+                image_size: 0x1A3C_B000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0x0EBA_D015,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let words = decoded_word_programs(&module);
+        let pointers = decoded_pointer_programs(&module);
+
+        for expected in [
+            crate::engine::BitMix32 {
+                xor_key: 0x153C_DB43,
+                rotate_right: 31,
+                shift_left: 17,
+                left_mask: u32::MAX,
+                shift_right: 15,
+                right_mask: 0x0001_0000,
+                final_xor: 0x7F64_D3DE,
+            },
+            crate::engine::BitMix32 {
+                xor_key: 0x68DE_B8FE,
+                rotate_right: 28,
+                shift_left: 20,
+                left_mask: u32::MAX,
+                shift_right: 12,
+                right_mask: 0x000F_0000,
+                final_xor: 0x65D1_5EBB,
+            },
+            crate::engine::BitMix32 {
+                xor_key: 0xFA25_85EB,
+                rotate_right: 25,
+                shift_left: 23,
+                left_mask: u32::MAX,
+                shift_right: 9,
+                right_mask: 0x007F_0000,
+                final_xor: 0x647F_D53F,
+            },
+        ] {
+            assert!(
+                words.contains(&expected),
+                "missing {expected:#X?}; decoded word programs: {words:#X?}"
+            );
+        }
+        for expected in [
+            crate::engine::BitMix64 {
+                xor_key: 0x36DC_742F_DB8D_8581,
+                rotate_right: 13,
+                shift_left: 19,
+                left_mask: 0xFFFF_FFFF_0000_0000,
+                shift_right: 0,
+                right_mask: 0,
+                final_xor: 0x79CD_6E99_67F6_76A3,
+            },
+            crate::engine::BitMix64 {
+                xor_key: 0x5C4B_C178_995A_15F1,
+                rotate_right: 39,
+                shift_left: 57,
+                left_mask: u64::MAX,
+                shift_right: 7,
+                right_mask: 0x01FF_FFFF_0000_0000,
+                final_xor: 0x8699_AB2C_98A6_0491,
+            },
+        ] {
+            assert!(
+                pointers.contains(&expected),
+                "missing {expected:#X?}; decoded pointer programs: {pointers:#X?}"
+            );
+        }
+        let sources = pointer_program_source_offsets(&module, &pointers);
+        let owner = crate::engine::BitMix64 {
+            xor_key: 0x36DC_742F_DB8D_8581,
+            rotate_right: 13,
+            shift_left: 19,
+            left_mask: 0xFFFF_FFFF_0000_0000,
+            shift_right: 0,
+            right_mask: 0,
+            final_xor: 0x79CD_6E99_67F6_76A3,
+        };
+        let class = crate::engine::BitMix64 {
+            xor_key: 0x5C4B_C178_995A_15F1,
+            rotate_right: 39,
+            shift_left: 57,
+            left_mask: u64::MAX,
+            shift_right: 7,
+            right_mask: 0x01FF_FFFF_0000_0000,
+            final_xor: 0x8699_AB2C_98A6_0491,
+        };
+        assert_eq!(sources.get(&owner), Some(&BTreeSet::from([0x08])));
+        assert_eq!(sources.get(&class), Some(&BTreeSet::from([0x18])));
+        assert!(pointer_program_applies_to_offset(
+            &sources,
+            Some(owner),
+            0x08
+        ));
+        assert!(!pointer_program_applies_to_offset(
+            &sources,
+            Some(owner),
+            0x18
+        ));
+        assert_eq!(
+            owner_comparison_pointer_programs(&module, &pointers),
+            BTreeSet::from([owner])
         );
     }
 

@@ -900,7 +900,13 @@ impl GObjects {
                                     slot
                                 );
                             }
-                            if !is_valid_heap_address(object.class_ptr) {
+                            // Protected current builds can encode a terminal null
+                            // Class pointer with a nonzero ciphertext. Bootstrap
+                            // discovery already accepts that root shape; retain it
+                            // here as well so objects that reference the root can be
+                            // classified by its captured name. Every non-null Class
+                            // value must still be a canonical heap pointer.
+                            if object.class_ptr != 0 && !is_valid_heap_address(object.class_ptr) {
                                 anyhow::bail!("decoded class pointer is non-canonical");
                             }
                             Ok(object)
@@ -1502,7 +1508,17 @@ mod tests {
     #[test]
     fn snapshot_walks_gobjects_using_the_retained_name_cache() {
         let mut memory = FakeMemory::new();
-        let layout = crate::engine::Ue4Layout::default();
+        let mut layout = crate::engine::Ue4Layout::default();
+        let class_key = 0xA5A5_5A5A_DEAD_BEEFu64;
+        layout.uobject_decrypt.class = Some(crate::engine::BitMix64 {
+            xor_key: class_key,
+            rotate_right: 0,
+            shift_left: 0,
+            left_mask: 0,
+            shift_right: 0,
+            right_mask: 0,
+            final_xor: 0,
+        });
         let item = crate::engine::GObjectsItemLayout::raw(0x18, 0);
         let module_base = 0x1000_0000;
         let gnames_rva = 0x2000;
@@ -1550,14 +1566,14 @@ mod tests {
             .uobject_size
             .max(layout.ufield_next.saturating_add(8) as usize);
         for (address, index, class_ptr, name_index) in [
-            (class_object, 0u32, class_object, 1u32),
+            (class_object, 0u32, 0, 1u32),
             (actor_object, 1u32, class_object, 2u32),
         ] {
             let mut raw = vec![0u8; object_read_size];
             raw[layout.uobject_internal_index as usize..layout.uobject_internal_index as usize + 4]
                 .copy_from_slice(&index.to_le_bytes());
             raw[layout.uobject_class as usize..layout.uobject_class as usize + 8]
-                .copy_from_slice(&class_ptr.to_le_bytes());
+                .copy_from_slice(&(class_ptr ^ class_key).to_le_bytes());
             raw[layout.uobject_name_index as usize..layout.uobject_name_index as usize + 4]
                 .copy_from_slice(&name_index.to_le_bytes());
             memory.write(address, &raw);
@@ -1575,6 +1591,7 @@ mod tests {
 
         assert_eq!(snapshot.objects.len(), 2);
         assert_eq!(snapshot.objects[0].name, "Class");
+        assert_eq!(snapshot.objects[0].class_ptr, 0);
         assert_eq!(snapshot.objects[1].name, "Actor");
         assert_eq!(snapshot.class_name(&snapshot.objects[1]), Some("Class"));
         assert_eq!(names.cached(1).as_deref(), Some("Class"));

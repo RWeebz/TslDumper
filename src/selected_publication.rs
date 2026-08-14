@@ -9,8 +9,9 @@ use crate::offset_generator::{
     ExternalConsumerAuthorityClass, ExternalConsumerCompatibility,
     ExternalConsumerCoverageContract, ExternalConsumerCoverageMapping,
     ExternalConsumerMissingAuthority, FNameDecoderRole, GeneratedDecoderFunction,
-    ReflectionSelector, SelectionManifest, classify_manifest, external_coverage_placeholder_items,
-    external_coverage_required_items, external_suspicious_candidate_path, resolve_fname_decoders,
+    ReflectionSelector, SelectionManifest, TArrayMember, classify_manifest,
+    external_coverage_placeholder_items, external_coverage_required_items,
+    external_suspicious_candidate_path, resolve_fname_decoders,
     validate_external_consumer_coverage, validate_generated_decoder_function,
     validate_manifest_for_generation,
 };
@@ -239,6 +240,12 @@ pub enum SelectedAliasAuthority {
         #[serde(default)]
         deprecated: bool,
     },
+    TArrayMemberAlias {
+        source: SelectedPropertyAliasSource,
+        path: Vec<SdkSelector>,
+        component_offsets: Vec<HexU32>,
+        member: TArrayMember,
+    },
     RuntimeOffsetAlias {
         target: RuntimeDiscoveryTargetId,
         discovery: RuntimeOffsetId,
@@ -254,6 +261,13 @@ pub enum SelectedAliasAuthority {
         capture_id: CaptureId,
         path: Vec<SdkSelector>,
         component_offsets: Vec<HexU32>,
+    },
+    ReviewedBuildPinnedTArrayMember {
+        binding: ReviewedBuildPinnedAuthority,
+        capture_id: CaptureId,
+        path: Vec<SdkSelector>,
+        component_offsets: Vec<HexU32>,
+        member: TArrayMember,
     },
 }
 
@@ -819,11 +833,43 @@ pub fn resolve_catalog(
                 resolution.reason.as_deref().unwrap_or("unresolved")
             );
         }
-        let ReflectionSelector::ExactPath { path } = &selection.selector else {
-            anyhow::bail!(
-                "selected Property Offset Alias {} requires a currently supported exact SDK path",
-                selection.name
-            );
+        let (bool_mask, authority, offset_kind) = match &selection.selector {
+            ReflectionSelector::ExactPath { path } => (
+                resolve_selected_bool_mask(snapshot, selection, path)?,
+                SelectedAliasAuthority::PropertyOffsetAlias {
+                    source: SelectedPropertyAliasSource::GObjectsReflection,
+                    path: path.clone(),
+                    component_offsets: resolution
+                        .component_offsets
+                        .iter()
+                        .copied()
+                        .map(HexU32)
+                        .collect(),
+                    deprecated: false,
+                },
+                SelectedOffsetKind::PropertyOffset,
+            ),
+            ReflectionSelector::TArrayMember { path, member } => (
+                None,
+                SelectedAliasAuthority::TArrayMemberAlias {
+                    source: SelectedPropertyAliasSource::GObjectsReflection,
+                    path: path.clone(),
+                    component_offsets: resolution
+                        .component_offsets
+                        .iter()
+                        .copied()
+                        .map(HexU32)
+                        .collect(),
+                    member: *member,
+                },
+                SelectedOffsetKind::NativeOffset,
+            ),
+            ReflectionSelector::SemanticAlias { .. } => {
+                anyhow::bail!(
+                    "selected Property Offset Alias {} requires a currently supported exact SDK path",
+                    selection.name
+                );
+            }
         };
         insert_item(
             &mut items,
@@ -835,18 +881,9 @@ pub fn resolve_catalog(
                         .context("resolved Property Offset Alias has no value")?,
                 ),
                 coordinate: CoordinateKind::MemberOffset,
-                offset_kind: SelectedOffsetKind::PropertyOffset,
-                bool_mask: resolve_selected_bool_mask(snapshot, selection, path)?,
-                authority: SelectedAliasAuthority::PropertyOffsetAlias {
-                    source: SelectedPropertyAliasSource::GObjectsReflection,
-                    path: path.clone(),
-                    component_offsets: resolution
-                        .component_offsets
-                        .into_iter()
-                        .map(HexU32)
-                        .collect(),
-                    deprecated: false,
-                },
+                offset_kind,
+                bool_mask,
+                authority,
             },
         )?;
     }
@@ -986,8 +1023,41 @@ fn resolve_pinned_catalog(
         if !manifest.layout.is_enabled(&selection.name) {
             continue;
         }
-        let ReflectionSelector::ExactPath { path } = &selection.selector else {
-            unreachable!("semantic aliases were aggregated as pinned capability blockers")
+        let (bool_mask, authority, offset_kind) = match &selection.selector {
+            ReflectionSelector::ExactPath { path } => (
+                resolve_selected_bool_mask(snapshot, selection, path)?,
+                SelectedAliasAuthority::ReviewedBuildPinned {
+                    binding: binding.clone(),
+                    capture_id: snapshot.provenance.capture_id.clone(),
+                    path: path.clone(),
+                    component_offsets: resolution
+                        .component_offsets
+                        .iter()
+                        .copied()
+                        .map(HexU32)
+                        .collect(),
+                },
+                SelectedOffsetKind::PropertyOffset,
+            ),
+            ReflectionSelector::TArrayMember { path, member } => (
+                None,
+                SelectedAliasAuthority::ReviewedBuildPinnedTArrayMember {
+                    binding: binding.clone(),
+                    capture_id: snapshot.provenance.capture_id.clone(),
+                    path: path.clone(),
+                    component_offsets: resolution
+                        .component_offsets
+                        .iter()
+                        .copied()
+                        .map(HexU32)
+                        .collect(),
+                    member: *member,
+                },
+                SelectedOffsetKind::NativeOffset,
+            ),
+            ReflectionSelector::SemanticAlias { .. } => {
+                unreachable!("semantic aliases were aggregated as pinned capability blockers")
+            }
         };
         insert_item(
             &mut items,
@@ -999,18 +1069,9 @@ fn resolve_pinned_catalog(
                         .context("resolved pinned Property Offset has no value")?,
                 ),
                 coordinate: CoordinateKind::MemberOffset,
-                offset_kind: SelectedOffsetKind::PropertyOffset,
-                bool_mask: resolve_selected_bool_mask(snapshot, selection, path)?,
-                authority: SelectedAliasAuthority::ReviewedBuildPinned {
-                    binding: binding.clone(),
-                    capture_id: snapshot.provenance.capture_id.clone(),
-                    path: path.clone(),
-                    component_offsets: resolution
-                        .component_offsets
-                        .into_iter()
-                        .map(HexU32)
-                        .collect(),
-                },
+                offset_kind,
+                bool_mask,
+                authority,
             },
         )?;
     }
@@ -2248,7 +2309,9 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                     SelectedOffsetKind::PropertyOffset
                 }
                 SelectedAliasAuthority::RuntimeOffsetAlias { .. }
-                | SelectedAliasAuthority::RuntimeOffsetCompositionAlias { .. } => {
+                | SelectedAliasAuthority::RuntimeOffsetCompositionAlias { .. }
+                | SelectedAliasAuthority::TArrayMemberAlias { .. }
+                | SelectedAliasAuthority::ReviewedBuildPinnedTArrayMember { .. } => {
                     SelectedOffsetKind::NativeOffset
                 }
             };
@@ -2362,6 +2425,37 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 }
             }
             SelectedCatalogItem::Alias {
+                name,
+                value,
+                authority:
+                    SelectedAliasAuthority::TArrayMemberAlias {
+                        source: _,
+                        path,
+                        component_offsets,
+                        member,
+                    },
+                ..
+            } => {
+                if pinned_binding.is_some() {
+                    anyhow::bail!(
+                        "reviewed_build_pinned selected catalog relabels a TArray member as GObjects Reflection"
+                    );
+                }
+                let total = component_offsets
+                    .iter()
+                    .try_fold(0u64, |total, offset| total.checked_add(u64::from(offset.0)));
+                if path.is_empty()
+                    || component_offsets.len() != path.len() + 1
+                    || component_offsets.last().map(|offset| offset.0)
+                        != Some(member.member_offset())
+                    || total != Some(value.0)
+                {
+                    anyhow::bail!(
+                        "selected TArray member alias {name} has inconsistent exact array-header authority"
+                    );
+                }
+            }
+            SelectedCatalogItem::Alias {
                 authority: SelectedAliasAuthority::RuntimeOffsetAlias { .. },
                 ..
             }
@@ -2401,6 +2495,38 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 {
                     anyhow::bail!(
                         "selected reviewed-build-pinned Property Offset {name} has inconsistent binding, capture, or exact selector provenance"
+                    );
+                }
+            }
+            SelectedCatalogItem::Alias {
+                name,
+                value,
+                authority:
+                    SelectedAliasAuthority::ReviewedBuildPinnedTArrayMember {
+                        binding,
+                        capture_id,
+                        path,
+                        component_offsets,
+                        member,
+                    },
+                ..
+            } => {
+                let root_binding = pinned_binding.context(
+                    "semantic selected catalog contains reviewed-build-pinned provenance",
+                )?;
+                let total = component_offsets
+                    .iter()
+                    .try_fold(0u64, |total, offset| total.checked_add(u64::from(offset.0)));
+                if binding != root_binding
+                    || capture_id != &catalog.capture_id
+                    || path.is_empty()
+                    || component_offsets.len() != path.len() + 1
+                    || component_offsets.last().map(|offset| offset.0)
+                        != Some(member.member_offset())
+                    || total != Some(value.0)
+                {
+                    anyhow::bail!(
+                        "selected reviewed-build-pinned TArray member {name} has inconsistent binding, capture, or exact selector provenance"
                     );
                 }
             }
@@ -2844,20 +2970,47 @@ fn validate_external_canonical_authority(
         },
         ExternalConsumerAuthorityClass::GObjectsReflection
         | ExternalConsumerAuthorityClass::DeterministicComposition => {
-            let Some(SelectedCatalogItem::Alias {
-                authority: SelectedAliasAuthority::PropertyOffsetAlias { path, .. },
-                ..
-            }) = catalog
+            let Some(selected_item) = catalog
                 .items
                 .iter()
                 .find(|candidate| candidate.name() == item)
             else {
                 anyhow::bail!("{item} is not an emitted GObjects Reflection alias");
             };
-            if authority == ExternalConsumerAuthorityClass::DeterministicComposition
-                && path.len() < 2
-            {
-                anyhow::bail!("{item} does not retain its exact deterministic composition path");
+            match (&authority, selected_item) {
+                (
+                    ExternalConsumerAuthorityClass::GObjectsReflection,
+                    SelectedCatalogItem::Alias {
+                        authority: SelectedAliasAuthority::PropertyOffsetAlias { .. },
+                        ..
+                    },
+                ) => {}
+                (
+                    ExternalConsumerAuthorityClass::DeterministicComposition,
+                    SelectedCatalogItem::Alias {
+                        authority: SelectedAliasAuthority::PropertyOffsetAlias { path, .. },
+                        ..
+                    },
+                ) if path.len() >= 2 => {}
+                (
+                    ExternalConsumerAuthorityClass::DeterministicComposition,
+                    SelectedCatalogItem::Alias {
+                        authority:
+                            SelectedAliasAuthority::TArrayMemberAlias {
+                                path,
+                                component_offsets,
+                                member,
+                                ..
+                            },
+                        ..
+                    },
+                ) if !path.is_empty()
+                    && component_offsets.len() == path.len() + 1
+                    && component_offsets.last().map(|offset| offset.0)
+                        == Some(member.member_offset()) => {}
+                _ => anyhow::bail!(
+                    "{item} does not retain the required exact reflection or deterministic-composition authority"
+                ),
             }
         }
         ExternalConsumerAuthorityClass::RuntimeSemanticDiscovery => {
@@ -4147,6 +4300,24 @@ fn alias_source_comment(authority: &SelectedAliasAuthority) -> String {
                 }
             )
         }
+        SelectedAliasAuthority::TArrayMemberAlias {
+            path,
+            component_offsets,
+            member,
+            ..
+        } => {
+            let path = path
+                .iter()
+                .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let components = component_offsets
+                .iter()
+                .map(|offset| format!("0x{:X}", offset.0))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            format!("GObjects reflection + deterministic TArray::{member:?}: {path} [{components}]")
+        }
         SelectedAliasAuthority::RuntimeOffsetAlias {
             target,
             discovery,
@@ -4192,6 +4363,28 @@ fn alias_source_comment(authority: &SelectedAliasAuthority) -> String {
                 binding.definition_id,
                 binding.definition_version,
                 components.unwrap_or_default()
+            )
+        }
+        SelectedAliasAuthority::ReviewedBuildPinnedTArrayMember {
+            binding,
+            path,
+            component_offsets,
+            member,
+            ..
+        } => {
+            let path = path
+                .iter()
+                .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let components = component_offsets
+                .iter()
+                .map(|offset| format!("0x{:X}", offset.0))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            format!(
+                "Reviewed build-pinned SDK authority: {} v{} deterministic TArray::{member:?} {path} [{components}]",
+                binding.definition_id, binding.definition_version
             )
         }
     }
@@ -4798,9 +4991,15 @@ mod tests {
         .collect();
         let reflected = [
             "SPECTATED_COUNT",
-            "TEAM_ID",
+            "LAST_TEAM_NUM",
             "GENDER",
             "MESH",
+            "INVENTORY_FACADE",
+            "INVENTORY",
+            "INVENTORY_ITEMS",
+            "EQUIPMENT",
+            "EQUIPMENT_ITEMS",
+            "ITEM_STACK_COUNT",
             "WEAPON_PROCESSOR",
             "EQUIPPED_WEAPONS",
             "WEAPON_TRAJECTORY_OVERRIDE",
@@ -5150,7 +5349,7 @@ mod tests {
         snapshot.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        snapshot.provenance.build.game_version = "build-pinned-6A705790".into();
+        snapshot.provenance.build.game_version = "build-pinned-6A79AC3D".into();
         snapshot.provenance.build.module.timestamp = binding.module.timestamp;
         snapshot.provenance.build.module.image_size = binding.module.image_size;
         snapshot.bootstrap_discoveries.clear();
@@ -5469,7 +5668,7 @@ mod tests {
         assert!(rust.contains(
             "pub const RECENTLY_RENDERED_MASK: PropertyBoolMask = PropertyBoolMask(0x4);"
         ));
-        assert_eq!(coverage.entries.len(), 71);
+        assert_eq!(coverage.entries.len(), 77);
         assert_eq!(
             catalog
                 .items
@@ -5727,7 +5926,7 @@ mod tests {
         let coverage_report = report
             .external_consumer_coverage
             .expect("Discovery Report contains External Consumer Coverage");
-        assert_eq!(coverage_report.entries.len(), 71);
+        assert_eq!(coverage_report.entries.len(), 77);
         assert_eq!(
             coverage_report
                 .entries
@@ -6036,6 +6235,65 @@ mod tests {
         assert!(!runtime_sdk.contains("Generated from current-invocation semantic discovery"));
         assert!(!runtime_sdk.contains("constexpr PathEdge"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tarray_count_projection_publishes_native_offset_with_typed_composition_provenance() {
+        let (mut snapshot, mut manifest) = fixture();
+        let world = &mut snapshot.packages.get_mut("Engine").unwrap().classes[0];
+        world.size = 0x700;
+        let items = &mut world.properties[0];
+        items.name = "Items".into();
+        items.property_class = "ArrayProperty".into();
+        items.cpp_type = "TArray<UObject*>".into();
+        items.offset = 0x618;
+        items.element_size = 16;
+        items.size = 16;
+        items.normalized_type = NormalizedType {
+            boundary: BoundaryKind::Array,
+            target: None,
+        };
+        snapshot.populate_test_declaration_relationships();
+        snapshot.verify().unwrap();
+
+        manifest.runtime_targets.clear();
+        manifest.compatibility = RuntimeCompatibilityOptions::default();
+        manifest.reflection = vec![ReflectionSelection {
+            name: "INVENTORY_ITEM_COUNT".into(),
+            bool_mask: None,
+            selector: ReflectionSelector::TArrayMember {
+                path: vec![SdkSelector {
+                    package: "Engine".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "World".into(),
+                    property: "Items".into(),
+                }],
+                member: crate::offset_generator::TArrayMember::Count,
+            },
+        }];
+        complete_layout(&mut manifest);
+
+        let catalog = resolve_catalog(&snapshot, &manifest).unwrap();
+        assert!(matches!(
+            catalog
+                .items
+                .iter()
+                .find(|item| item.name() == "INVENTORY_ITEM_COUNT"),
+            Some(SelectedCatalogItem::Alias {
+                value: HexU64(0x620),
+                coordinate: CoordinateKind::MemberOffset,
+                offset_kind: SelectedOffsetKind::NativeOffset,
+                bool_mask: None,
+                authority: SelectedAliasAuthority::TArrayMemberAlias {
+                    path,
+                    component_offsets,
+                    member: crate::offset_generator::TArrayMember::Count,
+                    ..
+                },
+                ..
+            }) if path.len() == 1 && component_offsets == &[HexU32(0x618), HexU32(0x8)]
+        ));
+        validate_catalog(&catalog).unwrap();
     }
 
     #[test]

@@ -9,6 +9,7 @@ const SDK_REQUIRED: &[&str] = &[
     "canonical-name-overlay.json",
     "NamesDump.txt",
     "ObjectsDump.txt",
+    "loot-item-evidence.json",
     "sdk-index.json",
 ];
 const SDK_MANAGED: &[&str] = &[
@@ -17,6 +18,7 @@ const SDK_MANAGED: &[&str] = &[
     "canonical-name-overlay.json",
     "NamesDump.txt",
     "ObjectsDump.txt",
+    "loot-item-evidence.json",
     "sdk-index.json",
     "TslGame_dump.exe",
     "offsets.rs",
@@ -251,6 +253,7 @@ mod tests {
             "canonical-name-overlay.json",
             "NamesDump.txt",
             "ObjectsDump.txt",
+            "loot-item-evidence.json",
             "sdk-index.json",
             "offsets.rs",
             "offsets-provenance.json",

@@ -2048,6 +2048,23 @@ impl TuiState {
                         .collect::<Vec<_>>()
                         .join(" -> ")
                 ),
+                ReflectionSelector::TArrayMember { path, member } => format!(
+                    "{} + deterministic TArray::{member:?}: {}",
+                    if self
+                        .index
+                        .authority_model
+                        .reviewed_build_binding()
+                        .is_some()
+                    {
+                        "Reviewed build-pinned SDK authority"
+                    } else {
+                        "GObjects reflection"
+                    },
+                    path.iter()
+                        .map(|step| format!("{}::{}::{}", step.package, step.owner, step.property))
+                        .collect::<Vec<_>>()
+                        .join(" -> ")
+                ),
                 ReflectionSelector::SemanticAlias { selector } => format!(
                     "GObjects reflection: semantic {}::{} via {:?}",
                     selector.owner.package, selector.owner.owner, selector.runtime_validator
@@ -6005,7 +6022,7 @@ mod tests {
         index.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        index.provenance.build.game_version = "build-pinned-6A705790".into();
+        index.provenance.build.game_version = "build-pinned-6A79AC3D".into();
         index.provenance.build.module.timestamp = binding.module.timestamp;
         index.provenance.build.module.image_size = binding.module.image_size;
         index.bootstrap_discoveries.clear();

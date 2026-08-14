@@ -1100,6 +1100,26 @@ missing-authority, missing-refresh-identity, unknown-authority,
 stale-definition, and old-build documents cannot be promoted or relabeled;
 they require recapture or regeneration.
 
+### Loot Item Evidence Artifact
+
+`loot-item-evidence.json` is a deterministic, schema-versioned companion to an
+SDK capture. It is bound to the same build identity and records each retained
+item-table row by stable row name and item ID, together with its source table,
+row-struct identity, display and detailed text candidates, item-class
+candidates, and equipment-level candidates. Candidate-valued fields use the
+closed states `unavailable`, `exact`, and `ambiguous`; ambiguity is preserved
+and never resolved by ordering, familiarity, or historical similarity.
+
+The artifact also records the reflection-derived row-member coordinates and
+the native container layout needed to reproduce the walk. It never persists
+process addresses or numeric GName IDs. It is review evidence for maintaining
+a customizable external item catalog, not an Offset Catalog and not authority
+to silently certify a semantic identity. Every SDK-producing route stages and
+promotes it with the managed SDK artifact set, so a failed capture cannot leave
+it out of sync with `sdk-index.json`, `NamesDump.txt`, or `ObjectsDump.txt`.
+
+_Avoid_: inferred loot label, name-only certification, best-effort item map.
+
 ### Runtime Refresh ID
 
 The identity of one complete Runtime Catalog Refresh epoch under a root SDK

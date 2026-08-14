@@ -73,6 +73,7 @@ After pressing `X`, the output directory contains:
 
 - `DUMP/`, `NamesDump.txt`, and `ObjectsDump.txt`
 - `sdk-index.json`
+- `loot-item-evidence.json` (deterministic, build-bound item-table names/classes/levels)
 - `selected-offsets.rs`
 - `selected-offsets-provenance.json`
 - `selected-offsets-discovery-report.json`
@@ -116,9 +117,9 @@ are replaced.
 ## Dump the build-pinned SDK
 
 This route produces the raw and canonical C++ SDKs, Canonical Name Overlay,
-schema-19 pinned SDK index, and text dumps without semantic discovery or runtime
-offset generation. It fails unless the complete target identity matches the
-reviewed build pinned in the source.
+schema-19 pinned SDK index, deterministic `loot-item-evidence.json`, and text
+dumps without semantic discovery or runtime offset generation. It fails unless
+the complete target identity matches the reviewed build pinned in the source.
 
 ```powershell
 $output = ".\output-pinned-$(Get-Date -Format 'yyyyMMdd-HHmmss')"

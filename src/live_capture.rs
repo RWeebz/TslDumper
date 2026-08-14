@@ -31,6 +31,7 @@ use anyhow::Context;
 #[derive(Debug)]
 pub struct LiveCaptureResult {
     pub capture: CaptureResult,
+    pub loot_item_evidence: crate::loot_item_evidence::LootItemEvidenceArtifact,
     pub summary: TraversalSummary,
     pub runtime_handoff: RuntimeHandoff,
 }
@@ -237,6 +238,14 @@ where
             &completed.gobjects_recipe,
             &completed.names,
         );
+        let loot_item_evidence = crate::loot_item_evidence::capture_for_publication(
+            self.memory,
+            &completed.names,
+            &completed.objects,
+            &completed.layout,
+            &capture.snapshot,
+        )
+        .context("capture detached loot item row evidence from retained DataTables")?;
         let runtime_handoff = RuntimeHandoff {
             provenance: completed.provenance,
             decrypt_recipe: completed.decrypt_recipe,
@@ -248,6 +257,7 @@ where
         };
         Ok(LiveCaptureResult {
             capture,
+            loot_item_evidence,
             summary,
             runtime_handoff,
         })
@@ -3408,6 +3418,7 @@ mod tests {
                 ),
             )
             .unwrap();
+        result.loot_item_evidence.write_to_directory(stage).unwrap();
         crate::managed_publication::promote_sdk(stage, &destination, false).unwrap();
         let detached_index = destination.join("sdk-index.json");
         let detached_json = std::fs::read_to_string(&detached_index).unwrap();

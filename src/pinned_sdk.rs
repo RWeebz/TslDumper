@@ -18,15 +18,15 @@ use anyhow::Context;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const CURRENT_TIMESTAMP: u32 = 0x6A70_5790;
-const CURRENT_IMAGE_SIZE: u32 = 0x19C6_6000;
+const CURRENT_TIMESTAMP: u32 = 0x6A79_AC3D;
+const CURRENT_IMAGE_SIZE: u32 = 0x1A3C_B000;
 const CURRENT_CODE_SECTION_RVA: u32 = 0x1000;
-const CURRENT_CODE_SECTION_SIZE: u32 = 0x0F21_F000;
-const CURRENT_DEFINITION_ID: &str = "tslgame-build-pinned-6a705790";
+const CURRENT_CODE_SECTION_SIZE: u32 = 0x0F79_8000;
+const CURRENT_DEFINITION_ID: &str = "tslgame-build-pinned-6a79ac3d";
 const CURRENT_DEFINITION_VERSION: u32 = 1;
 const CURRENT_CODE_SHA256: [u8; 32] = [
-    0xDB, 0x85, 0xF5, 0xF7, 0x04, 0xA3, 0x58, 0x1D, 0x01, 0xFF, 0xA7, 0x50, 0xE8, 0xD0, 0x6A, 0x35,
-    0x0B, 0x6F, 0xDC, 0x9E, 0xBF, 0xF4, 0xF6, 0xB6, 0x03, 0xFB, 0x98, 0x89, 0xF5, 0x42, 0x1C, 0x91,
+    0x63, 0x59, 0x2E, 0x25, 0xBD, 0x07, 0x4F, 0x06, 0xB7, 0x54, 0x83, 0x1B, 0xDC, 0xDE, 0x7E, 0x40,
+    0xD0, 0xED, 0x04, 0x24, 0x9E, 0x3E, 0x6C, 0x72, 0x87, 0x3E, 0x24, 0xE9, 0x68, 0x33, 0x62, 0x8B,
 ];
 
 // Reviewed against docs/research/tslgame-production-aob-research.md for the
@@ -35,7 +35,7 @@ const CURRENT_CODE_SHA256: [u8; 32] = [
 const XE_DECRYPT_AOB: &str =
     "48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0 E9 ?? ?? ?? ??";
 const GNAMES_AOB: &str = "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??";
-const GOBJECTS_AOB: &str = "4D 8B B6 B8 01 00 00 4D 85 F6 74 ?? 41 8B 46 20 8B F0 81 F6 ?? ?? ?? ?? C1 E0 ?? D1 CE 25 ?? ?? ?? ?? 33 F0 81 F6 ?? ?? ?? ?? 3B 35 ?? ?? ?? ?? 7D ?? 48 39 1D ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 75 ??";
+const GOBJECTS_AOB: &str = "3B 35 ?? ?? ?? ?? 7D ?? 48 39 1D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 89 44 24 ?? 75 ?? 48 8B D0 B9 AA C2 3E 48 48 8B 05 ?? ?? ?? ?? FF D0 48 8B D0 EB ?? 05 ?? ?? ?? ?? C1 C8 10 2D ?? ?? ?? ?? C1 C8 10 35 ?? ?? ?? ?? 89 44 24 ?? 8B 44 24 ?? 05 ?? ?? ?? ?? C1 C8 08 2D ?? ?? ?? ?? C1 C8 08 35 ?? ?? ?? ?? 89 44 24 ?? 48 8B 54 24 ?? 48 63 C6 48 8D 0C 40 48 8D 04 CA EB 03 48 8B C3 F7 40 08 00 00 00 20";
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CapturedModuleDescription<'a> {
     pub module: &'a CapturedModule,
@@ -112,7 +112,7 @@ struct GNamesAccessorLocator {
 
 impl GNamesAccessorLocator {
     fn resolve(&self, module: &CapturedModule) -> anyhow::Result<u32> {
-        let recipes = crate::pattern_catalog::decode_gnames_helper_root_recipe_candidates(
+        let recipes = crate::pattern_catalog::decode_gnames_inline_root_recipe_candidates(
             module,
             self.name,
             self.pattern,
@@ -276,47 +276,51 @@ impl CurrentBuildDefinition {
             xe_decrypt: XeDecryptLocator {
                 name: "XeDecrypt",
                 pattern: XE_DECRYPT_AOB,
-                max_matches: 16,
+                max_matches: 32,
             },
             gnames: GNamesAccessorLocator {
                 name: "GNames",
                 pattern: GNAMES_AOB,
                 max_matches: 8,
-                expected_storage_rva: 0x1202_A4D0,
+                expected_storage_rva: 0x1276_29B0,
                 expected_steps: [
-                    (0x483E_C4DF, true),
-                    (0x483E_C4F6, true),
-                    (0x483E_C711, false),
+                    (0x483E_C214, true),
+                    (0x483E_C22F, true),
+                    (0x483E_C246, false),
                 ],
             },
             gobjects: RootLocator {
                 name: "GObjects",
                 pattern: GOBJECTS_AOB,
-                max_matches: 1,
-                instruction_offset: 0x39,
+                max_matches: 512,
+                instruction_offset: 0x0F,
                 displacement_offset: 3,
                 instruction_end_offset: 7,
-                // The preceding `cmp ebx,[rip+disp32]` bounds the decoded
-                // internal index with the count stored at array storage + 0x10.
+                // The leading `cmp esi,[rip+disp32]` bounds the decoded
+                // internal index with the count stored at array storage - 0x10.
                 companion: Some(CompanionConstraint {
-                    instruction_offset: 0x2A,
+                    instruction_offset: 0,
                     displacement_offset: 2,
                     instruction_end_offset: 6,
-                    expected_target_delta: 0x10,
+                    expected_target_delta: -0x10,
                 }),
             },
             // Reviewed current-build UProperty::SetupOffset linker site. It is
             // authorized only by the complete module identity above and is not
             // a fourth bootstrap locator.
-            reflection_setup_site_rva: 0x0064_F2C0,
+            reflection_setup_site_rva: 0x0053_5BF0,
             property_offset_shape: PropertyOffsetProgramShape {
-                selector_offset: 0x50,
+                selector_offset: 0x48,
                 selector_modulus: 50,
-                storage_offsets: [0x66, 0x64, 0x6C, 0x65],
-                array_dim_offset: 0x38,
-                element_size_offset: 0x60,
+                storage_offsets: [0x50, 0x78, 0x60, 0x30],
+                // The helper's multiplication tail is commutative. These are
+                // the direct instruction roles; retained property semantics
+                // orient the reviewed layout as ArrayDim +0x8C and
+                // ElementSize +0x88 below.
+                array_dim_offset: 0x88,
+                element_size_offset: 0x8C,
             },
-            uobject_flags_offset: 0x08,
+            uobject_flags_offset: 0x24,
             item_layout: GObjectsItemLayout::raw(0x18, 0),
             layout: reviewed_layout(),
         }
@@ -370,7 +374,13 @@ impl CurrentBuildDefinition {
         );
         if programs.len() != 1 || programs[0].shape() != self.property_offset_shape {
             anyhow::bail!(
-                "pinned V3 SetupOffset decoder did not produce one reviewed 50-case address-selected program"
+                "pinned V3 SetupOffset decoder did not produce one reviewed 50-case address-selected program: decoded {} shape(s) {:?}, expected {:?}",
+                programs.len(),
+                programs
+                    .iter()
+                    .map(|program| program.shape())
+                    .collect::<Vec<_>>(),
+                self.property_offset_shape,
             );
         }
 
@@ -385,14 +395,14 @@ impl CurrentBuildDefinition {
                 // Runtime-decrypted routines live outside the image and their
                 // addresses vary per invocation. Probe a bounded prefix; the
                 // execution copy is instruction-trimmed through its first RET.
-                executable_extent: 0x29,
+                executable_extent: 0x28,
             },
             gnames: DiscoveredGNames {
                 storage_rva: gnames_rva,
-                chunk_size: 0x3E74,
-                chunks_offset: 0,
+                chunk_size: 0x4040,
+                chunks_offset: 0x10,
                 element_count_offset: 0x08,
-                chunk_count_offset: 0x10,
+                chunk_count_offset: 0,
                 count_width: 8,
                 counts_encrypted: true,
                 chunks_xe_key: None,
@@ -401,24 +411,24 @@ impl CurrentBuildDefinition {
                 entry_header_xe_key: None,
                 root_pointer_dereferences: 0,
                 root_xe_steps: vec![
-                    xe_step(0x483E_C4DF, true),
-                    xe_step(0x483E_C4F6, true),
-                    xe_step(0x483E_C711, false),
+                    xe_step(0x483E_C214, true),
+                    xe_step(0x483E_C22F, true),
+                    xe_step(0x483E_C246, false),
                 ],
-                inner_storage_rva: Some(0x1202_A4B0),
+                inner_storage_rva: Some(0x1276_2990),
                 inner_resume_operation: Some(4),
                 root_steps: Vec::new(),
                 entry_xe_keys: Vec::new(),
             },
             gobjects: DiscoveredGObjects {
                 array_storage_rva: gobjects_rva,
-                count_delta: 0x10,
+                count_delta: -0x10,
                 array_pointer: crate::engine::PointerDecoding::Xe {
                     key: Some(1),
                     secondary: false,
                 },
-                pattern_raw_site_count: 1,
-                pattern_decoded_candidate_count: 1,
+                pattern_raw_site_count: 366,
+                pattern_decoded_candidate_count: 366,
             },
             item_layout: self.item_layout,
             layout: self.layout.clone(),
@@ -447,7 +457,7 @@ pub(crate) fn validate_index_authority_binding(
             "reviewed_build_pinned SDK index provenance does not match its reviewed module identity; recapture the complete pinned managed artifact set"
         );
     }
-    if provenance.build.game_version != "build-pinned-6A705790" {
+    if provenance.build.game_version != "build-pinned-6A79AC3D" {
         anyhow::bail!(
             "reviewed_build_pinned SDK index game version `{}` does not match reviewed definition {}; recapture the complete pinned managed artifact set",
             provenance.build.game_version,
@@ -478,81 +488,81 @@ fn reviewed_layout() -> Ue4Layout {
         gnames_chunks: 0,
         uobject_size: 0x30,
         uobject_internal_index: 0x20,
-        uobject_class: 0x28,
+        uobject_class: 0x18,
         uobject_name_number: 0x10,
-        uobject_name_index: 0x0C,
-        uobject_outer: 0x18,
+        uobject_name_index: 0x14,
+        uobject_outer: 0x08,
         uobject_decrypt: UObjectTransforms {
             internal_index: Some(BitMix32 {
-                xor_key: 0xAE21_B3BC,
-                rotate_right: 1,
-                shift_left: 15,
-                left_mask: 0xFFFF_0000,
-                shift_right: 0,
-                right_mask: 0,
-                final_xor: 0xB9B1_C6CF,
-            }),
-            class: Some(BitMix64 {
-                xor_key: 0x82C4_A971_C370_8F68,
-                rotate_right: 63,
-                shift_left: 33,
-                left_mask: u64::MAX,
-                shift_right: 31,
-                right_mask: 0x0000_0001_0000_0000,
-                final_xor: 0x9FFF_DF13_55D8_8A79,
-            }),
-            class_low: None,
-            class_high: None,
-            name: None,
-            name_low: Some(BitMix32 {
-                xor_key: 0xBBEE_ADB7,
+                xor_key: 0xFA25_85EB,
                 rotate_right: 25,
                 shift_left: 23,
                 left_mask: u32::MAX,
                 shift_right: 9,
                 right_mask: 0x007F_0000,
-                final_xor: 0x1EFE_8AB3,
+                final_xor: 0x647F_D53F,
+            }),
+            class: Some(BitMix64 {
+                xor_key: 0x5C4B_C178_995A_15F1,
+                rotate_right: 39,
+                shift_left: 57,
+                left_mask: u64::MAX,
+                shift_right: 7,
+                right_mask: 0x01FF_FFFF_0000_0000,
+                final_xor: 0x8699_AB2C_98A6_0491,
+            }),
+            class_low: None,
+            class_high: None,
+            name: None,
+            name_low: Some(BitMix32 {
+                xor_key: 0x68DE_B8FE,
+                rotate_right: 28,
+                shift_left: 20,
+                left_mask: u32::MAX,
+                shift_right: 12,
+                right_mask: 0x000F_0000,
+                final_xor: 0x65D1_5EBB,
             }),
             name_high: Some(BitMix32 {
-                xor_key: 0x5787_E63E,
-                rotate_right: 7,
-                shift_left: 9,
-                left_mask: 0xFFFF_0000,
-                shift_right: 0,
-                right_mask: 0,
-                final_xor: 0x9D1D_3327,
+                xor_key: 0x153C_DB43,
+                rotate_right: 31,
+                shift_left: 17,
+                left_mask: u32::MAX,
+                shift_right: 15,
+                right_mask: 0x0001_0000,
+                final_xor: 0x7F64_D3DE,
             }),
             name_index_high: false,
             name_secondary_index: false,
             outer: Some(BitMix64 {
-                xor_key: 0x1694_5895_4BEE_ADB4,
-                rotate_right: 21,
-                shift_left: 11,
+                xor_key: 0x36DC_742F_DB8D_8581,
+                rotate_right: 13,
+                shift_left: 19,
                 left_mask: 0xFFFF_FFFF_0000_0000,
                 shift_right: 0,
                 right_mask: 0,
-                final_xor: 0xDAA3_85CC_444D_8AA6,
+                final_xor: 0x79CD_6E99_67F6_76A3,
             }),
         },
-        ufield_next: 0x30,
-        ustruct_children: 0xB0,
-        ustruct_child_properties: 0xB0,
-        ustruct_properties_size: 0xC0,
-        ustruct_min_alignment: 0x98,
-        ustruct_super: 0x38,
-        uproperty_array_dim: 0x38,
-        uproperty_element_size: 0x60,
-        uproperty_flags: 0x70,
-        uproperty_offset: 0x66,
+        ufield_next: 0x28,
+        ustruct_children: 0xD0,
+        ustruct_child_properties: 0xD0,
+        ustruct_properties_size: 0x68,
+        ustruct_min_alignment: 0x48,
+        ustruct_super: 0xD8,
+        uproperty_array_dim: 0x8C,
+        uproperty_element_size: 0x88,
+        uproperty_flags: 0x68,
+        uproperty_offset: 0x50,
         uproperty_offset_encoding: PropertyOffsetEncoding::AddressSelectedCodeV1,
-        uproperty_type_data: 0x88,
-        uproperty_type_data_2: 0x90,
-        bool_byte_offset: 0x89,
-        bool_byte_mask: 0x8A,
-        bool_field_mask: 0x8B,
-        uenum_names: 0x48,
-        uenum_name_index: 0,
-        ufunction_flags: 0xE8,
+        uproperty_type_data: 0x90,
+        uproperty_type_data_2: 0x98,
+        bool_byte_offset: 0x91,
+        bool_byte_mask: 0x92,
+        bool_field_mask: 0x93,
+        uenum_names: 0x40,
+        uenum_name_index: 4,
+        ufunction_flags: 0x134,
     }
 }
 
@@ -573,6 +583,7 @@ pub(crate) struct PinnedCaptureSummary {
 #[derive(Debug)]
 pub(crate) struct PinnedCaptureResult {
     pub capture: CaptureResult,
+    pub loot_item_evidence: crate::loot_item_evidence::LootItemEvidenceArtifact,
     pub summary: PinnedCaptureSummary,
 }
 
@@ -702,7 +713,7 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
 
     let provenance = SdkProvenance {
         build: BuildIdentity {
-            game_version: "build-pinned-6A705790".into(),
+            game_version: "build-pinned-6A79AC3D".into(),
             module: module_identity,
         },
         capture_id: pinned_capture_id(),
@@ -729,6 +740,14 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
     {
         anyhow::bail!("pinned SDK capture unexpectedly claimed semantic discovery provenance");
     }
+    let loot_item_evidence = crate::loot_item_evidence::capture_for_publication(
+        memory,
+        &names,
+        &object_snapshot,
+        &bound.layout,
+        &capture.snapshot,
+    )
+    .context("capture detached loot item row evidence from retained DataTables")?;
 
     Ok(PinnedCaptureResult {
         summary: PinnedCaptureSummary {
@@ -744,6 +763,7 @@ fn capture_bound<M: MemoryReader, D: PointerDecrypt>(
             reflection_omissions: capture.diagnostics.len(),
         },
         capture,
+        loot_item_evidence,
     })
 }
 
@@ -1193,6 +1213,7 @@ fn publish_with_catalog_path(
             Some(&result.capture.registries),
             &canonical_catalog,
         )?;
+        result.loot_item_evidence.write_to_directory(stage)?;
         if let Some(image) = pe_image {
             std::fs::write(stage.join("TslGame_dump.exe"), image)
                 .context("stage the optional pinned PE dump")?;
@@ -1250,6 +1271,13 @@ fn validate_staged_artifacts(
         &staged_snapshot,
     )
     .context("validate the staged Canonical Name Overlay binding")?;
+    let staged_loot = crate::loot_item_evidence::LootItemEvidenceArtifact::load(
+        &stage.join(crate::loot_item_evidence::LOOT_ITEM_EVIDENCE_FILE),
+    )
+    .context("validate the staged loot item evidence artifact")?;
+    if staged_loot.build != expected_snapshot.provenance.build {
+        anyhow::bail!("staged loot item evidence build does not match the retained SDK Snapshot");
+    }
     Ok(())
 }
 
@@ -1448,51 +1476,44 @@ mod tests {
             sections: vec![
                 ExecutableSection {
                     name: ".text.reflection".into(),
-                    rva: 0x0064_F2C0,
+                    rva: 0x0053_5BF0,
                     bytes: parse_hex(include_str!(
-                        "../tests/fixtures/reflection_layout/current_build_20260805_linker.hex"
+                        "../tests/fixtures/reflection_layout/current_build_20260812_linker.hex"
                     )),
                 },
                 ExecutableSection {
                     name: ".text.setup-offset".into(),
-                    rva: 0x00A9_766C,
+                    rva: 0x0085_D578,
                     bytes: parse_hex(include_str!(
-                        "../tests/fixtures/reflection_layout/current_build_20260805_setup_offset.hex"
+                        "../tests/fixtures/reflection_layout/current_build_20260812_setup_offset.hex"
                     )),
                 },
                 ExecutableSection {
                     name: ".text.xe-direct".into(),
-                    rva: 0x0C6B_318D,
+                    rva: 0x0CE4_7B11,
                     bytes: parse_hex(include_str!(
-                        "../tests/fixtures/pinned_sdk/current_20260805_xe_direct.hex"
+                        "../tests/fixtures/pinned_sdk/current_20260812_xe_direct.hex"
                     )),
                 },
                 ExecutableSection {
                     name: ".text.gobjects".into(),
-                    rva: 0x002A_65D3,
+                    rva: 0x002B_122E,
                     bytes: parse_hex(include_str!(
-                        "../tests/fixtures/pinned_sdk/current_20260805_gobjects.hex"
+                        "../tests/fixtures/pinned_sdk/current_20260812_gobjects.hex"
                     )),
                 },
                 ExecutableSection {
                     name: ".text.gnames-consumer".into(),
-                    rva: 0x02AD_FF20,
+                    rva: 0x002F_869F,
                     bytes: parse_hex(include_str!(
-                        "../tests/fixtures/pinned_sdk/current_20260805_gnames_consumer.hex"
+                        "../tests/fixtures/pinned_sdk/current_20260812_gnames_consumer.hex"
                     )),
                 },
                 ExecutableSection {
                     name: ".text.gnames-accessor".into(),
-                    rva: 0x0105_8B90,
+                    rva: 0x027F_06F0,
                     bytes: parse_hex(include_str!(
-                        "../tests/fixtures/pinned_sdk/current_20260805_gnames_accessor.hex"
-                    )),
-                },
-                ExecutableSection {
-                    name: ".text.gnames-helper".into(),
-                    rva: 0x02AE_F3C0,
-                    bytes: parse_hex(include_str!(
-                        "../tests/fixtures/pinned_sdk/current_20260805_gnames_helper.hex"
+                        "../tests/fixtures/pinned_sdk/current_20260812_gnames_accessor.hex"
                     )),
                 },
             ],
@@ -1700,12 +1721,12 @@ mod tests {
             "Input",
             "Mode",
         ];
-        memory.write_u64(MODULE_BASE + 0x1202_A4D0, MODULE_BASE + 0x1202_A4C0);
-        memory.write_u64(MODULE_BASE + 0x1202_A4C0, MODULE_BASE + 0x1202_A4B0);
-        memory.write_u64(MODULE_BASE + 0x1202_A4B0, root);
-        memory.write_u64(root, chunks);
+        memory.write_u64(MODULE_BASE + 0x1276_29B0, MODULE_BASE + 0x1276_29A0);
+        memory.write_u64(MODULE_BASE + 0x1276_29A0, MODULE_BASE + 0x1276_2990);
+        memory.write_u64(MODULE_BASE + 0x1276_2990, root);
+        memory.write_u64(root, 1);
         memory.write_u64(root + 0x08, names.len() as u64);
-        memory.write_u64(root + 0x10, 1);
+        memory.write_u64(root + 0x10, chunks);
         memory.write_u64(chunks, chunk);
         for (index, name) in names.iter().enumerate() {
             let entry = 0x5100_0000 + index as u64 * 0x1000;
@@ -1727,13 +1748,13 @@ mod tests {
         let package = 0x6500_0000;
         let owner = 0x6100_0000;
         let struct_type = 0x6100_1000;
-        let property = 0x6200_0000;
-        let bool_property = 0x6200_1000;
-        let struct_property = 0x6200_2000;
-        let map_property = 0x6200_3000;
+        let property = 0x6200_2000;
+        let bool_property = 0x6200_C000;
+        let struct_property = 0x6202_1000;
+        let map_property = 0x620A_B000;
         let function = 0x6300_0000;
         let direct_function = 0x6300_2000;
-        let parameter = 0x6300_1000;
+        let parameter = 0x620C_2000;
         let enumeration = 0x6400_0000;
         let objects = [
             (class, class, 1, 0, 0),
@@ -1776,8 +1797,8 @@ mod tests {
             (enumeration, enum_class, 20, package, 0),
         ];
         let array = 0x5200_0000;
-        memory.write_u64(MODULE_BASE + 0x11D6_22E0, array);
-        memory.write_u32(MODULE_BASE + 0x11D6_22F0, objects.len() as u32);
+        memory.write_u64(MODULE_BASE + 0x1249_31F0, array);
+        memory.write_u32(MODULE_BASE + 0x1249_31E0, objects.len() as u32);
         for (index, (address, class_ptr, name, outer, next)) in objects.iter().enumerate() {
             memory.write_u64(array + index as u64 * 0x18, *address);
             write_current_object(
@@ -1806,7 +1827,7 @@ mod tests {
         memory.write_u64(function + layout.ustruct_children, parameter);
         let program = crate::reflection_layout::setup_offset_programs_from_site(
             &current_fixture_module(),
-            0x0064_F2C0,
+            0x0053_5BF0,
         )
         .into_iter()
         .next()
@@ -1917,11 +1938,11 @@ mod tests {
             })
             .expect_err("mismatch must fail before locators");
         let message = format!("{error:#}");
-        assert!(message.contains("0x6A705790"));
-        assert!(message.contains("0x19C66000"));
+        assert!(message.contains("0x6A79AC3D"));
+        assert!(message.contains("0x1A3CB000"));
         assert!(message.contains("0x00001000"));
-        assert!(message.contains("0x0F21F000"));
-        assert!(message.contains("DB85F5F7"));
+        assert!(message.contains("0x0F798000"));
+        assert!(message.contains("63592E25"));
         assert!(message.contains("0x00000001"));
         assert!(message.contains("0x00002000"));
         assert!(message.contains("0x00001234"));
@@ -2049,7 +2070,7 @@ mod tests {
             .gobjects
             .resolve(&module)
             .expect("current GObjects consumer must close array storage and adjacent count");
-        assert_eq!(target, 0x11D6_22E0);
+        assert_eq!(target, 0x1249_31F0);
     }
 
     #[test]
@@ -2059,7 +2080,7 @@ mod tests {
             .gnames
             .resolve(&module)
             .expect("current GNames consumer must close through its bounded accessor");
-        assert_eq!(target, 0x1202_A4D0);
+        assert_eq!(target, 0x1276_29B0);
     }
 
     #[test]
@@ -2337,7 +2358,7 @@ module_image_size = 2
         );
 
         let mut gobjects_count = current_frozen_memory();
-        gobjects_count.write_u32(0x1000_0000 + 0x11D6_22F0, 4_000_001);
+        gobjects_count.write_u32(0x1000_0000 + 0x1249_31E0, 4_000_001);
         let message = format!("{:#}", capture_fixture(&gobjects_count).unwrap_err());
         assert!(
             message.contains("GObjects count 4000001 is outside capture safety policy"),
@@ -2354,7 +2375,7 @@ module_image_size = 2
             .internal_index
             .expect("index transform");
         index.write_u32(
-            0x6200_0000 + reviewed_layout().uobject_internal_index,
+            0x6200_2000 + reviewed_layout().uobject_internal_index,
             invert_affine32(transform, 999),
         );
         assert!(
@@ -2397,7 +2418,7 @@ module_image_size = 2
         );
 
         let mut next_link = current_frozen_memory();
-        next_link.write_u64(0x6200_0000 + reviewed_layout().ufield_next, 0x6600_0000);
+        next_link.write_u64(0x6200_2000 + reviewed_layout().ufield_next, 0x6600_0000);
         assert!(format!("{:#}", capture_fixture(&next_link).unwrap_err()).contains("next-link"));
 
         let mut structure = current_frozen_memory();
@@ -2408,7 +2429,7 @@ module_image_size = 2
         let mut offset = current_frozen_memory();
         let program = crate::reflection_layout::setup_offset_programs_from_site(
             &current_fixture_module(),
-            0x0064_F2C0,
+            0x0053_5BF0,
         )
         .into_iter()
         .next()
@@ -2417,9 +2438,9 @@ module_image_size = 2
             .shape()
             .storage_offsets
             .iter()
-            .zip(encode_property_offset(&program, 0x6200_0000, 0x10_000))
+            .zip(encode_property_offset(&program, 0x6200_2000, 0x10_000))
         {
-            offset.write(0x6200_0000 + u64::from(*location), &[byte]);
+            offset.write(0x6200_2000 + u64::from(*location), &[byte]);
         }
         let message = format!("{:#}", capture_fixture(&offset).unwrap_err());
         assert!(message.contains("property offset sanity"), "{message}");
@@ -2429,17 +2450,17 @@ module_image_size = 2
     fn reviewed_layout_contains_the_current_uobject_and_v3_roles() {
         let layout = reviewed_layout();
         assert_eq!(layout.uobject_internal_index, 0x20);
-        assert_eq!(layout.uobject_class, 0x28);
-        assert_eq!(layout.uobject_outer, 0x18);
-        assert_eq!(layout.uobject_name_index, 0x0C);
+        assert_eq!(layout.uobject_class, 0x18);
+        assert_eq!(layout.uobject_outer, 0x08);
+        assert_eq!(layout.uobject_name_index, 0x14);
         assert_eq!(layout.uobject_name_number, 0x10);
-        assert_eq!(layout.ufield_next, 0x30);
-        assert_eq!(layout.ustruct_properties_size, 0xC0);
-        assert_eq!(layout.ustruct_children, 0xB0);
-        assert_eq!(layout.ustruct_child_properties, 0xB0);
-        assert_eq!(layout.uproperty_offset, 0x66);
-        assert_eq!(layout.uenum_name_index, 0);
-        assert_eq!(layout.ufunction_flags, 0xE8);
+        assert_eq!(layout.ufield_next, 0x28);
+        assert_eq!(layout.ustruct_properties_size, 0x68);
+        assert_eq!(layout.ustruct_children, 0xD0);
+        assert_eq!(layout.ustruct_child_properties, 0xD0);
+        assert_eq!(layout.uproperty_offset, 0x50);
+        assert_eq!(layout.uenum_name_index, 4);
+        assert_eq!(layout.ufunction_flags, 0x134);
         assert_eq!(
             layout.uproperty_offset_encoding,
             PropertyOffsetEncoding::AddressSelectedCodeV1

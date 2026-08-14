@@ -102,6 +102,9 @@ pub enum PatternDecoderKind {
     /// Follows the consumer into an accessor-owned stack initializer, then
     /// decodes the helper's bounded three-step root materialization recipe.
     GNamesUnrealNamesAccessorV2,
+    /// Follows the consumer directly into an accessor that owns the bounded
+    /// three-step root materialization recipe.
+    GNamesUnrealNamesAccessorV3,
     /// Decodes GObjects storage references.  Item/count recipes remain typed
     /// candidate facts validated before the complete walk.
     GObjectsStorageV1,
@@ -130,6 +133,7 @@ impl PatternDecoderKind {
                 | (Self::XeDecryptStorageV3, PatternTargetKind::XeDecrypt)
                 | (Self::GNamesUnrealNamesAccessorV1, PatternTargetKind::GNames)
                 | (Self::GNamesUnrealNamesAccessorV2, PatternTargetKind::GNames)
+                | (Self::GNamesUnrealNamesAccessorV3, PatternTargetKind::GNames)
                 | (Self::GObjectsStorageV1, PatternTargetKind::GObjects)
                 | (Self::UObjectLayoutV1, PatternTargetKind::UObjectLayout)
                 | (
@@ -484,6 +488,7 @@ fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
         "xe_decrypt_storage_v3" => Ok(PatternDecoderKind::XeDecryptStorageV3),
         "gnames_unreal_names_accessor_v1" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV1),
         "gnames_unreal_names_accessor_v2" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV2),
+        "gnames_unreal_names_accessor_v3" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV3),
         "g_objects_storage_v1" => Ok(PatternDecoderKind::GObjectsStorageV1),
         "u_object_layout_v1" => Ok(PatternDecoderKind::UObjectLayoutV1),
         "reflection_layout_v1" => Ok(PatternDecoderKind::ReflectionLayoutV1),
@@ -807,7 +812,10 @@ fn retained_rax_move(instruction: &Instruction) -> bool {
     instruction.mnemonic() == Mnemonic::Mov
         && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Register
-        && matches!(instruction.op0_register(), Register::RSI | Register::R12)
+        && matches!(
+            instruction.op0_register(),
+            Register::RSI | Register::R12 | Register::R13
+        )
         && instruction.op1_register() == Register::RAX
 }
 
@@ -1036,6 +1044,16 @@ fn decode_helper_gnames_root_recipes(
         else {
             continue;
         };
+        if instructions[storage_index + 1..first_call.saturating_sub(2)]
+            .iter()
+            .any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::RDX
+            })
+        {
+            continue;
+        }
         let Some((first_dereference, first_register)) =
             find_rax_dereference(&instructions, first_call + 1, 128)
         else {
@@ -1124,10 +1142,25 @@ fn decode_gnames_helper_root_recipes(
         .collect()
 }
 
+fn decode_gnames_inline_root_recipes(
+    module: &CapturedModule,
+    decoded: &DecodedCandidateCatalog,
+) -> Vec<DecodedGNamesRootRecipe> {
+    decoded
+        .raw_site_rvas
+        .iter()
+        .filter_map(|site| decode_gnames_consumer_accessor(module, *site))
+        .flat_map(|accessor| decode_helper_gnames_root_recipes(module, accessor))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Decode one canonical current helper-owned GNames root recipe. This is the
 /// identity-gated counterpart to the V2 Pattern Catalog decoder and preserves
 /// the same raw-site and exactly-one-recipe boundaries used by semantic
 /// discovery.
+#[cfg(test)]
 pub(crate) fn decode_gnames_helper_root_recipe_candidates(
     module: &CapturedModule,
     pattern_family_id: &str,
@@ -1143,6 +1176,27 @@ pub(crate) fn decode_gnames_helper_root_recipe_candidates(
         );
     }
     Ok(decode_gnames_helper_root_recipes(module, &decoded))
+}
+
+/// Decode current inline-accessor GNames root recipes for an exact
+/// identity-gated pinned definition. This preserves the V3 catalog decoder's
+/// raw-site bound while leaving exact recipe cardinality to the reviewed
+/// caller.
+pub(crate) fn decode_gnames_inline_root_recipe_candidates(
+    module: &CapturedModule,
+    pattern_family_id: &str,
+    pattern: &str,
+    max_matches: usize,
+) -> anyhow::Result<Vec<DecodedGNamesRootRecipe>> {
+    let decoded = crate::bootstrap::decode_pattern_candidates(module, pattern_family_id, pattern)
+        .with_context(|| format!("decode {pattern_family_id} GNames inline consumers"))?;
+    let raw_site_count = usize::try_from(decoded.raw_site_count).unwrap_or(usize::MAX);
+    if raw_site_count == 0 || raw_site_count > max_matches {
+        anyhow::bail!(
+            "{pattern_family_id} GNames inline locator failed: raw match count {raw_site_count} is outside 1..={max_matches}"
+        );
+    }
+    Ok(decode_gnames_inline_root_recipes(module, &decoded))
 }
 
 #[cfg(test)]
@@ -1294,6 +1348,11 @@ impl ValidatedPatternCatalog {
                     }
                     PatternDecoderKind::GNamesUnrealNamesAccessorV2 => {
                         let recipes = decode_gnames_helper_root_recipes(module, &decoded);
+                        let count = recipes.len().try_into().unwrap_or(u32::MAX);
+                        (Vec::new(), recipes, Some(count))
+                    }
+                    PatternDecoderKind::GNamesUnrealNamesAccessorV3 => {
+                        let recipes = decode_gnames_inline_root_recipes(module, &decoded);
                         let count = recipes.len().try_into().unwrap_or(u32::MAX);
                         (Vec::new(), recipes, Some(count))
                     }
@@ -1491,7 +1550,7 @@ mod tests {
 
     const CURRENT_XE_DIRECT_COLD_AOB: &str =
         "48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0 E9 ?? ?? ?? ??";
-    const CURRENT_GOBJECTS_CONSUMER_AOB: &str = "4D 8B B6 B8 01 00 00 4D 85 F6 74 ?? 41 8B 46 20 8B F0 81 F6 ?? ?? ?? ?? C1 E0 ?? D1 CE 25 ?? ?? ?? ?? 33 F0 81 F6 ?? ?? ?? ?? 3B 35 ?? ?? ?? ?? 7D ?? 48 39 1D ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 75 ??";
+    const CURRENT_GOBJECTS_CONSUMER_AOB: &str = "3B 35 ?? ?? ?? ?? 7D ?? 48 39 1D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 89 44 24 ?? 75 ?? 48 8B D0 B9 AA C2 3E 48 48 8B 05 ?? ?? ?? ?? FF D0 48 8B D0 EB ?? 05 ?? ?? ?? ?? C1 C8 10 2D ?? ?? ?? ?? C1 C8 10 35 ?? ?? ?? ?? 89 44 24 ?? 8B 44 24 ?? 05 ?? ?? ?? ?? C1 C8 08 2D ?? ?? ?? ?? C1 C8 08 35 ?? ?? ?? ?? 89 44 24 ?? 48 8B 54 24 ?? 48 63 C6 48 8D 0C 40 48 8D 04 CA EB 03 48 8B C3 F7 40 08 00 00 00 20";
     const VERIFIED_GNAMES_CONSUMER_AOB: &str = "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??";
 
     fn materialize_aob(source: &str) -> Vec<u8> {
@@ -1696,6 +1755,30 @@ patterns:
         bytes[helper..helper + code.len()].copy_from_slice(&code);
     }
 
+    fn write_inline_cached_gnames_root_accessor(
+        bytes: &mut [u8],
+        accessor: usize,
+        cache_storage_rva: u32,
+        root_storage_rva: u32,
+        routine_storage_rva: u32,
+    ) {
+        let mut code = vec![
+            0x48, 0x8B, 0x15, 0, 0, 0, 0, // mov rdx, [rip+cache]
+            0x48, 0x85, 0xD2, // test rdx, rdx
+            0x75, 0x07, // jne +7
+            0x48, 0x8B, 0x15, 0, 0, 0, 0, // mov rdx, [rip+root]
+        ];
+        write_rel32(&mut code, 3, cache_storage_rva - accessor as u32);
+        write_rel32(&mut code, 15, root_storage_rva - accessor as u32);
+        append_keyed_call(&mut code, accessor, 0x483E_C214, routine_storage_rva);
+        code.extend_from_slice(&[0x4C, 0x8B, 0x00, 0x49, 0x8B, 0xD0]);
+        append_keyed_call(&mut code, accessor, 0x483E_C22F, routine_storage_rva);
+        code.extend_from_slice(&[0x4C, 0x8B, 0x00, 0x49, 0x8B, 0xD0]);
+        append_keyed_call(&mut code, accessor, 0x483E_C246, routine_storage_rva);
+        code.push(0xC3);
+        bytes[accessor..accessor + code.len()].copy_from_slice(&code);
+    }
+
     #[test]
     fn current_gnames_helper_closes_one_three_step_root_recipe() {
         let repository = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
@@ -1711,7 +1794,7 @@ patterns:
         assert_eq!(entry.aob, VERIFIED_GNAMES_CONSUMER_AOB);
         assert_eq!(
             entry.decoder,
-            PatternDecoderKind::GNamesUnrealNamesAccessorV2
+            PatternDecoderKind::GNamesUnrealNamesAccessorV3
         );
 
         let catalog = PatternCatalog::parse_yaml(&format!(
@@ -1797,6 +1880,82 @@ patterns:
         );
     }
 
+    #[test]
+    fn inline_gnames_accessor_rejects_cache_alias_and_closes_the_root_recipe() {
+        let catalog = PatternCatalog::parse_yaml(&format!(
+            r#"
+schema_version: 1
+patterns:
+  - id: current-inline-gnames
+    target: g_names
+    aob: "{VERIFIED_GNAMES_CONSUMER_AOB}"
+    decoder: gnames_unreal_names_accessor_v3
+    max_matches: 8
+"#,
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let accessor = 0x100usize;
+        let cache_storage_rva = 0x1000u32;
+        let root_storage_rva = 0x1100u32;
+        let routine_storage_rva = 0x1200u32;
+        let mut bytes = vec![0x90; 0x1400];
+        write_gnames_consumer(&mut bytes, 0x00, accessor as u32, [0x48, 0x8B, 0xF0]);
+        write_gnames_consumer(&mut bytes, 0x40, accessor as u32, [0x4C, 0x8B, 0xE8]);
+        write_inline_cached_gnames_root_accessor(
+            &mut bytes,
+            accessor,
+            cache_storage_rva,
+            root_storage_rva,
+            routine_storage_rva,
+        );
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 1,
+                image_size: 0x2000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text".into(),
+                rva: 0,
+                bytes,
+            }],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+        assert_eq!(decoded.raw_site_count(PatternTargetKind::GNames), 2);
+        assert_eq!(
+            decoded.gnames_root_recipes(),
+            BTreeSet::from([DecodedGNamesRootRecipe {
+                storage_rva: root_storage_rva,
+                steps: vec![
+                    DecodedGNamesXeStep {
+                        key: 0x483E_C214,
+                        routine_storage_rva,
+                        dereference_after: true,
+                    },
+                    DecodedGNamesXeStep {
+                        key: 0x483E_C22F,
+                        routine_storage_rva,
+                        dereference_after: true,
+                    },
+                    DecodedGNamesXeStep {
+                        key: 0x483E_C246,
+                        routine_storage_rva,
+                        dereference_after: false,
+                    },
+                ],
+            }])
+        );
+        assert!(
+            !decoded
+                .gnames_root_recipes()
+                .iter()
+                .any(|recipe| recipe.storage_rva == cache_storage_rva)
+        );
+    }
+
     fn complete_catalog() -> String {
         r#"
 schema_version: 1
@@ -1859,7 +2018,7 @@ patterns:
         assert_eq!(entry.id, "tslgame-xedecrypt-direct-cold-consumers-v4");
         assert_eq!(entry.aob, CURRENT_XE_DIRECT_COLD_AOB);
         assert_eq!(entry.decoder, PatternDecoderKind::XeDecryptStorageV3);
-        assert_eq!(entry.max_matches, 16);
+        assert_eq!(entry.max_matches, 32);
 
         let site_rva = 0x1000u32;
         let storage_rva = 0x3000u32;
@@ -1912,7 +2071,7 @@ patterns:
                 &module,
                 "current-xedecrypt",
                 CURRENT_XE_DIRECT_COLD_AOB,
-                16,
+                32,
             )
             .unwrap(),
             DecodedXeDecryptStorageCandidate {
@@ -1941,7 +2100,7 @@ patterns:
             .iter()
             .find(|entry| entry.target == PatternTargetKind::GObjects)
             .expect("repository catalog has a GObjects locator");
-        assert_eq!(entry.id, "tslgame-gobjects-index-guard-and-storage-v3");
+        assert_eq!(entry.id, "tslgame-gobjects-index-guard-and-storage-v4");
         assert_eq!(entry.aob, CURRENT_GOBJECTS_CONSUMER_AOB);
         assert_eq!(entry.decoder, PatternDecoderKind::GObjectsStorageV1);
 
@@ -1949,11 +2108,13 @@ patterns:
         let count_rva = 0x3008u32;
         let flag_rva = 0x3200u32;
         let array_rva = 0x3000u32;
+        let routine_rva = 0x3400u32;
         let mut bytes = materialize_aob(&entry.aob);
         for (offset, instruction_end, target) in [
-            (0x2Cusize, 0x30u32, count_rva),
-            (0x35usize, 0x39u32, flag_rva),
-            (0x3Cusize, 0x40u32, array_rva),
+            (0x02usize, 0x06u32, count_rva),
+            (0x0Busize, 0x0Fu32, flag_rva),
+            (0x12usize, 0x16u32, array_rva),
+            (0x28usize, 0x2Cu32, routine_rva),
         ] {
             let displacement = i64::from(target) - i64::from(site_rva + instruction_end);
             bytes[offset..offset + 4].copy_from_slice(&(displacement as i32).to_le_bytes());
@@ -1975,8 +2136,301 @@ patterns:
         assert_eq!(decoded.raw_site_count(PatternTargetKind::GObjects), 1);
         assert_eq!(
             decoded.rip_relative_targets(PatternTargetKind::GObjects),
-            BTreeSet::from([array_rva, count_rva, flag_rva])
+            BTreeSet::from([array_rva, count_rva, flag_rva, routine_rva])
         );
+    }
+
+    #[test]
+    fn repository_gobjects_catalog_replays_the_current_ce_derived_consumer() {
+        let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A79_AC3D,
+                image_size: 0x1A3C_B000,
+            },
+            sections: vec![ExecutableSection {
+                name: ".text.gobjects".into(),
+                rva: 0x002B_122E,
+                bytes: parse_hex_fixture(include_str!(
+                    "../tests/fixtures/pinned_sdk/current_20260812_gobjects.hex"
+                )),
+            }],
+            writable_sections: vec![],
+        };
+
+        let pattern = crate::bootstrap::AobPattern::parse(CURRENT_GOBJECTS_CONSUMER_AOB).unwrap();
+        assert_eq!(module.sections[0].bytes.len(), 192);
+        assert!(pattern.matches_at(&module.sections[0].bytes, 0x24));
+        assert_eq!(pattern.matches(&module.sections[0]), vec![0x24]);
+        let decoded = catalog.decode_all(&module).unwrap();
+        let entry = decoded
+            .entries_for(PatternTargetKind::GObjects)
+            .next()
+            .expect("current catalog has the GObjects entry");
+
+        assert_eq!(
+            crate::bootstrap::pattern_match_rvas(&module, CURRENT_GOBJECTS_CONSUMER_AOB).unwrap(),
+            vec![0x002B_1252],
+            "the bounded process-memory fixture must preserve the exact current locator"
+        );
+        assert_eq!(entry.decoded.raw_site_count, 1);
+        assert_eq!(entry.decoded.raw_site_rvas, vec![0x002B_1252]);
+        assert_eq!(entry.decoded.decoded_candidate_count, 1);
+        assert_eq!(
+            decoded.rip_relative_targets(PatternTargetKind::GObjects),
+            BTreeSet::from([0x10B1_C300, 0x10B1_C328, 0x1249_31E0, 0x1249_31F0])
+        );
+    }
+
+    #[test]
+    fn repository_reflection_catalog_replays_current_v6_and_retains_historical_zero_matches() {
+        let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A79_AC3D,
+                image_size: 0x1A3C_B000,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".text.reflection-linker".into(),
+                    rva: 0x0053_5BF0,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/reflection_layout/current_build_20260812_linker.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.reflection-native-dispatch".into(),
+                    rva: 0x00DA_5877,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/reflection_layout/current_build_20260812_function_flags.hex"
+                    )),
+                },
+            ],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(
+            decoded.pattern_accounting(PatternTargetKind::ReflectionLayout),
+            BTreeMap::from([
+                (
+                    "tslgame-reflection-ufunction-native-dispatch-v3".into(),
+                    (0, 0)
+                ),
+                (
+                    "tslgame-reflection-ufunction-native-dispatch-v4".into(),
+                    (0, 0)
+                ),
+                (
+                    "tslgame-reflection-ufunction-native-dispatch-v5".into(),
+                    (0, 0)
+                ),
+                (
+                    "tslgame-reflection-ufunction-native-dispatch-v6".into(),
+                    (1, 1)
+                ),
+                ("tslgame-reflection-ustruct-linker-v3".into(), (0, 0)),
+                ("tslgame-reflection-ustruct-linker-v4".into(), (0, 0)),
+                ("tslgame-reflection-ustruct-linker-v5".into(), (0, 0)),
+                ("tslgame-reflection-ustruct-linker-v6".into(), (1, 1)),
+            ])
+        );
+    }
+
+    #[test]
+    fn repository_uobject_catalog_replays_current_ce_derived_instruction_windows() {
+        let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A79_AC3D,
+                image_size: 0x1A3C_B000,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".text.uobject-internal-index".into(),
+                    rva: 0x002B_122E,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_20260812_gobjects.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.uobject-protected-header".into(),
+                    rva: 0x0EBA_D015,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_uobject_protected_header_6A79AC3D.hex"
+                    )),
+                },
+            ],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(
+            decoded.pattern_accounting(PatternTargetKind::UObjectLayout),
+            BTreeMap::from([
+                ("tslgame-uobject-internal-index-consumer-v4".into(), (1, 1)),
+                (
+                    "tslgame-uobject-protected-header-consumer-v4".into(),
+                    (1, 1)
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn repository_gworld_catalog_replays_every_current_ce_derived_direct_store() {
+        let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let sections =
+            include_str!("../tests/fixtures/pinned_sdk/current_20260805_gworld_direct_stores.hex")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .enumerate()
+                .map(|(index, line)| {
+                    let (rva, bytes) = line
+                        .split_once(':')
+                        .expect("current GWorld fixture contains an RVA and bytes");
+                    ExecutableSection {
+                        name: format!(".text.gworld-direct-store-{index}"),
+                        rva: u32::from_str_radix(rva, 16).expect("fixture RVA"),
+                        bytes: parse_hex_fixture(bytes),
+                    }
+                })
+                .collect();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A70_5790,
+                image_size: 0x19C6_6000,
+            },
+            sections,
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(
+            decoded.pattern_accounting(PatternTargetKind::GWorld),
+            BTreeMap::from([("tslgame-gworld-direct-store-v1".into(), (16, 16))])
+        );
+        assert_eq!(
+            decoded
+                .rip_relative_targets(PatternTargetKind::GWorld)
+                .len(),
+            16
+        );
+    }
+
+    #[test]
+    fn repository_xedecrypt_catalog_canonicalizes_every_current_direct_cold_consumer() {
+        let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let mut sections =
+            include_str!("../tests/fixtures/pinned_sdk/current_20260805_xe_direct_consumers.hex")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .enumerate()
+                .map(|(index, line)| {
+                    let (rva, bytes) = line
+                        .split_once(':')
+                        .expect("current XeDecrypt fixture contains an RVA and bytes");
+                    ExecutableSection {
+                        name: format!(".text.xe-direct-cold-{index}"),
+                        rva: u32::from_str_radix(rva, 16).expect("fixture RVA"),
+                        bytes: parse_hex_fixture(bytes),
+                    }
+                })
+                .collect::<Vec<_>>();
+        sections.extend(
+            include_str!("../tests/fixtures/pinned_sdk/current_20260805_xe_direct_rejoins.hex")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .enumerate()
+                .map(|(index, line)| {
+                    let (rva, bytes) = line
+                        .split_once(':')
+                        .expect("current XeDecrypt rejoin fixture contains an RVA and bytes");
+                    ExecutableSection {
+                        name: format!(".text.xe-direct-rejoin-{index}"),
+                        rva: u32::from_str_radix(rva, 16).expect("fixture RVA"),
+                        bytes: parse_hex_fixture(bytes),
+                    }
+                }),
+        );
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A70_5790,
+                image_size: 0x19C6_6000,
+            },
+            sections,
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(
+            decoded.pattern_accounting(PatternTargetKind::XeDecrypt),
+            BTreeMap::from([("tslgame-xedecrypt-direct-cold-consumers-v4".into(), (14, 1))])
+        );
+        assert_eq!(
+            decoded.xe_decrypt_storage_candidates(),
+            BTreeSet::from([DecodedXeDecryptStorageCandidate {
+                routine_storage_rva: 0x1056_5A28,
+            }])
+        );
+    }
+
+    #[test]
+    fn repository_gnames_catalog_replays_the_current_inline_unreal_names_recipe() {
+        let catalog = PatternCatalog::parse_yaml(include_str!("../pattern-catalog.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let module = CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A79_AC3D,
+                image_size: 0x1A3C_B000,
+            },
+            sections: vec![
+                ExecutableSection {
+                    name: ".text.gnames-consumer".into(),
+                    rva: 0x002F_869F,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_20260812_gnames_consumer.hex"
+                    )),
+                },
+                ExecutableSection {
+                    name: ".text.gnames-accessor".into(),
+                    rva: 0x027F_06F0,
+                    bytes: parse_hex_fixture(include_str!(
+                        "../tests/fixtures/pinned_sdk/current_20260812_gnames_accessor.hex"
+                    )),
+                },
+            ],
+            writable_sections: vec![],
+        };
+
+        let decoded = catalog.decode_all(&module).unwrap();
+
+        assert_eq!(
+            decoded.pattern_accounting(PatternTargetKind::GNames),
+            BTreeMap::from([("tslgame-gnames-unreal-names-accessor-v2".into(), (1, 1))])
+        );
+        assert_eq!(decoded.gnames_root_recipes().len(), 1);
     }
 
     #[test]

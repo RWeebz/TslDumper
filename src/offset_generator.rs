@@ -73,6 +73,10 @@ pub struct SelectionManifest {
     pub profile: OutputProfile,
     #[serde(default)]
     pub runtime_targets: BTreeSet<crate::runtime_selection::RuntimeDiscoveryTargetId>,
+    /// Exact reflected aggregate identities retained for research and runtime
+    /// validation context.  These records never emit offset constants.
+    #[serde(default)]
+    pub aggregate_identities: Vec<ReflectedAggregateSelection>,
     pub compatibility: crate::runtime_selection::RuntimeCompatibilityOptions,
     #[serde(default)]
     pub reflection: Vec<ReflectionSelection>,
@@ -89,6 +93,7 @@ impl Default for SelectionManifest {
             runtime_targets: BTreeSet::new(),
             compatibility: crate::runtime_selection::RuntimeCompatibilityOptions::default(),
             reflection: Vec::new(),
+            aggregate_identities: Vec::new(),
             external_consumer_coverage: None,
             layout: SelectedOffsetLayout::default(),
         }
@@ -255,6 +260,28 @@ impl ExternalConsumerCoverageContract {
                     Authority::GObjectsReflection,
                 ),
                 canonical(
+                    "INVENTORY_FACADE",
+                    "INVENTORY_FACADE",
+                    Authority::GObjectsReflection,
+                ),
+                canonical("INVENTORY", "INVENTORY", Authority::GObjectsReflection),
+                canonical(
+                    "INVENTORY_ITEMS",
+                    "INVENTORY_ITEMS",
+                    Authority::GObjectsReflection,
+                ),
+                canonical("EQUIPMENT", "EQUIPMENT", Authority::GObjectsReflection),
+                canonical(
+                    "EQUIPMENT_ITEMS",
+                    "EQUIPMENT_ITEMS",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "ITEM_STACK_COUNT",
+                    "ITEM_STACK_COUNT",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
                     "ROOT_COMPONENT",
                     "ROOT_COMPONENT",
                     Authority::GObjectsReflection,
@@ -264,7 +291,11 @@ impl ExternalConsumerCoverageContract {
                     "SPECTATED_COUNT",
                     Authority::GObjectsReflection,
                 ),
-                canonical("TEAM_ID", "TEAM_ID", Authority::GObjectsReflection),
+                canonical(
+                    "LAST_TEAM_NUM",
+                    "LAST_TEAM_NUM",
+                    Authority::GObjectsReflection,
+                ),
                 canonical("GENDER", "GENDER", Authority::GObjectsReflection),
                 unresolved("BONE_ARRAY", RuntimeOffsetId::BoneArray),
                 canonical("MESH", "MESH", Authority::GObjectsReflection),
@@ -556,10 +587,21 @@ pub struct ReflectionSelection {
     pub selector: ReflectionSelector,
 }
 
+/// A stable owner/class constraint for native-field research.  Unlike
+/// [`ReflectionSelection`], this is deliberately non-emitting: aggregate
+/// identity alone establishes no numeric member offset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReflectedAggregateSelection {
+    pub name: String,
+    pub selector: AggregateIdentity,
+}
+
 impl ReflectionSelection {
     pub fn exact_path(&self) -> Option<&[SdkSelector]> {
         match &self.selector {
-            ReflectionSelector::ExactPath { path } => Some(path),
+            ReflectionSelector::ExactPath { path }
+            | ReflectionSelector::TArrayMember { path, .. } => Some(path),
             ReflectionSelector::SemanticAlias { .. } => None,
         }
     }
@@ -568,9 +610,40 @@ impl ReflectionSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReflectionSelector {
-    ExactPath { path: Vec<SdkSelector> },
-    SemanticAlias { selector: SemanticAliasSelector },
+    ExactPath {
+        path: Vec<SdkSelector>,
+    },
+    /// A deterministic projection into the stable in-memory `TArray` header
+    /// immediately following one exact reflected array declaration.  This is
+    /// intentionally not a traversable reflection path: only the terminal
+    /// array header's `Count` member is permitted.
+    TArrayMember {
+        path: Vec<SdkSelector>,
+        member: TArrayMember,
+    },
+    SemanticAlias {
+        selector: SemanticAliasSelector,
+    },
 }
+
+/// Fixed UE4 x64 `TArray` header members.  These are ABI members rather than
+/// reflected `UProperty` declarations, so their numeric locations never occur
+/// in a selection manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TArrayMember {
+    Count,
+}
+
+impl TArrayMember {
+    pub const fn member_offset(self) -> u32 {
+        match self {
+            Self::Count => 0x8,
+        }
+    }
+}
+
+const TARRAY_HEADER_SIZE: u32 = 0x10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -857,6 +930,24 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
         );
     }
     let mut names = BTreeMap::<String, String>::new();
+    let mut aggregate_names = BTreeSet::<&str>::new();
+    for (index, entry) in manifest.aggregate_identities.iter().enumerate() {
+        validate_alias(&entry.name)
+            .with_context(|| format!("invalid alias for aggregate identity entry {}", index + 1))?;
+        if !aggregate_names.insert(&entry.name) {
+            anyhow::bail!(
+                "duplicate aggregate identity alias '{}' at entry {}",
+                entry.name,
+                index + 1
+            );
+        }
+        if entry.selector.package.trim().is_empty() || entry.selector.owner.trim().is_empty() {
+            anyhow::bail!(
+                "aggregate identity '{}' must name a non-empty package and owner",
+                entry.name
+            );
+        }
+    }
     for (index, entry) in manifest.reflection.iter().enumerate() {
         validate_alias(&entry.name)
             .with_context(|| format!("invalid alias for reflection entry {}", index + 1))?;
@@ -909,6 +1000,15 @@ pub fn validate_manifest(manifest: &SelectionManifest) -> anyhow::Result<()> {
         }
         match &entry.selector {
             ReflectionSelector::ExactPath { path } => validate_exact_path(&entry.name, path)?,
+            ReflectionSelector::TArrayMember { path, .. } => {
+                if entry.bool_mask.is_some() {
+                    anyhow::bail!(
+                        "TArray member selector '{}' cannot publish a packed-bool mask",
+                        entry.name
+                    );
+                }
+                validate_exact_path(&entry.name, path)?;
+            }
             ReflectionSelector::SemanticAlias { selector } => {
                 validate_semantic_alias(&entry.name, selector)?
             }
@@ -1214,6 +1314,9 @@ pub fn classify_manifest(
 pub fn resolve_selection(index: &SdkSnapshot, entry: &ReflectionSelection) -> SelectionResolution {
     match &entry.selector {
         ReflectionSelector::ExactPath { path } => resolve_exact_path(index, path),
+        ReflectionSelector::TArrayMember { path, member } => {
+            resolve_tarray_member(index, path, *member)
+        }
         ReflectionSelector::SemanticAlias { .. } => SelectionResolution {
             status: SelectionStatus::Unsupported,
             current_offset: None,
@@ -1224,6 +1327,63 @@ pub fn resolve_selection(index: &SdkSnapshot, entry: &ReflectionSelection) -> Se
             ),
         },
     }
+}
+
+/// Confirm that a non-emitting aggregate selector still names one exact
+/// reflected aggregate in the captured SDK.  This establishes only a class or
+/// struct identity; it deliberately produces no member offset.
+pub fn validate_aggregate_identities(
+    index: &SdkSnapshot,
+    manifest: &SelectionManifest,
+) -> anyhow::Result<()> {
+    for entry in &manifest.aggregate_identities {
+        index.aggregate(&entry.selector).with_context(|| {
+            format!(
+                "aggregate identity '{}' no longer resolves to {} in the captured SDK",
+                entry.name, entry.selector
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn resolve_tarray_member(
+    index: &SdkSnapshot,
+    path: &[SdkSelector],
+    member: TArrayMember,
+) -> SelectionResolution {
+    let mut resolution = resolve_exact_path(index, path);
+    if !resolution.can_generate() {
+        return resolution;
+    }
+
+    let report = match crate::sdk_traversal::traverse_selector_path(
+        index,
+        &crate::canonical_names::CanonicalDisplayProjection::raw(),
+        path,
+    ) {
+        Ok(report) => report,
+        Err(diagnostic) => return invalid(&diagnostic.message),
+    };
+    let Some(terminal) = report.steps.last() else {
+        return invalid("TArray member selector has no terminal reflected declaration");
+    };
+    if terminal.boundary != BoundaryKind::Array
+        || !terminal.cpp_type.starts_with("TArray<")
+        || terminal.size != TARRAY_HEADER_SIZE
+    {
+        return invalid(
+            "TArray member selector terminal must be an exact 0x10-byte TArray reflected declaration",
+        );
+    }
+
+    let member_offset = member.member_offset();
+    let Some(total) = report.total_offset.checked_add(u64::from(member_offset)) else {
+        return invalid("TArray member offset composition overflowed u64");
+    };
+    resolution.current_offset = Some(total);
+    resolution.component_offsets.push(member_offset);
+    resolution
 }
 
 fn resolve_exact_path(index: &SdkSnapshot, path: &[SdkSelector]) -> SelectionResolution {
@@ -1306,6 +1466,7 @@ pub fn resolve_catalog(
 ) -> anyhow::Result<GeneratedOffsetCatalog> {
     index.verify()?;
     validate_manifest_for_generation(manifest)?;
+    validate_aggregate_identities(index, manifest)?;
     let requirements = ProfileRequirements::for_profile(manifest.profile);
     requirements.require_accepted(index)?;
 
@@ -2111,6 +2272,24 @@ mod tests {
         }
     }
 
+    fn tarray_property(name: &str, offset: u32) -> SdkProperty {
+        SdkProperty {
+            name: name.into(),
+            property_class: "ArrayProperty".into(),
+            cpp_type: "TArray<UObject*>".into(),
+            offset,
+            element_size: 16,
+            array_dim: 1,
+            size: TARRAY_HEADER_SIZE,
+            flags: 0,
+            bool_mask: None,
+            normalized_type: NormalizedType {
+                boundary: BoundaryKind::Array,
+                target: None,
+            },
+        }
+    }
+
     fn aggregate(
         package: &str,
         kind: AggregateKind,
@@ -2357,10 +2536,33 @@ mod tests {
     }
 
     #[test]
-    fn external_consumer_coverage_is_a_complete_typed_seventy_one_symbol_contract() {
+    fn external_consumer_coverage_publishes_exact_adaptive_inventory_names() {
         let contract = ExternalConsumerCoverageContract::external_address_table_v5();
-        assert_eq!(contract.entries.len(), 71);
+        assert_eq!(contract.entries.len(), 77);
         validate_external_consumer_coverage(&contract).unwrap();
+        for exact_name in [
+            "INVENTORY_FACADE",
+            "INVENTORY",
+            "INVENTORY_ITEMS",
+            "EQUIPMENT",
+            "EQUIPMENT_ITEMS",
+            "ITEM_STACK_COUNT",
+        ] {
+            assert!(
+                contract.entries.iter().any(|entry| {
+                    entry.external_name == exact_name
+                        && matches!(
+                            &entry.mapping,
+                            ExternalConsumerCoverageMapping::CanonicalItem {
+                                item,
+                                authority: ExternalConsumerAuthorityClass::GObjectsReflection,
+                                bool_mask: None,
+                            } if item == exact_name
+                        )
+                }),
+                "missing exact adaptive consumer publication {exact_name}"
+            );
+        }
         assert_eq!(
             contract
                 .entries
@@ -2562,6 +2764,101 @@ mod tests {
             Some(0x98)
         );
         assert!(resolve_catalog(&index, &manifest).is_ok());
+    }
+
+    #[test]
+    fn tarray_count_projection_tracks_the_exact_array_declaration_without_manifest_numbers() {
+        let mut index = fixture();
+        index
+            .packages
+            .entry("TslGame".into())
+            .or_default()
+            .classes
+            .push(aggregate(
+                "TslGame",
+                AggregateKind::Class,
+                "Inventory",
+                vec![tarray_property("Items", 0x618)],
+            ));
+        let entry = ReflectionSelection {
+            name: "INVENTORY_ITEM_COUNT".into(),
+            bool_mask: None,
+            selector: ReflectionSelector::TArrayMember {
+                path: vec![step("TslGame", AggregateKind::Class, "Inventory", "Items")],
+                member: TArrayMember::Count,
+            },
+        };
+        let resolution = resolve_selection(&index, &entry);
+        assert_eq!(resolution.status, SelectionStatus::New);
+        assert_eq!(resolution.current_offset, Some(0x620));
+        assert_eq!(resolution.component_offsets, vec![0x618, 0x8]);
+
+        index.packages.get_mut("TslGame").unwrap().classes[0].properties[0].offset = 0x700;
+        let relocated = resolve_selection(&index, &entry);
+        assert_eq!(relocated.current_offset, Some(0x708));
+
+        let mut wrong_kind = entry.clone();
+        wrong_kind.selector = ReflectionSelector::TArrayMember {
+            path: vec![step("Engine", AggregateKind::Class, "Actor", "Owner")],
+            member: TArrayMember::Count,
+        };
+        let rejected = resolve_selection(&index, &wrong_kind);
+        assert_eq!(rejected.status, SelectionStatus::Invalid);
+        assert!(rejected.reason.unwrap().contains("TArray"));
+
+        let mut invalid_mask = entry;
+        invalid_mask.bool_mask = Some("INVENTORY_ITEM_COUNT_MASK".into());
+        let manifest = SelectionManifest {
+            reflection: vec![invalid_mask],
+            ..SelectionManifest::default()
+        };
+        assert!(
+            validate_manifest(&manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot publish a packed-bool mask")
+        );
+    }
+
+    #[test]
+    fn aggregate_identity_selection_is_exact_and_non_emitting() {
+        let mut index = fixture();
+        index
+            .packages
+            .entry("TslGame".into())
+            .or_default()
+            .classes
+            .push(aggregate(
+                "TslGame",
+                AggregateKind::Class,
+                "TslMortarPawn",
+                Vec::new(),
+            ));
+        let manifest = SelectionManifest {
+            aggregate_identities: vec![ReflectedAggregateSelection {
+                name: "MORTAR_PAWN".into(),
+                selector: AggregateIdentity {
+                    package: "TslGame".into(),
+                    owner_kind: AggregateKind::Class,
+                    owner: "TslMortarPawn".into(),
+                },
+            }],
+            ..SelectionManifest::default()
+        };
+
+        validate_manifest(&manifest).unwrap();
+        validate_aggregate_identities(&index, &manifest).unwrap();
+        assert!(
+            !manifest
+                .planned_output_symbols()
+                .unwrap()
+                .contains("MORTAR_PAWN")
+        );
+
+        let mut missing = manifest.clone();
+        missing.aggregate_identities[0].selector.owner = "MissingMortarPawn".into();
+        let error = validate_aggregate_identities(&index, &missing).unwrap_err();
+        assert!(error.to_string().contains("MissingMortarPawn"));
     }
 
     #[test]
