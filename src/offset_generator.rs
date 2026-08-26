@@ -1860,6 +1860,10 @@ fn add_runtime_constant(
             "TRAJECTORY_GRAVITY_Z",
             GeneratedValue::U64(u64::from(*offset)),
         ),
+        (
+            RuntimeOffsetId::ProjectileExplodeState,
+            RuntimeDiscoveryValue::MemberOffset { offset },
+        ) => ("EXPLODE_STATE", GeneratedValue::U64(u64::from(*offset))),
         _ => anyhow::bail!(
             "runtime discovery {:?} contained an incompatible typed value",
             record.id

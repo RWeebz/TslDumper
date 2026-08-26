@@ -69,10 +69,13 @@ gate remains blocked.
    Ghidra import. Do not begin with a broad MCP search.
 
    ```text
-   cargo run -- pe-dump --memory-transport driver --driver 127.0.0.1:9095 --process TslGame.exe --output <build-output>/TslGame_dump.exe
+   cargo run -- pe-dump --memory-transport process --process TslGame.exe --output <build-output>/TslGame_dump.exe
    ```
 
-   Change the transport only when the user selected another supported route.
+   Process transport is the default and needs no kernel driver; it reads the
+   attached process directly and, when it can open the target, requires no
+   elevation. Switch to `--memory-transport driver --driver 127.0.0.1:9095`
+   only when process reads are blocked or a physical/bulk read is required.
 2. Choose unique output paths for the pinned baseline, semantic iterations, and
    final pinned acceptance. Never reuse one output directory across authority
    routes.

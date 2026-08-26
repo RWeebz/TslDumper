@@ -228,12 +228,15 @@ impl CaptureRequest {
                 .runtime_discovery
                 .includes(RuntimeDiscoveryTargetId::ComponentTransform),
             RuntimeOffsetId::ComponentVelocity => false,
+            // Code-anchored native detector (reflected TimeTillExplosion sibling
+            // proves the ATslProjectile owner); attempted eagerly and produces a
+            // typed omission when the projectile cluster is absent.
+            RuntimeOffsetId::ProjectileExplodeState => true,
             RuntimeOffsetId::BoneArray
             | RuntimeOffsetId::TrajectoryGravityZ
             | RuntimeOffsetId::WeaponPrivateField
             | RuntimeOffsetId::ActiveScopeSide
             | RuntimeOffsetId::TimeSeconds
-            | RuntimeOffsetId::ProjectileExplodeState
             | RuntimeOffsetId::MortarRotation
             | RuntimeOffsetId::MortarEntity => false,
         };

@@ -275,6 +275,38 @@ GWorld (AOB survives; live-validate), projectile_warning (re-derive),
 last_update_velocity (AOB survives; live-validate), then build-pinned re-pin,
 selectors/canonical, fixtures, tests, gates.
 
+## ProjectileExplodeState native detector (EXPLODE_STATE)
+
+`EXPLODE_STATE` (external consumer `external-loot-esp`) is an unreflected native
+byte on `ATslProjectile`: `+0x628` on 2608.1.1.67, verified live at **`+0x638`**
+on 2608.1.2.7 (uniform +0x10 body shift; the reflected sibling
+`TimeTillExplosion` moved `0x824 -> 0x834`). It was never emitted before — its
+live state is unobservable during a bounded capture (needs an actively-exploding
+projectile), and the `projectile_warning` worktree entry was scaffolding only.
+
+Implemented a proper Runtime Semantic Discovery detector,
+`runtime_offsets::discover_projectile_explode_state`, that is **code-anchored and
+reflection-validated**: it scans `.text` for `movss xmm, [proj + TimeTillExplosion]`
+reads whose displacement equals the exact SDK-reflected
+`TslProjectile::TimeTillExplosion` offset (proving the base is an exact
+`ATslProjectile`), then recovers the preceding `cmp byte [proj + X]` impact guard
+on the same base — `X` is ExplodeState. It requires exactly one distinct guard
+displacement across all anchored clusters, else a typed `Unsupported` omission.
+
+Wiring: `capture_profile::should_run(ProjectileExplodeState) -> true`;
+`LiveRuntimeCapture` runs it and pushes the record;
+`offset_generator` emits `EXPLODE_STATE` from a `MemberOffset` record (mirrors
+`LAST_UPDATE_VELOCITY`/`ComponentVelocity`). Validated by three fixture tests
+(code-anchored `0x638`; fail-closed with no reflected sibling; fail-closed with
+no code cluster). `cargo test --bins` 573 passed / 0 failed / 4 ignored; clippy
+and fmt clean.
+
+Not yet done: an end-to-end live capture to emit `EXPLODE_STATE` into
+`output/2608.1.2.7` (the game/CE were closed at implementation time; a fresh
+`run --semantic-discovery --generate` + `offset-generator` will emit it once the
+game is running again). The now-redundant `projectile_warning` Pattern Catalog
+scaffolding can be removed separately (it still satisfies catalog coverage).
+
 ## Snapshots
 
 - Before-edit surface snapshot: `target/version-refresh-2608.1.2.7-before.json`.

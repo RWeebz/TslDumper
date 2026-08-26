@@ -985,6 +985,24 @@ where
             }
         }
 
+        if self
+            .handoff
+            .request
+            .should_run(RuntimeOffsetId::ProjectileExplodeState)
+        {
+            if let Some(progress) = progress.as_mut() {
+                progress.running_discovery(
+                    RuntimeOffsetId::ProjectileExplodeState,
+                    "code-anchoring the unreflected ATslProjectile ExplodeState native offset",
+                )?;
+            }
+            let record = crate::runtime_offsets::discover_projectile_explode_state(
+                self.module,
+                &self.snapshot,
+            );
+            push_runtime_record(&mut self.snapshot, &mut progress, record)?;
+        }
+
         let deferred = self
             .handoff
             .request

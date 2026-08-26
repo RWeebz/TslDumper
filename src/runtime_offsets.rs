@@ -2808,6 +2808,291 @@ pub fn discover_component_velocity_from_transform(
     record
 }
 
+const MAX_PROJECTILE_STATE_WINDOW_BYTES: usize = 0x40;
+const MAX_PROJECTILE_STATE_OFFSET: u32 = 0x4000;
+
+/// Locate the exact SDK-reflected `TslProjectile::TimeTillExplosion` member so
+/// its offset can anchor the projectile owner in code.
+fn reflected_time_till_explosion(snapshot: &SdkSnapshot) -> Option<(SdkSelector, u32)> {
+    let mut fallback: Option<(SdkSelector, u32)> = None;
+    for aggregate in snapshot.aggregates() {
+        if let Some(property) = aggregate
+            .properties
+            .iter()
+            .find(|property| property.name == "TimeTillExplosion")
+        {
+            let selector = SdkSelector {
+                package: aggregate.package.clone(),
+                owner_kind: aggregate.kind,
+                owner: aggregate.name.clone(),
+                property: property.name.clone(),
+            };
+            if aggregate.name == "TslProjectile" {
+                return Some((selector, property.offset));
+            }
+            fallback.get_or_insert((selector, property.offset));
+        }
+    }
+    fallback
+}
+
+/// Scan `.text` for `movss xmm, [proj + time_till_explosion]` reads and, for
+/// each, recover the immediately preceding `cmp byte [proj + X]` impact guard on
+/// the same base register. `X` is the candidate ExplodeState offset. Returns the
+/// number of examined reflected-anchored code clusters and the distinct
+/// candidate offsets. Working from the reflected sibling keeps the owner exact
+/// and the recovered offset build-agnostic.
+fn scan_projectile_explode_state_offsets(
+    module: &crate::bootstrap::CapturedModule,
+    time_till_explosion: u32,
+) -> (u32, BTreeSet<u32>) {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+
+    let Some(section) = module
+        .sections
+        .iter()
+        .find(|section| section.name == ".text")
+    else {
+        return (0, BTreeSet::new());
+    };
+    let bytes = &section.bytes;
+    let displacement = time_till_explosion.to_le_bytes();
+    let mut examined = 0u32;
+    let mut offsets = BTreeSet::new();
+
+    // Locate `F3 [REX] 0F 10 <modrm> <disp32 == time_till_explosion>` movss reads.
+    let mut cursor = 0usize;
+    while cursor + 4 <= bytes.len() {
+        let Some(relative) = bytes[cursor..]
+            .windows(4)
+            .position(|window| window == displacement)
+        else {
+            break;
+        };
+        let displacement_at = cursor + relative;
+        cursor = displacement_at + 1;
+        // The `movss` opcode + modrm occupy 4 bytes (no REX) or 5 bytes (REX)
+        // before the disp32. Only `[base + disp32]` addressing (mod == 0b10,
+        // rm != rsp/rbp special forms) carries a plain base displacement here.
+        let movss_at = if displacement_at >= 4
+            && bytes[displacement_at - 4] == 0xF3
+            && bytes[displacement_at - 3] == 0x0F
+            && bytes[displacement_at - 2] == 0x10
+        {
+            displacement_at - 4
+        } else if displacement_at >= 5
+            && bytes[displacement_at - 5] == 0xF3
+            && (0x40..=0x4F).contains(&bytes[displacement_at - 4])
+            && bytes[displacement_at - 3] == 0x0F
+            && bytes[displacement_at - 2] == 0x10
+        {
+            displacement_at - 5
+        } else {
+            continue;
+        };
+        let movss_rva = section.rva.saturating_add(movss_at as u32);
+        let mut decoder = Decoder::with_ip(
+            64,
+            &bytes[movss_at..],
+            u64::from(movss_rva),
+            DecoderOptions::NONE,
+        );
+        if !decoder.can_decode() {
+            continue;
+        }
+        let movss = decoder.decode();
+        if movss.is_invalid()
+            || movss.mnemonic() != Mnemonic::Movss
+            || movss.op0_kind() != OpKind::Register
+            || movss.op1_kind() != OpKind::Memory
+            || movss.memory_base() == Register::RIP
+            || movss.memory_index() != Register::None
+            || u32::try_from(movss.memory_displacement64()).ok() != Some(time_till_explosion)
+        {
+            continue;
+        }
+        let base = movss.memory_base();
+        if base == Register::None {
+            continue;
+        }
+        examined += 1;
+        if let Some(offset) = explode_state_guard_before(section, movss_at, movss_rva, base) {
+            offsets.insert(offset);
+        }
+    }
+    (examined, offsets)
+}
+
+/// Decode a bounded window before `movss_at` and return the displacement of the
+/// first `cmp byte [base + X]` guard reached on the way to the movss. The window
+/// is aligned by finding a start that decodes cleanly up to the movss.
+fn explode_state_guard_before(
+    section: &crate::bootstrap::ExecutableSection,
+    movss_at: usize,
+    movss_rva: u32,
+    base: iced_x86::Register,
+) -> Option<u32> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+
+    let bytes = &section.bytes;
+    let window_start = movss_at.saturating_sub(MAX_PROJECTILE_STATE_WINDOW_BYTES);
+    for start in window_start..movss_at {
+        let mut decoder = Decoder::with_ip(
+            64,
+            &bytes[start..movss_at],
+            u64::from(section.rva.saturating_add(start as u32)),
+            DecoderOptions::NONE,
+        );
+        let mut guard: Option<u32> = None;
+        let mut aligned = false;
+        while decoder.can_decode() {
+            let instruction = decoder.decode();
+            if instruction.is_invalid() {
+                break;
+            }
+            if instruction.next_ip() > u64::from(movss_rva) {
+                break;
+            }
+            if guard.is_none()
+                && instruction.mnemonic() == Mnemonic::Cmp
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == base
+                && instruction.memory_index() == iced_x86::Register::None
+                && instruction.memory_size().size() == 1
+                && let Ok(displacement) = u32::try_from(instruction.memory_displacement64())
+                && displacement > 0
+                && displacement < MAX_PROJECTILE_STATE_OFFSET
+            {
+                guard = Some(displacement);
+            }
+            if instruction.next_ip() == u64::from(movss_rva) {
+                aligned = true;
+                break;
+            }
+        }
+        if aligned {
+            return guard;
+        }
+    }
+    None
+}
+
+/// Recover the unreflected `ATslProjectile::ExplodeState` native byte offset.
+///
+/// The field is a lifecycle byte that is almost always zero and only changes on
+/// an active explosion, so it cannot be discovered by sampling live state during
+/// a bounded capture. It is instead code-anchored: the impact path guards on
+/// `cmp byte [proj + ExplodeState]` in the same basic block that later reads the
+/// reflected `TimeTillExplosion` via `movss xmm, [proj + TimeTillExplosion]`.
+/// Matching that movss displacement to the exact SDK-reflected
+/// `TslProjectile::TimeTillExplosion` offset proves the base is an
+/// `ATslProjectile`, and the guard displacement is ExplodeState. Requiring
+/// exactly one distinct guard displacement across every reflected-anchored
+/// cluster keeps the result fail-closed.
+pub fn discover_projectile_explode_state(
+    module: &crate::bootstrap::CapturedModule,
+    snapshot: &SdkSnapshot,
+) -> RuntimeDiscoveryRecord {
+    let build = snapshot.provenance.build.clone();
+    let capture_id = snapshot.provenance.capture_id.clone();
+    let unsupported = |diagnostic: String, examined: u32, viable: u32| RuntimeDiscoveryRecord {
+        id: RuntimeOffsetId::ProjectileExplodeState,
+        outcome: DiscoveryOutcome::Unsupported { diagnostic },
+        build: build.clone(),
+        capture_id: capture_id.clone(),
+        runtime_refresh_id: None,
+        accounting: CandidateAccounting {
+            examined,
+            viable,
+            accepted: 0,
+        },
+        anchors: Vec::new(),
+        validations: Vec::new(),
+        dependencies: Vec::new(),
+        path: None,
+    };
+
+    let Some((owner_selector, time_till_explosion)) = reflected_time_till_explosion(snapshot)
+    else {
+        return unsupported(
+            "no reflected TslProjectile::TimeTillExplosion is available to anchor the projectile owner"
+                .into(),
+            0,
+            0,
+        );
+    };
+
+    let (examined, offsets) = scan_projectile_explode_state_offsets(module, time_till_explosion);
+    match offsets.iter().copied().collect::<Vec<_>>().as_slice() {
+        [] => unsupported(
+            format!(
+                "no `cmp byte [proj + X]` impact guard accompanies a reflected TimeTillExplosion (+0x{time_till_explosion:X}) read across {examined} examined code clusters"
+            ),
+            examined,
+            0,
+        ),
+        [offset] => {
+            let offset = *offset;
+            RuntimeDiscoveryRecord {
+                id: RuntimeOffsetId::ProjectileExplodeState,
+                outcome: DiscoveryOutcome::Unique {
+                    value: RuntimeDiscoveryValue::MemberOffset { offset },
+                },
+                build,
+                capture_id: capture_id.clone(),
+                runtime_refresh_id: None,
+                accounting: CandidateAccounting {
+                    examined,
+                    viable: 1,
+                    accepted: 1,
+                },
+                anchors: vec![
+                    SemanticAnchor::ExactClassName {
+                        full_name: "/Script/TslGame.TslProjectile".into(),
+                    },
+                    SemanticAnchor::RuntimeValueInvariant {
+                        description: format!(
+                            "impact-path guard `cmp byte [proj + 0x{offset:X}]` precedes the reflected TimeTillExplosion read `movss [proj + 0x{time_till_explosion:X}]` in the same code cluster, proving the base is an exact ATslProjectile"
+                        ),
+                    },
+                ],
+                validations: vec![
+                    ValidationEvidence {
+                        predicate: ValidationPredicate::ExactClassMembership,
+                        sample_count: examined,
+                        passed_count: 1,
+                        detail: format!(
+                            "the byte guard shares its base register with a movss that reads the exact reflected TslProjectile::TimeTillExplosion at +0x{time_till_explosion:X}"
+                        ),
+                    },
+                    ValidationEvidence {
+                        predicate: ValidationPredicate::CandidateExecutableStructure,
+                        sample_count: examined,
+                        passed_count: 1,
+                        detail: format!(
+                            "exactly one distinct byte-guard displacement (0x{offset:X}) survives across {examined} reflected-anchored projectile code clusters"
+                        ),
+                    },
+                ],
+                dependencies: vec![DiscoveryDependency {
+                    discovery: DiscoveryReference::ExactDeclaration(owner_selector),
+                    build: snapshot.provenance.build.clone(),
+                    capture_id,
+                }],
+                path: None,
+            }
+        }
+        ambiguous => unsupported(
+            format!(
+                "{} distinct byte-guard displacements accompany the reflected TimeTillExplosion read; the ExplodeState owner is ambiguous",
+                ambiguous.len()
+            ),
+            examined,
+            u32::try_from(ambiguous.len()).unwrap_or(u32::MAX),
+        ),
+    }
+}
+
 #[cfg(test)]
 pub fn discover_component_velocity(
     epoch_one: &impl MemoryReader,
@@ -5962,6 +6247,111 @@ mod tests {
             bool_mask: None,
             normalized_type: NormalizedType { boundary, target },
         }
+    }
+
+    fn projectile_snapshot(time_till_explosion: u32) -> SdkSnapshot {
+        let (build, capture_id) = provenance();
+        SdkSnapshot {
+            provenance: SdkProvenance { build, capture_id },
+            packages: BTreeMap::from([(
+                "TslGame".into(),
+                SdkPackage {
+                    classes: vec![aggregate(
+                        "TslProjectile",
+                        "ATslProjectile",
+                        None,
+                        0,
+                        0x900,
+                        vec![property("TimeTillExplosion", time_till_explosion)],
+                    )],
+                    ..SdkPackage::default()
+                },
+            )]),
+            ..SdkSnapshot::default()
+        }
+    }
+
+    fn projectile_module(text: Vec<u8>) -> crate::bootstrap::CapturedModule {
+        crate::bootstrap::CapturedModule {
+            identity: ModuleIdentity {
+                timestamp: 0x6A8C_1594,
+                image_size: 0x1A00_0000,
+            },
+            sections: vec![crate::bootstrap::ExecutableSection {
+                name: ".text".into(),
+                rva: 0x1000,
+                bytes: text,
+            }],
+            writable_sections: Vec::new(),
+        }
+    }
+
+    /// `cmp byte [rdi+expl],0 ; jne ; cmp byte [rdi+other],0 ; jne ; movss xmm2,[rdi+ttx]`
+    fn projectile_cluster(explode_state: u32, other: u32, time_till_explosion: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x80, 0xBF]);
+        bytes.extend_from_slice(&explode_state.to_le_bytes());
+        bytes.push(0x00);
+        bytes.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]);
+        bytes.extend_from_slice(&[0x80, 0xBF]);
+        bytes.extend_from_slice(&other.to_le_bytes());
+        bytes.push(0x00);
+        bytes.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]);
+        bytes.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x97]);
+        bytes.extend_from_slice(&time_till_explosion.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn projectile_explode_state_is_code_anchored_by_reflected_time_till_explosion() {
+        let snapshot = projectile_snapshot(0x834);
+        let module = projectile_module(projectile_cluster(0x638, 0x86E, 0x834));
+        let record = discover_projectile_explode_state(&module, &snapshot);
+        assert_eq!(record.id, RuntimeOffsetId::ProjectileExplodeState);
+        assert_eq!(
+            record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x638 })
+        );
+        assert_eq!(record.accounting.accepted, 1);
+    }
+
+    #[test]
+    fn projectile_explode_state_is_missing_without_a_reflected_sibling() {
+        // A snapshot whose projectile lacks the reflected TimeTillExplosion offers
+        // no exact owner anchor, so the native offset is a typed omission.
+        let (build, capture_id) = provenance();
+        let snapshot = SdkSnapshot {
+            packages: BTreeMap::from([(
+                "TslGame".into(),
+                SdkPackage {
+                    classes: vec![aggregate(
+                        "TslProjectile",
+                        "ATslProjectile",
+                        None,
+                        0,
+                        0x900,
+                        Vec::new(),
+                    )],
+                    ..SdkPackage::default()
+                },
+            )]),
+            provenance: SdkProvenance { build, capture_id },
+            ..SdkSnapshot::default()
+        };
+        let module = projectile_module(projectile_cluster(0x638, 0x86E, 0x834));
+        let record = discover_projectile_explode_state(&module, &snapshot);
+        assert!(record.outcome.value().is_none());
+    }
+
+    #[test]
+    fn projectile_explode_state_rejects_a_missing_code_cluster() {
+        let snapshot = projectile_snapshot(0x834);
+        // Only the reflected movss, no preceding byte guard: nothing to anchor.
+        let mut text = vec![0xF3, 0x0F, 0x10, 0x97];
+        text.extend_from_slice(&0x834u32.to_le_bytes());
+        let module = projectile_module(text);
+        let record = discover_projectile_explode_state(&module, &snapshot);
+        assert!(record.outcome.value().is_none());
     }
 
     #[test]
