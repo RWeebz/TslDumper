@@ -1512,6 +1512,11 @@ fn build_target_outcome(
                     root_component_translation: path(RuntimeOffsetId::RootComponentTranslation),
                 }
             }
+            RuntimeDiscoveryTargetId::ProjectileExplodeState => {
+                RuntimeTargetRecipe::ProjectileExplodeState {
+                    path: path(RuntimeOffsetId::ProjectileExplodeState),
+                }
+            }
         })
     } else {
         None

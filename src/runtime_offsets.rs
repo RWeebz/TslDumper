@@ -3059,7 +3059,7 @@ pub fn discover_projectile_explode_state(
                 validations: vec![
                     ValidationEvidence {
                         predicate: ValidationPredicate::ExactClassMembership,
-                        sample_count: examined,
+                        sample_count: 1,
                         passed_count: 1,
                         detail: format!(
                             "the byte guard shares its base register with a movss that reads the exact reflected TslProjectile::TimeTillExplosion at +0x{time_till_explosion:X}"
@@ -3067,7 +3067,7 @@ pub fn discover_projectile_explode_state(
                     },
                     ValidationEvidence {
                         predicate: ValidationPredicate::CandidateExecutableStructure,
-                        sample_count: examined,
+                        sample_count: 1,
                         passed_count: 1,
                         detail: format!(
                             "exactly one distinct byte-guard displacement (0x{offset:X}) survives across {examined} reflected-anchored projectile code clusters"
@@ -3079,7 +3079,20 @@ pub fn discover_projectile_explode_state(
                     build: snapshot.provenance.build.clone(),
                     capture_id,
                 }],
-                path: None,
+                // Detached recipe for a code-anchored class-relative field: from the
+                // exact ATslProjectile (Actor base), the ExplodeState byte is an
+                // inline member at the discovered displacement. The exact-class
+                // identity is carried by the anchors/dependency, not the geometry.
+                path: Some(RuntimePathRecipe {
+                    edges: vec![RuntimePathEdge {
+                        source: RuntimePathRole::Actor,
+                        destination: RuntimePathRole::ProjectileExplodeState,
+                        location: RuntimePathLocation::MemberOffset(offset),
+                        pointer_recipe: RuntimePointerRecipe::Raw,
+                        transition: RuntimeTransitionKind::Inline,
+                    }],
+                    array: None,
+                }),
             }
         }
         ambiguous => unsupported(
@@ -6313,6 +6326,68 @@ mod tests {
             Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x638 })
         );
         assert_eq!(record.accounting.accepted, 1);
+        // A unique runtime record must carry a detached path recipe; for a
+        // code-anchored class-relative field it is a single inline member edge
+        // from the Actor base to the ExplodeState field at the discovered offset.
+        let path = record
+            .path
+            .as_ref()
+            .expect("unique record carries a detached path recipe");
+        assert_eq!(path.edges.len(), 1);
+        assert_eq!(path.edges[0].source, RuntimePathRole::Actor);
+        assert_eq!(
+            path.edges[0].destination,
+            RuntimePathRole::ProjectileExplodeState
+        );
+        assert_eq!(
+            path.edges[0].location,
+            RuntimePathLocation::MemberOffset(0x638)
+        );
+        assert_eq!(path.edges[0].transition, RuntimeTransitionKind::Inline);
+        assert!(path.array.is_none());
+    }
+
+    #[test]
+    fn projectile_explode_state_evidence_is_all_pass_across_multiple_clusters() {
+        // Several reflected-anchored `movss [proj + TimeTillExplosion]` sites that
+        // all resolve to the same single ExplodeState displacement must still yield
+        // all-pass validation evidence (passed_count == sample_count > 0). A live
+        // capture found five such sites; an earlier bookkeeping bug stamped the
+        // validations as `examined`/1 (e.g. 1/5), which the closed evidence schema
+        // rejects as "incomplete or failing validation evidence".
+        let snapshot = projectile_snapshot(0x834);
+        let mut text = projectile_cluster(0x638, 0x86E, 0x834);
+        text.extend_from_slice(&[0x90; 8]);
+        text.extend(projectile_cluster(0x638, 0x86E, 0x834));
+        let module = projectile_module(text);
+        let record = discover_projectile_explode_state(&module, &snapshot);
+        assert_eq!(
+            record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0x638 })
+        );
+        assert!(
+            record.accounting.examined >= 2,
+            "fixture must exercise more than one examined cluster"
+        );
+        assert_eq!(record.accounting.accepted, 1);
+        assert!(!record.validations.is_empty());
+        for validation in &record.validations {
+            assert!(
+                validation.sample_count > 0,
+                "validation {:?} must sample at least one candidate",
+                validation.predicate
+            );
+            assert_eq!(
+                validation.passed_count, validation.sample_count,
+                "validation {:?} must be all-pass",
+                validation.predicate
+            );
+            assert!(
+                !validation.detail.trim().is_empty(),
+                "validation {:?} must carry a non-empty detail",
+                validation.predicate
+            );
+        }
     }
 
     #[test]

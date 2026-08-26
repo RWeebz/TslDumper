@@ -5,6 +5,7 @@ runtime_targets:
   - camera_manager
   - root_component
   - component_transform
+  - projectile_explode_state
 aggregate_identities:
   - name: MORTAR_PAWN
     selector:
@@ -1548,9 +1549,9 @@ external_consumer_coverage:
       item: TIME_TILL_EXPLOSION
       authority: g_objects_reflection
     - external_name: EXPLODE_STATE
-      kind: unresolved
-      discovery: projectile_explode_state
-      missing_authority: runtime_semantic_discovery
+      kind: canonical_item
+      item: EXPLODE_STATE
+      authority: runtime_semantic_discovery
     - external_name: TRAINING_MAP_GRID
       kind: canonical_item
       item: TRAINING_MAP_GRID
@@ -1805,7 +1806,9 @@ layout:
         - B_ALWAYS_CREATE_PHYSICS_STATE
     - name: Projectile Warnings
       items:
+        - EXPLODE_STATE_RECIPE
         - TIME_TILL_EXPLOSION
+        - EXPLODE_STATE
     - name: Training
       items:
         - TRAINING_MAP_GRID

@@ -21,10 +21,11 @@ pub enum RuntimeDiscoveryTargetId {
     CameraManager,
     RootComponent,
     ComponentTransform,
+    ProjectileExplodeState,
 }
 
 impl RuntimeDiscoveryTargetId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ActorList,
         Self::ActorGcList,
         Self::PlayerController,
@@ -32,6 +33,7 @@ impl RuntimeDiscoveryTargetId {
         Self::CameraManager,
         Self::RootComponent,
         Self::ComponentTransform,
+        Self::ProjectileExplodeState,
     ];
 
     pub fn label(self) -> &'static str {
@@ -43,6 +45,7 @@ impl RuntimeDiscoveryTargetId {
             Self::CameraManager => "Camera Manager",
             Self::RootComponent => "Root Component",
             Self::ComponentTransform => "Component Transform",
+            Self::ProjectileExplodeState => "Projectile Explode State",
         }
     }
 
@@ -52,7 +55,9 @@ impl RuntimeDiscoveryTargetId {
             Self::LocalPawn | Self::CameraManager => &[Self::PlayerController],
             Self::RootComponent => &[Self::ActorList],
             Self::ComponentTransform => &[Self::ActorList],
-            Self::ActorList | Self::PlayerController => &[],
+            // Code-anchored native offset: proven from `.text` against a reflected
+            // sibling, so it needs no traversal-target prerequisite.
+            Self::ActorList | Self::PlayerController | Self::ProjectileExplodeState => &[],
         }
     }
 
@@ -65,6 +70,7 @@ impl RuntimeDiscoveryTargetId {
             Self::CameraManager => &["PLAYER_CAMERA_MANAGER"],
             Self::RootComponent => &["ROOT_COMPONENT"],
             Self::ComponentTransform => &["COMPONENT_TO_WORLD", "ACTOR_ROOT_COMPONENT_POSITION"],
+            Self::ProjectileExplodeState => &["EXPLODE_STATE"],
         }
     }
 
@@ -77,6 +83,7 @@ impl RuntimeDiscoveryTargetId {
             Self::CameraManager => "CAMERA_MANAGER_RECIPE",
             Self::RootComponent => "ROOT_COMPONENT_RECIPE",
             Self::ComponentTransform => "COMPONENT_TRANSFORM_RECIPE",
+            Self::ProjectileExplodeState => "EXPLODE_STATE_RECIPE",
         }
     }
 
@@ -108,6 +115,7 @@ impl RuntimeDiscoveryTargetId {
                 RuntimeOffsetId::ComponentToWorld,
                 RuntimeOffsetId::RootComponentTranslation,
             ],
+            Self::ProjectileExplodeState => &[RuntimeOffsetId::ProjectileExplodeState],
         }
     }
 
@@ -133,6 +141,7 @@ impl RuntimeDiscoveryTargetId {
                 RuntimeOffsetId::ComponentToWorld,
                 RuntimeOffsetId::RootComponentTranslation,
             ],
+            Self::ProjectileExplodeState => &[RuntimeOffsetId::ProjectileExplodeState],
         }
     }
 }
@@ -486,6 +495,47 @@ mod tests {
                 RuntimeOffsetId::ComponentToWorld,
                 RuntimeOffsetId::RootComponentTranslation,
             ]
+        );
+        request.validate().unwrap();
+    }
+
+    #[test]
+    fn projectile_explode_state_is_a_standalone_code_anchored_target() {
+        let request = RuntimeDiscoveryRequest::compile(
+            [RuntimeDiscoveryTargetId::ProjectileExplodeState]
+                .into_iter()
+                .collect(),
+            RuntimeCompatibilityOptions::default(),
+        )
+        .unwrap();
+
+        // No traversal prerequisite: the target expands to itself only.
+        assert_eq!(
+            request.expanded_targets,
+            [RuntimeDiscoveryTargetId::ProjectileExplodeState]
+                .into_iter()
+                .collect()
+        );
+        assert!(
+            RuntimeDiscoveryTargetId::ProjectileExplodeState
+                .direct_dependencies()
+                .is_empty()
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ProjectileExplodeState.canonical_aliases(),
+            ["EXPLODE_STATE"]
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ProjectileExplodeState.recipe_symbol(),
+            "EXPLODE_STATE_RECIPE"
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ProjectileExplodeState.own_discoveries(),
+            [RuntimeOffsetId::ProjectileExplodeState]
+        );
+        assert_eq!(
+            RuntimeDiscoveryTargetId::ProjectileExplodeState.required_discoveries(),
+            [RuntimeOffsetId::ProjectileExplodeState]
         );
         request.validate().unwrap();
     }

@@ -887,6 +887,7 @@ pub enum RuntimePathRole {
     ComponentVelocity,
     BoneArray,
     TrajectoryGravityZ,
+    ProjectileExplodeState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1005,6 +1006,9 @@ pub enum RuntimeTargetRecipe {
         component_to_world: RuntimePathRecipe,
         root_component_translation: RuntimePathRecipe,
     },
+    ProjectileExplodeState {
+        path: RuntimePathRecipe,
+    },
 }
 
 impl RuntimeTargetRecipe {
@@ -1068,6 +1072,9 @@ impl RuntimeTargetRecipe {
                     root_component_translation,
                 ),
             ],
+            Self::ProjectileExplodeState { path } => {
+                vec![(RuntimeOffsetId::ProjectileExplodeState, path)]
+            }
         }
     }
 
@@ -1153,6 +1160,12 @@ impl RuntimeTargetRecipe {
                 component_to_world.validate(RuntimeOffsetId::ComponentToWorld, build)?;
                 root_component_translation
                     .validate(RuntimeOffsetId::RootComponentTranslation, build)?;
+            }
+            (
+                RuntimeDiscoveryTargetId::ProjectileExplodeState,
+                Self::ProjectileExplodeState { path },
+            ) => {
+                path.validate(RuntimeOffsetId::ProjectileExplodeState, build)?;
             }
             _ => anyhow::bail!(
                 "Runtime Discovery Target {target:?} contains the wrong target-specific recipe"
@@ -1527,6 +1540,21 @@ impl RuntimePathRecipe {
                     );
                 }
             }
+            (
+                RuntimeOffsetId::ProjectileExplodeState,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => {
+                if !has_edge(
+                    RuntimePathRole::Actor,
+                    RuntimePathRole::ProjectileExplodeState,
+                    *offset,
+                    Some(RuntimeTransitionKind::Inline),
+                ) {
+                    anyhow::bail!(
+                        "ProjectileExplodeState value does not agree with its inline Actor-relative member edge"
+                    );
+                }
+            }
             _ => anyhow::bail!("runtime path shape is incompatible with its closed runtime value"),
         }
         Ok(())
@@ -1788,6 +1816,19 @@ impl RuntimePathRecipe {
                 vec![RuntimePathEdge {
                     source: SceneComponent,
                     destination: TrajectoryGravityZ,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Inline,
+                }],
+                None,
+            ),
+            (
+                RuntimeOffsetId::ProjectileExplodeState,
+                RuntimeDiscoveryValue::MemberOffset { offset },
+            ) => (
+                vec![RuntimePathEdge {
+                    source: Actor,
+                    destination: ProjectileExplodeState,
                     location: MemberOffset(*offset),
                     pointer_recipe: RuntimePointerRecipe::Raw,
                     transition: Inline,
@@ -2448,7 +2489,8 @@ impl RuntimeDiscoveryRecord {
                     | RuntimeOffsetId::RootComponent
                     | RuntimeOffsetId::ComponentVelocity
                     | RuntimeOffsetId::BoneArray
-                    | RuntimeOffsetId::TrajectoryGravityZ,
+                    | RuntimeOffsetId::TrajectoryGravityZ
+                    | RuntimeOffsetId::ProjectileExplodeState,
                     RuntimeDiscoveryValue::MemberOffset { .. },
                 ) => {}
                 _ => anyhow::bail!(

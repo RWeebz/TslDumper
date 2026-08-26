@@ -360,6 +360,9 @@ pub enum PublishedTargetRecipe {
         component_to_world: PublishedPathRecipe,
         root_component_translation: PublishedPathRecipe,
     },
+    ProjectileExplodeState {
+        path: PublishedPathRecipe,
+    },
 }
 
 impl From<&RuntimePathRecipe> for PublishedPathRecipe {
@@ -460,6 +463,9 @@ impl PublishedTargetRecipe {
                 component_to_world: component_to_world.into(),
                 root_component_translation: root_component_translation.into(),
             },
+            RuntimeTargetRecipe::ProjectileExplodeState { path } => {
+                Self::ProjectileExplodeState { path: path.into() }
+            }
         };
         if !published_recipe_matches_target(&published, target) {
             anyhow::bail!("runtime target outcome recipe does not match target {target:?}");
@@ -1894,6 +1900,18 @@ fn add_runtime_aliases(
             ],
         )?;
     }
+    if request.includes(RuntimeDiscoveryTargetId::ProjectileExplodeState) {
+        add_runtime_edge_alias(
+            snapshot,
+            request,
+            items,
+            "EXPLODE_STATE",
+            RuntimeDiscoveryTargetId::ProjectileExplodeState,
+            RuntimeOffsetId::ProjectileExplodeState,
+            RuntimePathRole::Actor,
+            RuntimePathRole::ProjectileExplodeState,
+        )?;
+    }
     Ok(())
 }
 
@@ -2637,6 +2655,10 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
             ("COMPONENT_TO_WORLD", RuntimeOffsetId::ComponentToWorld) => (
                 RuntimePathRole::SceneComponent,
                 RuntimePathRole::ComponentTransform,
+            ),
+            ("EXPLODE_STATE", RuntimeOffsetId::ProjectileExplodeState) => (
+                RuntimePathRole::Actor,
+                RuntimePathRole::ProjectileExplodeState,
             ),
             _ => anyhow::bail!("selected catalog contains an unknown Runtime Offset Alias {name}"),
         };
@@ -3477,6 +3499,10 @@ fn validate_published_path(
             RuntimePathRole::ComponentTransform,
             RuntimePathRole::RootComponentTranslation,
         ),
+        RuntimeOffsetId::ProjectileExplodeState => (
+            RuntimePathRole::Actor,
+            RuntimePathRole::ProjectileExplodeState,
+        ),
         _ => anyhow::bail!("selected catalog contains unsupported recipe discovery {id:?}"),
     };
     if !path
@@ -3623,7 +3649,7 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PointerRecipe { Raw, Xe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum PathRole { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ }\n\
+         pub enum PathRole { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ, ProjectileExplodeState }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PathLocation { ModuleRva(u32), StorageRva(u32), MemberOffset(u32) }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -3637,9 +3663,9 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct PathRecipe { pub edges: &'static [PathEdge], pub array: Option<ArrayGeometry> }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum RuntimeTarget { ActorList, ActorGcList, PlayerController, LocalPawn, CameraManager, RootComponent, ComponentTransform }\n\
+         pub enum RuntimeTarget { ActorList, ActorGcList, PlayerController, LocalPawn, CameraManager, RootComponent, ComponentTransform, ProjectileExplodeState }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum RuntimeDiscovery { ActorsArray, ActorsForGc, GameInstance, LocalPlayers, PlayerController, AcknowledgedPawn, ControllerPawn, PlayerCameraManager, RootComponent, ComponentToWorld, RootComponentTranslation }\n\
+         pub enum RuntimeDiscovery { ActorsArray, ActorsForGc, GameInstance, LocalPlayers, PlayerController, AcknowledgedPawn, ControllerPawn, PlayerCameraManager, RootComponent, ComponentToWorld, RootComponentTranslation, ProjectileExplodeState }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct DiscoveryPath { pub discovery: RuntimeDiscovery, pub path: PathRecipe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -4000,7 +4026,7 @@ pub fn render_runtime_sdk(
          // Native runtime fields remain separate from reflected Engine_classes.h.\n\
          namespace dumper::runtime_sdk {\n\
          enum class PointerRecipe : std::uint8_t { Raw, Xe };\n\n\
-         enum class PathRole : std::uint8_t { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ };\n\
+         enum class PathRole : std::uint8_t { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ, ProjectileExplodeState };\n\
          enum class LocationKind : std::uint8_t { ModuleRva, MemberOffset };\n\
          enum class Transition : std::uint8_t { ModuleStorage, UObject, NativeContainer, Inline, Pointer, Array };\n\
          enum class ArrayOwner : std::uint8_t { UObject, NativeContainer, Inline };\n\n\
@@ -4417,6 +4443,9 @@ fn published_recipe_matches_target(
         ) | (
             PublishedTargetRecipe::ComponentTransform { .. },
             RuntimeDiscoveryTargetId::ComponentTransform
+        ) | (
+            PublishedTargetRecipe::ProjectileExplodeState { .. },
+            RuntimeDiscoveryTargetId::ProjectileExplodeState
         )
     )
 }
@@ -4460,6 +4489,9 @@ fn published_discovery_paths(
                 root_component_translation,
             ),
         ],
+        PublishedTargetRecipe::ProjectileExplodeState { path } => {
+            vec![(RuntimeOffsetId::ProjectileExplodeState, path)]
+        }
     }
 }
 
@@ -4978,6 +5010,56 @@ mod tests {
             record.validations.clear();
             record.path = None;
         }
+        // Code-anchored native offset accepted from `.text`: a single inline
+        // member edge from the Actor base to the ExplodeState field. The base
+        // fixture's eager pass left this as a typed omission; promote it in place.
+        {
+            let projectile = snapshot
+                .runtime_discoveries
+                .iter_mut()
+                .find(|record| record.id == RuntimeOffsetId::ProjectileExplodeState)
+                .unwrap();
+            projectile.outcome = DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::MemberOffset { offset: 0x638 },
+            };
+            projectile.accounting = CandidateAccounting {
+                examined: 3,
+                viable: 1,
+                accepted: 1,
+            };
+            projectile.anchors = vec![
+                SemanticAnchor::ExactClassName {
+                    full_name: "/Script/TslGame.TslProjectile".into(),
+                },
+                SemanticAnchor::RuntimeValueInvariant {
+                    description: "impact-path guard precedes the reflected TimeTillExplosion read on the same base".into(),
+                },
+            ];
+            projectile.validations = vec![
+                ValidationEvidence {
+                    predicate: ValidationPredicate::ExactClassMembership,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: "the byte guard shares its base register with a reflected TimeTillExplosion movss".into(),
+                },
+                ValidationEvidence {
+                    predicate: ValidationPredicate::CandidateExecutableStructure,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: "exactly one distinct byte-guard displacement survives".into(),
+                },
+            ];
+            projectile.path = Some(RuntimePathRecipe {
+                edges: vec![RuntimePathEdge {
+                    source: RuntimePathRole::Actor,
+                    destination: RuntimePathRole::ProjectileExplodeState,
+                    location: RuntimePathLocation::MemberOffset(0x638),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: RuntimeTransitionKind::Inline,
+                }],
+                array: None,
+            });
+        }
         snapshot.populate_test_declaration_relationships();
         eagerize_capture(&mut snapshot);
 
@@ -4986,6 +5068,7 @@ mod tests {
             RuntimeDiscoveryTargetId::CameraManager,
             RuntimeDiscoveryTargetId::RootComponent,
             RuntimeDiscoveryTargetId::ComponentTransform,
+            RuntimeDiscoveryTargetId::ProjectileExplodeState,
         ]
         .into_iter()
         .collect();
@@ -5955,7 +6038,7 @@ mod tests {
                     ExternalConsumerCoverageOutcome::Unresolved { .. }
                 ))
                 .count(),
-            8
+            7
         );
         assert_eq!(
             coverage_report
@@ -6009,6 +6092,12 @@ mod tests {
         assert!(rust.contains(
             "pub const ACTOR_ROOT_COMPONENT_POSITION: NativeOffset = NativeOffset(0xD0)"
         ));
+        assert!(rust.contains("pub const EXPLODE_STATE: NativeOffset = NativeOffset(0x638)"));
+        assert_eq!(
+            rust.matches("RuntimeDiscovery::ProjectileExplodeState")
+                .count(),
+            1
+        );
         assert!(rust.contains("pub const GRAVITY_SCALE: PropertyOffset = PropertyOffset(0x3BC)"));
         assert!(
             rust.contains(

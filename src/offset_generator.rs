@@ -483,7 +483,11 @@ impl ExternalConsumerCoverageContract {
                     "TIME_TILL_EXPLOSION",
                     Authority::GObjectsReflection,
                 ),
-                unresolved("EXPLODE_STATE", RuntimeOffsetId::ProjectileExplodeState),
+                canonical(
+                    "EXPLODE_STATE",
+                    "EXPLODE_STATE",
+                    Authority::RuntimeSemanticDiscovery,
+                ),
                 canonical(
                     "TRAINING_MAP_GRID",
                     "TRAINING_MAP_GRID",
@@ -2611,7 +2615,7 @@ mod tests {
                     ExternalConsumerCoverageMapping::Unresolved { .. }
                 ))
                 .count(),
-            8
+            7
         );
         assert_eq!(
             contract
