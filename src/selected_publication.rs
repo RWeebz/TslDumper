@@ -5027,6 +5027,13 @@ mod tests {
             "SEAT_INDEX",
             "TIME_TILL_EXPLOSION",
             "TRAINING_MAP_GRID",
+            "DROPPED_ITEM",
+            "ITEM_PACKAGE_ITEMS",
+            "DROPPED_ITEM_GROUP_MANAGER",
+            "DROPPED_ITEM_GROUP_COMPONENT_ITEM",
+            "ACTOR_BLUEPRINT_CREATED_COMPONENTS",
+            "ACTOR_INSTANCE_COMPONENTS",
+            "SCENE_COMPONENT_ATTACH_CHILDREN",
         ];
         let composed = [
             "CAMERA_CACHE_FOV",
@@ -5668,7 +5675,7 @@ mod tests {
         assert!(rust.contains(
             "pub const RECENTLY_RENDERED_MASK: PropertyBoolMask = PropertyBoolMask(0x4);"
         ));
-        assert_eq!(coverage.entries.len(), 77);
+        assert_eq!(coverage.entries.len(), 84);
         assert_eq!(
             catalog
                 .items
@@ -5926,7 +5933,7 @@ mod tests {
         let coverage_report = report
             .external_consumer_coverage
             .expect("Discovery Report contains External Consumer Coverage");
-        assert_eq!(coverage_report.entries.len(), 77);
+        assert_eq!(coverage_report.entries.len(), 84);
         assert_eq!(
             coverage_report
                 .entries
@@ -6010,7 +6017,7 @@ mod tests {
         );
         assert_eq!(rust.matches("pub const ACTOR_LIST_RECIPE:").count(), 1);
         assert_eq!(rust.matches("RuntimeDiscovery::ActorsArray").count(), 1);
-        for unresolved in ["BONE_ARRAY", "COMPONENT_VELOCITY"] {
+        for unresolved in ["BONE_ARRAY", "LAST_UPDATE_VELOCITY"] {
             assert!(
                 !rust.contains(&format!("pub const {unresolved}:")),
                 "unresolved coverage entry {unresolved} must not receive a Rust placeholder"

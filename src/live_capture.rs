@@ -3072,6 +3072,18 @@ mod tests {
                     "48 89 05 ?? ?? ?? ?? 90",
                     PatternDecoderKind::GWorldDirectStoreV1,
                 ),
+                catalog_entry(
+                    "projectile-warning",
+                    PatternTargetKind::ProjectileWarning,
+                    "80 BF 28 06 00 00 00",
+                    PatternDecoderKind::ProjectileWarningV1,
+                ),
+                catalog_entry(
+                    "last-update-velocity",
+                    PatternTargetKind::LastUpdateVelocity,
+                    "F3 0F 58 87 E0 03 00 00",
+                    PatternDecoderKind::LastUpdateVelocityV1,
+                ),
             ],
         }
         .validate()

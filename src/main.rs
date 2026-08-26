@@ -975,7 +975,7 @@ fn run_live_runtime_refresh_attempt(
     })();
 
     match attempt {
-        Ok(capture) if cancellation.is_requested() => {
+        Ok(_capture) if cancellation.is_requested() => {
             runtime_catalog_refresh::RuntimeRefreshAdapterOutcome {
                 terminal: RuntimeRefreshTerminal::Cancelled {
                     diagnostic:

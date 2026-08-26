@@ -3,6 +3,10 @@ catalog_version = "tslgame-canonical-names-2026-08-12-v1"
 engine = "TslGame"
 
 [[scopes]]
+module_timestamp = 1787565460 # 0x6A8C1594, v2608.1.2.7
+module_image_size = 435707904  # 0x19F86000
+
+[[scopes]]
 module_timestamp = 1786358845 # 0x6A79AC3D
 module_image_size = 440184832  # 0x1A3CB000
 

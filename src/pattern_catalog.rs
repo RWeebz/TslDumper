@@ -60,16 +60,20 @@ pub enum PatternTargetKind {
     UObjectLayout,
     ReflectionLayout,
     GWorld,
+    ProjectileWarning,
+    LastUpdateVelocity,
 }
 
 impl PatternTargetKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::XeDecrypt,
         Self::GNames,
         Self::GObjects,
         Self::UObjectLayout,
         Self::ReflectionLayout,
         Self::GWorld,
+        Self::ProjectileWarning,
+        Self::LastUpdateVelocity,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -80,6 +84,8 @@ impl PatternTargetKind {
             Self::UObjectLayout => "u_object_layout",
             Self::ReflectionLayout => "reflection_layout",
             Self::GWorld => "g_world",
+            Self::ProjectileWarning => "projectile_warning",
+            Self::LastUpdateVelocity => "last_update_velocity",
         }
     }
 }
@@ -122,6 +128,10 @@ pub enum PatternDecoderKind {
     ReflectionLayoutV3,
     /// Decodes RIP-relative direct-store targets for GWorld enumeration.
     GWorldDirectStoreV1,
+    /// Locates ExplodeState and TimeTillExplosion offsets from projectile code.
+    ProjectileWarningV1,
+    /// Locates LastUpdateVelocity (FVector) from SceneComponent code.
+    LastUpdateVelocityV1,
 }
 
 impl PatternDecoderKind {
@@ -149,6 +159,14 @@ impl PatternDecoderKind {
                     PatternTargetKind::ReflectionLayout
                 )
                 | (Self::GWorldDirectStoreV1, PatternTargetKind::GWorld)
+                | (
+                    Self::ProjectileWarningV1,
+                    PatternTargetKind::ProjectileWarning
+                )
+                | (
+                    Self::LastUpdateVelocityV1,
+                    PatternTargetKind::LastUpdateVelocity
+                )
         )
     }
 }
@@ -477,6 +495,8 @@ fn parse_target(value: &str) -> anyhow::Result<PatternTargetKind> {
         "u_object_layout" => Ok(PatternTargetKind::UObjectLayout),
         "reflection_layout" => Ok(PatternTargetKind::ReflectionLayout),
         "g_world" => Ok(PatternTargetKind::GWorld),
+        "projectile_warning" => Ok(PatternTargetKind::ProjectileWarning),
+        "last_update_velocity" => Ok(PatternTargetKind::LastUpdateVelocity),
         _ => anyhow::bail!("{value}"),
     }
 }
@@ -495,6 +515,8 @@ fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
         "reflection_layout_v2" => Ok(PatternDecoderKind::ReflectionLayoutV2),
         "reflection_layout_v3" => Ok(PatternDecoderKind::ReflectionLayoutV3),
         "g_world_direct_store_v1" => Ok(PatternDecoderKind::GWorldDirectStoreV1),
+        "projectile_warning_v1" => Ok(PatternDecoderKind::ProjectileWarningV1),
+        "last_update_velocity_v1" => Ok(PatternDecoderKind::LastUpdateVelocityV1),
         _ => anyhow::bail!("{value}"),
     }
 }
@@ -1990,6 +2012,16 @@ patterns:
     aob: "48 89 05 ?? ?? ?? ??"
     decoder: g_world_direct_store_v1
     max_matches: 4
+  - id: projectile-warning-primary
+    target: projectile_warning
+    aob: "80 BF 28 06 00 00 00"
+    decoder: projectile_warning_v1
+    max_matches: 1
+  - id: last-update-velocity-primary
+    target: last_update_velocity
+    aob: "F3 0F 58 87 E0 03 00 00"
+    decoder: last_update_velocity_v1
+    max_matches: 1
 "#
         .into()
     }
@@ -2001,7 +2033,7 @@ patterns:
             .validate()
             .unwrap();
         catalog.require_capture_coverage().unwrap();
-        assert_eq!(catalog.entries().len(), 6);
+        assert_eq!(catalog.entries().len(), 8);
     }
 
     #[test]
@@ -2236,10 +2268,17 @@ patterns:
                     "tslgame-reflection-ufunction-native-dispatch-v6".into(),
                     (1, 1)
                 ),
+                (
+                    "tslgame-reflection-ufunction-native-dispatch-v7".into(),
+                    (0, 0)
+                ),
                 ("tslgame-reflection-ustruct-linker-v3".into(), (0, 0)),
                 ("tslgame-reflection-ustruct-linker-v4".into(), (0, 0)),
                 ("tslgame-reflection-ustruct-linker-v5".into(), (0, 0)),
                 ("tslgame-reflection-ustruct-linker-v6".into(), (1, 1)),
+                // 2608.1.2.7 new-build variants: historical zero on this
+                // 0x6A79AC3D fixture; accepted on the live 6A8C1594 module.
+                ("tslgame-reflection-ustruct-linker-v7".into(), (0, 0)),
             ])
         );
     }
@@ -2284,6 +2323,10 @@ patterns:
                     "tslgame-uobject-protected-header-consumer-v4".into(),
                     (1, 1)
                 ),
+                // 2608.1.2.7 new-build UObject variants: zero on this 0x6A79AC3D
+                // fixture (InternalIndex/FName layout shifted); accepted live on 6A8C1594.
+                ("tslgame-uobject-internal-index-consumer-v5".into(), (0, 0)),
+                ("tslgame-uobject-fname-header-consumer-v5".into(), (0, 0)),
             ])
         );
     }
@@ -2428,7 +2471,16 @@ patterns:
 
         assert_eq!(
             decoded.pattern_accounting(PatternTargetKind::GNames),
-            BTreeMap::from([("tslgame-gnames-unreal-names-accessor-v2".into(), (1, 1))])
+            BTreeMap::from([
+                ("tslgame-gnames-unreal-names-accessor-v2".into(), (1, 1)),
+                // 2608.1.2.7 helper-indirection alternative: the same consumer
+                // AOB matches this 0x6A79AC3D inline accessor (raw 1) but decodes
+                // no helper recipe here (0); it recovers the recipe live on 6A8C1594.
+                (
+                    "tslgame-gnames-unreal-names-accessor-helper-v1".into(),
+                    (1, 0)
+                ),
+            ])
         );
         assert_eq!(decoded.gnames_root_recipes().len(), 1);
     }
@@ -2442,7 +2494,9 @@ patterns:
             vec![
                 PatternTargetKind::GObjects,
                 PatternTargetKind::UObjectLayout,
-                PatternTargetKind::ReflectionLayout
+                PatternTargetKind::ReflectionLayout,
+                PatternTargetKind::ProjectileWarning,
+                PatternTargetKind::LastUpdateVelocity,
             ]
         );
         let error = draft
@@ -2453,6 +2507,8 @@ patterns:
         assert!(error.contains("g_objects"));
         assert!(error.contains("u_object_layout"));
         assert!(error.contains("reflection_layout"));
+        assert!(error.contains("projectile_warning"));
+        assert!(error.contains("last_update_velocity"));
         assert!(draft.catalog().entries().iter().all(|entry| {
             !entry.aob.contains("0x")
                 && !entry.id.contains('.')

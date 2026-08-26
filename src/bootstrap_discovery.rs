@@ -4341,6 +4341,100 @@ fn has_metaclass_closure(
     metaclass == 0 || closes_to_gobjects_slot(memory, decrypt, objects, metaclass, item, layout)
 }
 
+/// The defining property of the reflected `Class` field: following `Class`
+/// pointers converges to the self-classing metaclass (`UClass`, whose own
+/// `Class` is itself). An `Outer`-misassigned field instead walks a package
+/// ownership chain that terminates at a null outer, never a self-fixpoint.
+/// This is the asymmetry that distinguishes two otherwise role-symmetric
+/// complete tuples.
+fn class_chain_reaches_self_fixpoint(
+    memory: &impl crate::memory::MemoryReader,
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+    names: &crate::names::GNames,
+    objects: &crate::objects::GObjects,
+    start_class_ptr: u64,
+    layout: &crate::engine::Ue4Layout,
+) -> bool {
+    let mut current = start_class_ptr;
+    let mut seen = BTreeSet::new();
+    for _ in 0..16 {
+        if current == 0 || !seen.insert(current) {
+            return false;
+        }
+        let Ok(raw) = memory.read_bytes(current, layout.uobject_size) else {
+            return false;
+        };
+        let Ok(info) = objects.parse_object_raw(memory, decrypt, names, current, &raw, layout)
+        else {
+            return false;
+        };
+        if info.class_ptr == current {
+            return true;
+        }
+        current = info.class_ptr;
+    }
+    false
+}
+
+/// Break a residual Class/Outer role ambiguity between complete tuples using
+/// the metaclass self-fixpoint invariant above. Returns a tuple only when a
+/// single candidate has a strict majority of its sampled cohort reaching the
+/// fixpoint and strictly outscores every other candidate; otherwise the caller
+/// keeps the typed ambiguity. It runs only with more than one surviving tuple,
+/// so it can never override an already-unique layout.
+fn select_metaclass_convergent_tuple(
+    memory: &impl crate::memory::MemoryReader,
+    decrypt: &impl crate::decrypt::PointerDecrypt,
+    module_base: u64,
+    names: &crate::names::GNames,
+    tuples: &[SemanticUObjectTuple],
+) -> Option<SemanticUObjectTuple> {
+    const SAMPLES: usize = 96;
+    let mut scored: Vec<(usize, usize, &SemanticUObjectTuple)> = Vec::new();
+    for tuple in tuples {
+        let objects = crate::objects::GObjects::initialize_from_discovery(
+            memory,
+            decrypt,
+            module_base,
+            &tuple.gobjects,
+        )
+        .ok()?;
+        let samples = objects.sample_item_pointers(memory, decrypt, &tuple.item_layout, SAMPLES);
+        let mut evaluated = 0usize;
+        let mut fixpoint = 0usize;
+        for (_slot, pointer) in &samples {
+            let Ok(raw) = memory.read_bytes(*pointer, tuple.layout.uobject_size) else {
+                continue;
+            };
+            let Ok(object) =
+                objects.parse_object_raw(memory, decrypt, names, *pointer, &raw, &tuple.layout)
+            else {
+                continue;
+            };
+            evaluated += 1;
+            if class_chain_reaches_self_fixpoint(
+                memory,
+                decrypt,
+                names,
+                &objects,
+                object.class_ptr,
+                &tuple.layout,
+            ) {
+                fixpoint += 1;
+            }
+        }
+        if evaluated < UOBJECT_PROBE_MIN_AGREEMENT {
+            return None;
+        }
+        scored.push((fixpoint, evaluated, tuple));
+    }
+    scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let (best_fixpoint, best_evaluated, best_tuple) = *scored.first()?;
+    let runner_up_fixpoint = scored.get(1).map(|entry| entry.0).unwrap_or(0);
+    (best_fixpoint * 2 >= best_evaluated && best_fixpoint > runner_up_fixpoint)
+        .then(|| best_tuple.clone())
+}
+
 fn closes_to_gobjects_slot(
     memory: &impl crate::memory::MemoryReader,
     decrypt: &impl crate::decrypt::PointerDecrypt,
@@ -5174,6 +5268,22 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
         ),
         [tuple] => Ok(tuple.clone()),
         tuples => {
+            // Complete UObject tuples can survive in Class/Outer role-swapped
+            // pairs because metaclass-closure and acyclic-outer are symmetric
+            // for two fields that both hold registered UObject pointers. The
+            // UObject Class field carries an additional invariant the Outer
+            // field does not: `Class-of-Class` converges to the self-classing
+            // metaclass (UClass), so the distinct `Class^2` set over a bounded
+            // cohort is tiny, while an Outer-misassignment's `outer-of-outer`
+            // fans out across many packages. Prefer the strictly most
+            // convergent tuple; if no unique winner exists, keep the typed
+            // ambiguity. This runs only when more than one tuple survives, so
+            // it never overrides an already-unique layout.
+            if let Some(resolved) =
+                select_metaclass_convergent_tuple(memory, decrypt, module_base, names, tuples)
+            {
+                return Ok(resolved);
+            }
             let summaries = tuples
                 .iter()
                 .enumerate()

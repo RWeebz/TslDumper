@@ -1386,10 +1386,10 @@ impl TuiState {
                             self.expanded_packages.insert(package);
                         }
                     }
-                    BrowserIdentity::Aggregate(identity) => {
-                        if !self.expanded_aggregates.remove(&identity) {
-                            self.expanded_aggregates.insert(identity);
-                        }
+                    BrowserIdentity::Aggregate(identity)
+                        if !self.expanded_aggregates.remove(&identity) =>
+                    {
+                        self.expanded_aggregates.insert(identity);
                     }
                     _ => {}
                 }

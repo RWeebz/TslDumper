@@ -1255,7 +1255,7 @@ reflection:
           owner: SkeletalMeshComponent
           property: GlobalAnimRateScale
 external_consumer_coverage:
-  version: 5
+  version: 6
   entries:
     - external_name: XENUINE_DECRYPT
       kind: canonical_item
@@ -1381,7 +1381,7 @@ external_consumer_coverage:
       kind: canonical_item
       item: ACTOR_ROOT_COMPONENT_POSITION
       authority: runtime_semantic_discovery
-    - external_name: COMPONENT_VELOCITY
+    - external_name: LAST_UPDATE_VELOCITY
       kind: unresolved
       discovery: component_velocity
       missing_authority: runtime_semantic_discovery
@@ -1568,6 +1568,34 @@ external_consumer_coverage:
       kind: unresolved
       discovery: mortar_entity
       missing_authority: runtime_semantic_discovery
+    - external_name: DROPPED_ITEM_ITEM
+      kind: canonical_item
+      item: DROPPED_ITEM
+      authority: g_objects_reflection
+    - external_name: ITEM_PACKAGE_ITEMS
+      kind: canonical_item
+      item: ITEM_PACKAGE_ITEMS
+      authority: g_objects_reflection
+    - external_name: DROPPED_ITEM_GROUP_MANAGER
+      kind: canonical_item
+      item: DROPPED_ITEM_GROUP_MANAGER
+      authority: g_objects_reflection
+    - external_name: DROPPED_ITEM_GROUP_COMPONENT_ITEM
+      kind: canonical_item
+      item: DROPPED_ITEM_GROUP_COMPONENT_ITEM
+      authority: g_objects_reflection
+    - external_name: ACTOR_BLUEPRINT_CREATED_COMPONENTS
+      kind: canonical_item
+      item: ACTOR_BLUEPRINT_CREATED_COMPONENTS
+      authority: g_objects_reflection
+    - external_name: ACTOR_INSTANCE_COMPONENTS
+      kind: canonical_item
+      item: ACTOR_INSTANCE_COMPONENTS
+      authority: g_objects_reflection
+    - external_name: SCENE_COMPONENT_ATTACH_CHILDREN
+      kind: canonical_item
+      item: SCENE_COMPONENT_ATTACH_CHILDREN
+      authority: g_objects_reflection
 layout:
   groups:
     - name: Core

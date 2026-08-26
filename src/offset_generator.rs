@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 pub const SELECTION_SCHEMA_VERSION: u32 = 12;
 pub const OFFSETS_PROVENANCE_SCHEMA_VERSION: u32 = 4;
 
-pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 5;
+pub const EXTERNAL_CONSUMER_COVERAGE_VERSION: u32 = 6;
 
 const UOBJECT_LAYOUT_PROJECTION_ITEMS: &[&str] = &[
     "OBJECT_ID",
@@ -63,7 +63,7 @@ const RESERVED_AUTOMATIC_ALIASES: &[&str] = &[
     "ROOT_COMPONENT",
     "COMPONENT_TO_WORLD",
     "ACTOR_ROOT_COMPONENT_POSITION",
-    "COMPONENT_VELOCITY",
+    "LAST_UPDATE_VELOCITY",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,7 +309,7 @@ impl ExternalConsumerCoverageContract {
                     "ACTOR_ROOT_COMPONENT_POSITION",
                     Authority::RuntimeSemanticDiscovery,
                 ),
-                unresolved("COMPONENT_VELOCITY", RuntimeOffsetId::ComponentVelocity),
+                unresolved("LAST_UPDATE_VELOCITY", RuntimeOffsetId::ComponentVelocity),
                 canonical(
                     "CAMERA_CACHE_FOV",
                     "CAMERA_CACHE_FOV",
@@ -497,6 +497,41 @@ impl ExternalConsumerCoverageContract {
                 ),
                 unresolved("MORTAR_ROTATION", RuntimeOffsetId::MortarRotation),
                 unresolved("MORTAR_ENTITY", RuntimeOffsetId::MortarEntity),
+                canonical(
+                    "DROPPED_ITEM_ITEM",
+                    "DROPPED_ITEM",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "ITEM_PACKAGE_ITEMS",
+                    "ITEM_PACKAGE_ITEMS",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "DROPPED_ITEM_GROUP_MANAGER",
+                    "DROPPED_ITEM_GROUP_MANAGER",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "DROPPED_ITEM_GROUP_COMPONENT_ITEM",
+                    "DROPPED_ITEM_GROUP_COMPONENT_ITEM",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "ACTOR_BLUEPRINT_CREATED_COMPONENTS",
+                    "ACTOR_BLUEPRINT_CREATED_COMPONENTS",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "ACTOR_INSTANCE_COMPONENTS",
+                    "ACTOR_INSTANCE_COMPONENTS",
+                    Authority::GObjectsReflection,
+                ),
+                canonical(
+                    "SCENE_COMPONENT_ATTACH_CHILDREN",
+                    "SCENE_COMPONENT_ATTACH_CHILDREN",
+                    Authority::GObjectsReflection,
+                ),
             ],
         }
     }
@@ -1815,7 +1850,7 @@ fn add_runtime_constant(
             ),
         ),
         (RuntimeOffsetId::ComponentVelocity, RuntimeDiscoveryValue::MemberOffset { offset }) => (
-            "COMPONENT_VELOCITY",
+            "LAST_UPDATE_VELOCITY",
             GeneratedValue::U64(u64::from(*offset)),
         ),
         (RuntimeOffsetId::BoneArray, RuntimeDiscoveryValue::MemberOffset { offset }) => {
@@ -2538,7 +2573,7 @@ mod tests {
     #[test]
     fn external_consumer_coverage_publishes_exact_adaptive_inventory_names() {
         let contract = ExternalConsumerCoverageContract::external_address_table_v5();
-        assert_eq!(contract.entries.len(), 77);
+        assert_eq!(contract.entries.len(), 84);
         validate_external_consumer_coverage(&contract).unwrap();
         for exact_name in [
             "INVENTORY_FACADE",
