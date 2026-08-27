@@ -6,6 +6,7 @@ runtime_targets:
   - root_component
   - component_transform
   - projectile_explode_state
+  - item_definition
 aggregate_identities:
   - name: MORTAR_PAWN
     selector:
@@ -1573,6 +1574,10 @@ external_consumer_coverage:
       kind: canonical_item
       item: DROPPED_ITEM
       authority: g_objects_reflection
+    - external_name: ITEM_DEFINITION
+      kind: canonical_item
+      item: ITEM_DEFINITION
+      authority: runtime_semantic_discovery
     - external_name: ITEM_PACKAGE_ITEMS
       kind: canonical_item
       item: ITEM_PACKAGE_ITEMS
@@ -1732,6 +1737,8 @@ layout:
         - DROPPED_ITEM
         - ITEM_PACKAGE_ITEMS
         - ITEM_TABLE_ROW_DROPPED_ITEM_MESH_DATA
+        - ITEM_DEFINITION_RECIPE
+        - ITEM_DEFINITION
         - ITEM_DEFINITION_ID
         - ITEM_ROW_ITEM_NAME
         - ITEM_ROW_ITEM_DETAILED_NAME

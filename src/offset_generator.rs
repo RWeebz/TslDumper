@@ -507,6 +507,11 @@ impl ExternalConsumerCoverageContract {
                     Authority::GObjectsReflection,
                 ),
                 canonical(
+                    "ITEM_DEFINITION",
+                    "ITEM_DEFINITION",
+                    Authority::RuntimeSemanticDiscovery,
+                ),
+                canonical(
                     "ITEM_PACKAGE_ITEMS",
                     "ITEM_PACKAGE_ITEMS",
                     Authority::GObjectsReflection,
@@ -1868,6 +1873,9 @@ fn add_runtime_constant(
             RuntimeOffsetId::ProjectileExplodeState,
             RuntimeDiscoveryValue::MemberOffset { offset },
         ) => ("EXPLODE_STATE", GeneratedValue::U64(u64::from(*offset))),
+        (RuntimeOffsetId::ItemDefinition, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+            ("ITEM_DEFINITION", GeneratedValue::U64(u64::from(*offset)))
+        }
         _ => anyhow::bail!(
             "runtime discovery {:?} contained an incompatible typed value",
             record.id
@@ -2581,7 +2589,7 @@ mod tests {
     #[test]
     fn external_consumer_coverage_publishes_exact_adaptive_inventory_names() {
         let contract = ExternalConsumerCoverageContract::external_address_table_v5();
-        assert_eq!(contract.entries.len(), 84);
+        assert_eq!(contract.entries.len(), 85);
         validate_external_consumer_coverage(&contract).unwrap();
         for exact_name in [
             "INVENTORY_FACADE",

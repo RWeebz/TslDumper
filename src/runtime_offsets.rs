@@ -3106,6 +3106,173 @@ pub fn discover_projectile_explode_state(
     }
 }
 
+/// Byte-mask that recognizes a single UItem override-float getter/setter
+/// prelude. The eight sibling members at UItem's override-float cluster share
+/// this exact 18-byte prefix; only bytes 3..7 (the ItemDefinition-pointer
+/// disp32) vary between builds, and every match on 2608.1.2.7 carries
+/// `B0 00 00 00`. Any disp32 falling in this slot names the same field.
+const ITEM_DEFINITION_PATTERN: [u8; 18] = [
+    0x48, 0x8B, 0x81, // mov rax, qword ptr [rcx + disp32]
+    0x00, 0x00, 0x00, 0x00, // wildcarded disp32
+    0x48, 0x85, 0xC0, // test rax, rax
+    0x74, 0x0C, // jz +0x0C (short forward)
+    0x80, 0x78, 0x1F, 0x01, // cmp byte ptr [rax + 0x1F], 0x01
+    0x75, 0x06, // jnz +0x06 (short forward)
+];
+const ITEM_DEFINITION_MASK: [bool; 18] = [
+    true, true, true, // opcode + ModR/M
+    false, false, false, false, // disp32 wildcarded
+    true, true, true, // test rax, rax
+    true, true, // jz +0x0C
+    true, true, true, true, // cmp byte [rax+0x1F], 0x01
+    true, true, // jnz +0x06
+];
+const ITEM_DEFINITION_DISPLACEMENT_OFFSET: usize = 3;
+const MAX_ITEM_DEFINITION_OFFSET: u32 = 0x2000;
+
+/// Scan `.text` for the UItem override-float getter/setter prelude and return
+/// the number of examined clusters plus the distinct ItemDefinition-pointer
+/// displacements they carry. Matching the exact null-guard shape and the
+/// `cmp byte [rax+0x1F], 0x01` flag read keeps the base register exact —
+/// unrelated `mov rax, [rcx+X]` sites cannot satisfy the eleven-byte suffix.
+fn scan_item_definition_offsets(module: &crate::bootstrap::CapturedModule) -> (u32, BTreeSet<u32>) {
+    let Some(section) = module
+        .sections
+        .iter()
+        .find(|section| section.name == ".text")
+    else {
+        return (0, BTreeSet::new());
+    };
+    let bytes = &section.bytes;
+    if bytes.len() < ITEM_DEFINITION_PATTERN.len() {
+        return (0, BTreeSet::new());
+    }
+    let mut examined = 0u32;
+    let mut offsets = BTreeSet::new();
+    let mut cursor = 0usize;
+    let end = bytes.len().saturating_sub(ITEM_DEFINITION_PATTERN.len());
+    while cursor <= end {
+        let window = &bytes[cursor..cursor + ITEM_DEFINITION_PATTERN.len()];
+        if ITEM_DEFINITION_MASK
+            .iter()
+            .zip(window.iter().zip(ITEM_DEFINITION_PATTERN.iter()))
+            .all(|(&keep, (&actual, &expected))| !keep || actual == expected)
+        {
+            let disp_bytes: [u8; 4] = window
+                [ITEM_DEFINITION_DISPLACEMENT_OFFSET..ITEM_DEFINITION_DISPLACEMENT_OFFSET + 4]
+                .try_into()
+                .expect("18-byte window covers the 4-byte disp32");
+            let displacement = u32::from_le_bytes(disp_bytes);
+            examined = examined.saturating_add(1);
+            if displacement > 0 && displacement < MAX_ITEM_DEFINITION_OFFSET {
+                offsets.insert(displacement);
+            }
+        }
+        cursor += 1;
+    }
+    (examined, offsets)
+}
+
+/// Recover the unreflected `UItem::ItemDefinition` native pointer offset.
+///
+/// The field is a pointer to a `UDataAsset` whose reflected `ItemID` `FName`
+/// lives at +0x240 on the target side; the pointer itself is a native member,
+/// so no reflected sibling exists on the `UItem` side to sample. It is instead
+/// code-anchored: UItem emits an override-float getter/setter cluster (four
+/// pairs on 2608.1.2.7) that loads `[rcx + ItemDefinition]`, null-checks the
+/// pointer, then either returns the definition's overridden value or falls
+/// back to a movss from the item's own default. Requiring exactly one distinct
+/// displacement across every match keeps the result fail-closed. See
+/// `docs/research/tslgame-2608-1-2-7-item-definition-signature-recipe-20260827.md`.
+pub fn discover_item_definition(
+    module: &crate::bootstrap::CapturedModule,
+    snapshot: &SdkSnapshot,
+) -> RuntimeDiscoveryRecord {
+    let build = snapshot.provenance.build.clone();
+    let capture_id = snapshot.provenance.capture_id.clone();
+    let unsupported = |diagnostic: String, examined: u32, viable: u32| RuntimeDiscoveryRecord {
+        id: RuntimeOffsetId::ItemDefinition,
+        outcome: DiscoveryOutcome::Unsupported { diagnostic },
+        build: build.clone(),
+        capture_id: capture_id.clone(),
+        runtime_refresh_id: None,
+        accounting: CandidateAccounting {
+            examined,
+            viable,
+            accepted: 0,
+        },
+        anchors: Vec::new(),
+        validations: Vec::new(),
+        dependencies: Vec::new(),
+        path: None,
+    };
+
+    let (examined, offsets) = scan_item_definition_offsets(module);
+    match offsets.iter().copied().collect::<Vec<_>>().as_slice() {
+        [] => unsupported(
+            format!(
+                "no UItem override-float getter/setter cluster (`mov rax,[rcx+disp32]; test; jz; cmp byte [rax+0x1F],1; jnz`) matches across {examined} examined code sites"
+            ),
+            examined,
+            0,
+        ),
+        [offset] => {
+            let offset = *offset;
+            RuntimeDiscoveryRecord {
+                id: RuntimeOffsetId::ItemDefinition,
+                outcome: DiscoveryOutcome::Unique {
+                    value: RuntimeDiscoveryValue::MemberOffset { offset },
+                },
+                build,
+                capture_id,
+                runtime_refresh_id: None,
+                accounting: CandidateAccounting {
+                    examined,
+                    viable: 1,
+                    accepted: 1,
+                },
+                anchors: vec![
+                    SemanticAnchor::ExactClassName {
+                        full_name: "/Script/TslGame.Item".into(),
+                    },
+                    SemanticAnchor::RuntimeValueInvariant {
+                        description: format!(
+                            "the UItem override-float getter/setter prelude `mov rax,[rcx+0x{offset:X}]; test rax,rax; jz +0x0C; cmp byte [rax+0x1F],0x01; jnz +0x06` loads the ItemDefinition pointer under a null-guard that dereferences the loaded pointer, proving the field is a raw pointer at UItem+0x{offset:X}"
+                        ),
+                    },
+                ],
+                validations: vec![ValidationEvidence {
+                    predicate: ValidationPredicate::CandidateExecutableStructure,
+                    sample_count: 1,
+                    passed_count: 1,
+                    detail: format!(
+                        "exactly one distinct pointer displacement (0x{offset:X}) survives across {examined} UItem override-float getter/setter clusters"
+                    ),
+                }],
+                dependencies: Vec::new(),
+                path: Some(RuntimePathRecipe {
+                    edges: vec![RuntimePathEdge {
+                        source: RuntimePathRole::Actor,
+                        destination: RuntimePathRole::ItemDefinition,
+                        location: RuntimePathLocation::MemberOffset(offset),
+                        pointer_recipe: RuntimePointerRecipe::Raw,
+                        transition: RuntimeTransitionKind::Pointer,
+                    }],
+                    array: None,
+                }),
+            }
+        }
+        ambiguous => unsupported(
+            format!(
+                "{} distinct pointer displacements survived the UItem override-float getter/setter scan; the ItemDefinition owner is ambiguous",
+                ambiguous.len()
+            ),
+            examined,
+            u32::try_from(ambiguous.len()).unwrap_or(u32::MAX),
+        ),
+    }
+}
+
 #[cfg(test)]
 pub fn discover_component_velocity(
     epoch_one: &impl MemoryReader,
@@ -6427,6 +6594,112 @@ mod tests {
         let module = projectile_module(text);
         let record = discover_projectile_explode_state(&module, &snapshot);
         assert!(record.outcome.value().is_none());
+    }
+
+    fn item_snapshot() -> SdkSnapshot {
+        let (build, capture_id) = provenance();
+        SdkSnapshot {
+            provenance: SdkProvenance { build, capture_id },
+            ..SdkSnapshot::default()
+        }
+    }
+
+    /// Emit one UItem override-float getter/setter prelude: the 18-byte
+    /// `mov rax,[rcx+disp]; test rax,rax; jz +0xC; cmp byte [rax+0x1F],1; jnz +6`
+    /// pattern. Bytes 3-6 carry the wildcarded ItemDefinition displacement.
+    fn item_definition_cluster(definition_offset: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x48, 0x8B, 0x81]);
+        bytes.extend_from_slice(&definition_offset.to_le_bytes());
+        bytes.extend_from_slice(&[
+            0x48, 0x85, 0xC0, // test rax, rax
+            0x74, 0x0C, // jz +0x0C
+            0x80, 0x78, 0x1F, 0x01, // cmp byte [rax+0x1F], 1
+            0x75, 0x06, // jnz +0x06
+        ]);
+        bytes
+    }
+
+    #[test]
+    fn item_definition_is_code_anchored_by_the_uitem_override_float_cluster() {
+        let snapshot = item_snapshot();
+        let module = projectile_module(item_definition_cluster(0xB0));
+        let record = discover_item_definition(&module, &snapshot);
+        assert_eq!(record.id, RuntimeOffsetId::ItemDefinition);
+        assert_eq!(
+            record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0xB0 })
+        );
+        assert_eq!(record.accounting.examined, 1);
+        assert_eq!(record.accounting.viable, 1);
+        assert_eq!(record.accounting.accepted, 1);
+        let path = record
+            .path
+            .as_ref()
+            .expect("unique record carries a detached path recipe");
+        assert_eq!(path.edges.len(), 1);
+        assert_eq!(path.edges[0].source, RuntimePathRole::Actor);
+        assert_eq!(path.edges[0].destination, RuntimePathRole::ItemDefinition);
+        assert_eq!(
+            path.edges[0].location,
+            RuntimePathLocation::MemberOffset(0xB0)
+        );
+        assert_eq!(path.edges[0].transition, RuntimeTransitionKind::Pointer);
+        assert!(path.array.is_none());
+        assert!(!record.validations.is_empty());
+        for validation in &record.validations {
+            assert!(validation.sample_count > 0);
+            assert_eq!(validation.passed_count, validation.sample_count);
+            assert!(!validation.detail.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn item_definition_accepts_multiple_matching_getter_pairs_that_agree_on_offset() {
+        // Eight sibling UItem getters share the same displacement on 2608.1.2.7.
+        // The detector must accept the cluster as long as every match agrees.
+        let snapshot = item_snapshot();
+        let mut text = Vec::new();
+        for _ in 0..3 {
+            text.extend(item_definition_cluster(0xB0));
+            text.extend_from_slice(&[0x90; 8]);
+        }
+        let module = projectile_module(text);
+        let record = discover_item_definition(&module, &snapshot);
+        assert_eq!(
+            record.outcome.value(),
+            Some(&RuntimeDiscoveryValue::MemberOffset { offset: 0xB0 })
+        );
+        assert_eq!(record.accounting.examined, 3);
+        assert_eq!(record.accounting.accepted, 1);
+    }
+
+    #[test]
+    fn item_definition_is_missing_without_a_matching_code_cluster() {
+        let snapshot = item_snapshot();
+        // Only the opcode prefix, no null-guard tail — the detector must
+        // reject as a typed omission and never publish an offset.
+        let text = vec![0x48, 0x8B, 0x81, 0xB0, 0x00, 0x00, 0x00, 0x90, 0x90];
+        let module = projectile_module(text);
+        let record = discover_item_definition(&module, &snapshot);
+        assert!(record.outcome.value().is_none());
+        assert_eq!(record.accounting.accepted, 0);
+    }
+
+    #[test]
+    fn item_definition_is_ambiguous_when_two_distinct_displacements_survive() {
+        // Two sibling clusters with different disp32 values means the code
+        // grammar no longer names a single field. Fail closed — never guess.
+        let snapshot = item_snapshot();
+        let mut text = item_definition_cluster(0xB0);
+        text.extend_from_slice(&[0x90; 8]);
+        text.extend(item_definition_cluster(0xA8));
+        let module = projectile_module(text);
+        let record = discover_item_definition(&module, &snapshot);
+        assert!(record.outcome.value().is_none());
+        assert_eq!(record.accounting.examined, 2);
+        assert_eq!(record.accounting.viable, 2);
+        assert_eq!(record.accounting.accepted, 0);
     }
 
     #[test]

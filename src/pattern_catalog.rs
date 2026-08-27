@@ -62,10 +62,11 @@ pub enum PatternTargetKind {
     GWorld,
     ProjectileWarning,
     LastUpdateVelocity,
+    ItemDefinition,
 }
 
 impl PatternTargetKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::XeDecrypt,
         Self::GNames,
         Self::GObjects,
@@ -74,6 +75,7 @@ impl PatternTargetKind {
         Self::GWorld,
         Self::ProjectileWarning,
         Self::LastUpdateVelocity,
+        Self::ItemDefinition,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -86,6 +88,7 @@ impl PatternTargetKind {
             Self::GWorld => "g_world",
             Self::ProjectileWarning => "projectile_warning",
             Self::LastUpdateVelocity => "last_update_velocity",
+            Self::ItemDefinition => "item_definition",
         }
     }
 }
@@ -132,6 +135,10 @@ pub enum PatternDecoderKind {
     ProjectileWarningV1,
     /// Locates LastUpdateVelocity (FVector) from SceneComponent code.
     LastUpdateVelocityV1,
+    /// Locates the UItem native ItemDefinition pointer offset from the
+    /// override-float getter/setter cluster. See
+    /// `docs/research/tslgame-2608-1-2-7-item-definition-signature-recipe-20260827.md`.
+    ItemDefinitionV1,
 }
 
 impl PatternDecoderKind {
@@ -167,6 +174,7 @@ impl PatternDecoderKind {
                     Self::LastUpdateVelocityV1,
                     PatternTargetKind::LastUpdateVelocity
                 )
+                | (Self::ItemDefinitionV1, PatternTargetKind::ItemDefinition)
         )
     }
 }
@@ -497,6 +505,7 @@ fn parse_target(value: &str) -> anyhow::Result<PatternTargetKind> {
         "g_world" => Ok(PatternTargetKind::GWorld),
         "projectile_warning" => Ok(PatternTargetKind::ProjectileWarning),
         "last_update_velocity" => Ok(PatternTargetKind::LastUpdateVelocity),
+        "item_definition" => Ok(PatternTargetKind::ItemDefinition),
         _ => anyhow::bail!("{value}"),
     }
 }
@@ -517,6 +526,7 @@ fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
         "g_world_direct_store_v1" => Ok(PatternDecoderKind::GWorldDirectStoreV1),
         "projectile_warning_v1" => Ok(PatternDecoderKind::ProjectileWarningV1),
         "last_update_velocity_v1" => Ok(PatternDecoderKind::LastUpdateVelocityV1),
+        "item_definition_v1" => Ok(PatternDecoderKind::ItemDefinitionV1),
         _ => anyhow::bail!("{value}"),
     }
 }
@@ -2022,6 +2032,11 @@ patterns:
     aob: "F3 0F 58 87 E0 03 00 00"
     decoder: last_update_velocity_v1
     max_matches: 1
+  - id: item-definition-primary
+    target: item_definition
+    aob: "48 8B 81 ?? ?? ?? ?? 48 85 C0 74 0C 80 78 1F 01 75 06"
+    decoder: item_definition_v1
+    max_matches: 8
 "#
         .into()
     }
@@ -2033,7 +2048,7 @@ patterns:
             .validate()
             .unwrap();
         catalog.require_capture_coverage().unwrap();
-        assert_eq!(catalog.entries().len(), 8);
+        assert_eq!(catalog.entries().len(), 9);
     }
 
     #[test]
@@ -2497,6 +2512,7 @@ patterns:
                 PatternTargetKind::ReflectionLayout,
                 PatternTargetKind::ProjectileWarning,
                 PatternTargetKind::LastUpdateVelocity,
+                PatternTargetKind::ItemDefinition,
             ]
         );
         let error = draft
@@ -2509,6 +2525,7 @@ patterns:
         assert!(error.contains("reflection_layout"));
         assert!(error.contains("projectile_warning"));
         assert!(error.contains("last_update_velocity"));
+        assert!(error.contains("item_definition"));
         assert!(draft.catalog().entries().iter().all(|entry| {
             !entry.aob.contains("0x")
                 && !entry.id.contains('.')

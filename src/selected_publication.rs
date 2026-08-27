@@ -363,6 +363,9 @@ pub enum PublishedTargetRecipe {
     ProjectileExplodeState {
         path: PublishedPathRecipe,
     },
+    ItemDefinition {
+        path: PublishedPathRecipe,
+    },
 }
 
 impl From<&RuntimePathRecipe> for PublishedPathRecipe {
@@ -465,6 +468,9 @@ impl PublishedTargetRecipe {
             },
             RuntimeTargetRecipe::ProjectileExplodeState { path } => {
                 Self::ProjectileExplodeState { path: path.into() }
+            }
+            RuntimeTargetRecipe::ItemDefinition { path } => {
+                Self::ItemDefinition { path: path.into() }
             }
         };
         if !published_recipe_matches_target(&published, target) {
@@ -1912,6 +1918,18 @@ fn add_runtime_aliases(
             RuntimePathRole::ProjectileExplodeState,
         )?;
     }
+    if request.includes(RuntimeDiscoveryTargetId::ItemDefinition) {
+        add_runtime_edge_alias(
+            snapshot,
+            request,
+            items,
+            "ITEM_DEFINITION",
+            RuntimeDiscoveryTargetId::ItemDefinition,
+            RuntimeOffsetId::ItemDefinition,
+            RuntimePathRole::Actor,
+            RuntimePathRole::ItemDefinition,
+        )?;
+    }
     Ok(())
 }
 
@@ -2660,6 +2678,9 @@ fn validate_catalog(catalog: &SelectedOffsetCatalog) -> anyhow::Result<()> {
                 RuntimePathRole::Actor,
                 RuntimePathRole::ProjectileExplodeState,
             ),
+            ("ITEM_DEFINITION", RuntimeOffsetId::ItemDefinition) => {
+                (RuntimePathRole::Actor, RuntimePathRole::ItemDefinition)
+            }
             _ => anyhow::bail!("selected catalog contains an unknown Runtime Offset Alias {name}"),
         };
         if (edge.source, edge.destination) != expected_roles || u64::from(offset.0) != value.0 {
@@ -3248,6 +3269,9 @@ fn missing_authority_diagnostic(discovery: RuntimeOffsetId) -> String {
         RuntimeOffsetId::MortarEntity => {
             "Mortar Entity has no established owner/path and therefore no admissible Runtime Semantic Discovery recipe"
         }
+        RuntimeOffsetId::ItemDefinition => {
+            "Item Definition requires a UItem override-float getter/setter code cluster and has no accepted Runtime Semantic Discovery record"
+        }
         _ => "the requested item has no accepted current-invocation authority",
     }
     .into()
@@ -3503,6 +3527,9 @@ fn validate_published_path(
             RuntimePathRole::Actor,
             RuntimePathRole::ProjectileExplodeState,
         ),
+        RuntimeOffsetId::ItemDefinition => {
+            (RuntimePathRole::Actor, RuntimePathRole::ItemDefinition)
+        }
         _ => anyhow::bail!("selected catalog contains unsupported recipe discovery {id:?}"),
     };
     if !path
@@ -3649,7 +3676,7 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PointerRecipe { Raw, Xe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum PathRole { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ, ProjectileExplodeState }\n\
+         pub enum PathRole { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ, ProjectileExplodeState, ItemDefinition }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum PathLocation { ModuleRva(u32), StorageRva(u32), MemberOffset(u32) }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -3663,9 +3690,9 @@ pub fn render_rust(catalog: &SelectedOffsetCatalog) -> anyhow::Result<Vec<u8>> {
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct PathRecipe { pub edges: &'static [PathEdge], pub array: Option<ArrayGeometry> }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum RuntimeTarget { ActorList, ActorGcList, PlayerController, LocalPawn, CameraManager, RootComponent, ComponentTransform, ProjectileExplodeState }\n\
+         pub enum RuntimeTarget { ActorList, ActorGcList, PlayerController, LocalPawn, CameraManager, RootComponent, ComponentTransform, ProjectileExplodeState, ItemDefinition }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum RuntimeDiscovery { ActorsArray, ActorsForGc, GameInstance, LocalPlayers, PlayerController, AcknowledgedPawn, ControllerPawn, PlayerCameraManager, RootComponent, ComponentToWorld, RootComponentTranslation, ProjectileExplodeState }\n\
+         pub enum RuntimeDiscovery { ActorsArray, ActorsForGc, GameInstance, LocalPlayers, PlayerController, AcknowledgedPawn, ControllerPawn, PlayerCameraManager, RootComponent, ComponentToWorld, RootComponentTranslation, ProjectileExplodeState, ItemDefinition }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct DiscoveryPath { pub discovery: RuntimeDiscovery, pub path: PathRecipe }\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
@@ -4026,7 +4053,7 @@ pub fn render_runtime_sdk(
          // Native runtime fields remain separate from reflected Engine_classes.h.\n\
          namespace dumper::runtime_sdk {\n\
          enum class PointerRecipe : std::uint8_t { Raw, Xe };\n\n\
-         enum class PathRole : std::uint8_t { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ, ProjectileExplodeState };\n\
+         enum class PathRole : std::uint8_t { Module, World, Level, GameInstance, LocalPlayers, LocalPlayer, PlayerController, AcknowledgedPawn, ControllerPawn, Pawn, PlayerCameraManager, NativeActorContainer, ActorArray, ActorGcArray, Actor, RootComponent, SceneComponent, ComponentTransform, RootComponentTranslation, ComponentVelocity, BoneArray, TrajectoryGravityZ, ProjectileExplodeState, ItemDefinition };\n\
          enum class LocationKind : std::uint8_t { ModuleRva, MemberOffset };\n\
          enum class Transition : std::uint8_t { ModuleStorage, UObject, NativeContainer, Inline, Pointer, Array };\n\
          enum class ArrayOwner : std::uint8_t { UObject, NativeContainer, Inline };\n\n\
@@ -4446,6 +4473,9 @@ fn published_recipe_matches_target(
         ) | (
             PublishedTargetRecipe::ProjectileExplodeState { .. },
             RuntimeDiscoveryTargetId::ProjectileExplodeState
+        ) | (
+            PublishedTargetRecipe::ItemDefinition { .. },
+            RuntimeDiscoveryTargetId::ItemDefinition
         )
     )
 }
@@ -4491,6 +4521,9 @@ fn published_discovery_paths(
         ],
         PublishedTargetRecipe::ProjectileExplodeState { path } => {
             vec![(RuntimeOffsetId::ProjectileExplodeState, path)]
+        }
+        PublishedTargetRecipe::ItemDefinition { path } => {
+            vec![(RuntimeOffsetId::ItemDefinition, path)]
         }
     }
 }
@@ -5060,6 +5093,47 @@ mod tests {
                 array: None,
             });
         }
+        // ItemDefinition: same shape — a code-anchored native offset promoted
+        // from the eager pass's typed omission to a Unique member-pointer edge.
+        {
+            let item = snapshot
+                .runtime_discoveries
+                .iter_mut()
+                .find(|record| record.id == RuntimeOffsetId::ItemDefinition)
+                .unwrap();
+            item.outcome = DiscoveryOutcome::Unique {
+                value: RuntimeDiscoveryValue::MemberOffset { offset: 0xB0 },
+            };
+            item.accounting = CandidateAccounting {
+                examined: 8,
+                viable: 1,
+                accepted: 1,
+            };
+            item.anchors = vec![
+                SemanticAnchor::ExactClassName {
+                    full_name: "/Script/TslGame.Item".into(),
+                },
+                SemanticAnchor::RuntimeValueInvariant {
+                    description: "UItem override-float getter/setter prelude null-guards the loaded ItemDefinition pointer".into(),
+                },
+            ];
+            item.validations = vec![ValidationEvidence {
+                predicate: ValidationPredicate::CandidateExecutableStructure,
+                sample_count: 1,
+                passed_count: 1,
+                detail: "exactly one distinct pointer displacement survives across the UItem override-float cluster".into(),
+            }];
+            item.path = Some(RuntimePathRecipe {
+                edges: vec![RuntimePathEdge {
+                    source: RuntimePathRole::Actor,
+                    destination: RuntimePathRole::ItemDefinition,
+                    location: RuntimePathLocation::MemberOffset(0xB0),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: RuntimeTransitionKind::Pointer,
+                }],
+                array: None,
+            });
+        }
         snapshot.populate_test_declaration_relationships();
         eagerize_capture(&mut snapshot);
 
@@ -5069,6 +5143,7 @@ mod tests {
             RuntimeDiscoveryTargetId::RootComponent,
             RuntimeDiscoveryTargetId::ComponentTransform,
             RuntimeDiscoveryTargetId::ProjectileExplodeState,
+            RuntimeDiscoveryTargetId::ItemDefinition,
         ]
         .into_iter()
         .collect();
@@ -5758,7 +5833,7 @@ mod tests {
         assert!(rust.contains(
             "pub const RECENTLY_RENDERED_MASK: PropertyBoolMask = PropertyBoolMask(0x4);"
         ));
-        assert_eq!(coverage.entries.len(), 84);
+        assert_eq!(coverage.entries.len(), 85);
         assert_eq!(
             catalog
                 .items
@@ -6016,7 +6091,7 @@ mod tests {
         let coverage_report = report
             .external_consumer_coverage
             .expect("Discovery Report contains External Consumer Coverage");
-        assert_eq!(coverage_report.entries.len(), 84);
+        assert_eq!(coverage_report.entries.len(), 85);
         assert_eq!(
             coverage_report
                 .entries

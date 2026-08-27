@@ -1824,8 +1824,8 @@ mod tests {
             events: Rc<RefCell<Vec<String>>>,
             eager_calls: Cell<u32>,
             gworld_calls: Cell<u32>,
-            attempts: RefCell<[u32; 8]>,
-            reads: RefCell<[u32; 8]>,
+            attempts: RefCell<[u32; 9]>,
+            reads: RefCell<[u32; 9]>,
         }
         impl FakeCaptureAdapter {
             fn capture_eager(&self) {
@@ -1855,8 +1855,8 @@ mod tests {
             events: events.clone(),
             eager_calls: Cell::new(0),
             gworld_calls: Cell::new(0),
-            attempts: RefCell::new([0; 8]),
-            reads: RefCell::new([0; 8]),
+            attempts: RefCell::new([0; 9]),
+            reads: RefCell::new([0; 9]),
         };
         let attachment = AttachmentProbe(events.clone());
         let (_, decision) = coordinate_eager_runtime_and_detached_selection(
@@ -1879,8 +1879,8 @@ mod tests {
 
         assert_eq!(adapter.eager_calls.get(), 1);
         assert_eq!(adapter.gworld_calls.get(), 1);
-        assert_eq!(*adapter.attempts.borrow(), [1; 8]);
-        assert_eq!(*adapter.reads.borrow(), [1, 0, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(*adapter.attempts.borrow(), [1; 9]);
+        assert_eq!(*adapter.reads.borrow(), [1, 0, 1, 1, 1, 1, 1, 1, 1]);
         assert_eq!(
             events.borrow().as_slice(),
             [
@@ -1898,6 +1898,7 @@ mod tests {
                 "target::RootComponent",
                 "target::ComponentTransform",
                 "target::ProjectileExplodeState",
+                "target::ItemDefinition",
                 "detach",
                 "selection",
                 "publish",

@@ -368,6 +368,7 @@ pub enum RuntimeOffsetId {
     ProjectileExplodeState,
     MortarRotation,
     MortarEntity,
+    ItemDefinition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -888,6 +889,7 @@ pub enum RuntimePathRole {
     BoneArray,
     TrajectoryGravityZ,
     ProjectileExplodeState,
+    ItemDefinition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1009,6 +1011,9 @@ pub enum RuntimeTargetRecipe {
     ProjectileExplodeState {
         path: RuntimePathRecipe,
     },
+    ItemDefinition {
+        path: RuntimePathRecipe,
+    },
 }
 
 impl RuntimeTargetRecipe {
@@ -1074,6 +1079,9 @@ impl RuntimeTargetRecipe {
             ],
             Self::ProjectileExplodeState { path } => {
                 vec![(RuntimeOffsetId::ProjectileExplodeState, path)]
+            }
+            Self::ItemDefinition { path } => {
+                vec![(RuntimeOffsetId::ItemDefinition, path)]
             }
         }
     }
@@ -1166,6 +1174,9 @@ impl RuntimeTargetRecipe {
                 Self::ProjectileExplodeState { path },
             ) => {
                 path.validate(RuntimeOffsetId::ProjectileExplodeState, build)?;
+            }
+            (RuntimeDiscoveryTargetId::ItemDefinition, Self::ItemDefinition { path }) => {
+                path.validate(RuntimeOffsetId::ItemDefinition, build)?;
             }
             _ => anyhow::bail!(
                 "Runtime Discovery Target {target:?} contains the wrong target-specific recipe"
@@ -1555,6 +1566,18 @@ impl RuntimePathRecipe {
                     );
                 }
             }
+            (RuntimeOffsetId::ItemDefinition, RuntimeDiscoveryValue::MemberOffset { offset }) => {
+                if !has_edge(
+                    RuntimePathRole::Actor,
+                    RuntimePathRole::ItemDefinition,
+                    *offset,
+                    Some(RuntimeTransitionKind::Pointer),
+                ) {
+                    anyhow::bail!(
+                        "ItemDefinition value does not agree with its pointer Actor-relative member edge"
+                    );
+                }
+            }
             _ => anyhow::bail!("runtime path shape is incompatible with its closed runtime value"),
         }
         Ok(())
@@ -1832,6 +1855,16 @@ impl RuntimePathRecipe {
                     location: MemberOffset(*offset),
                     pointer_recipe: RuntimePointerRecipe::Raw,
                     transition: Inline,
+                }],
+                None,
+            ),
+            (RuntimeOffsetId::ItemDefinition, RuntimeDiscoveryValue::MemberOffset { offset }) => (
+                vec![RuntimePathEdge {
+                    source: Actor,
+                    destination: ItemDefinition,
+                    location: MemberOffset(*offset),
+                    pointer_recipe: RuntimePointerRecipe::Raw,
+                    transition: Pointer,
                 }],
                 None,
             ),
@@ -2490,7 +2523,8 @@ impl RuntimeDiscoveryRecord {
                     | RuntimeOffsetId::ComponentVelocity
                     | RuntimeOffsetId::BoneArray
                     | RuntimeOffsetId::TrajectoryGravityZ
-                    | RuntimeOffsetId::ProjectileExplodeState,
+                    | RuntimeOffsetId::ProjectileExplodeState
+                    | RuntimeOffsetId::ItemDefinition,
                     RuntimeDiscoveryValue::MemberOffset { .. },
                 ) => {}
                 _ => anyhow::bail!(

@@ -1,37 +1,16 @@
 # TODO — TslGame Dumper (build 2608.1.2.7)
 
-_Last updated: 2026-08-26_
+_Last updated: 2026-08-28_
 
 ## Deferred: native offset live probes (blocked on live Cheat Engine probing)
 
-Both items below need a **live TslGame + Cheat Engine** code-anchor probe that
-we currently can't complete. They are code-anchored + reflection-validated
-Runtime Semantic Discovery detectors — never hardcoded (per `docs/CONTEXT.md`
-fail-closed policy). Detailed tickets already exist under
+The item below needs a **live TslGame + Cheat Engine** code-anchor probe
+that we currently can't complete. It is a code-anchored + reflection-validated
+Runtime Semantic Discovery detector — never hardcoded (per `docs/CONTEXT.md`
+fail-closed policy). A detailed ticket already exists under
 `.scratch/native-offset-detectors/issues/`.
 
-### 1. ACTIVE_SCOPE_SIDE  (tickets 03 → 04)
-- **Owner:** `TslGame.TslWeapon_Gun`. Type: 1-byte `EScopeType { Main=0, Right=1, Total=2, None=3 }`.
-- **Why not static:** the external consumer's `0xF98` (build 2608.1.1.67) is
-  inadmissible on 2608.1.2.7 — it lands on a reflected member; the gun class was
-  reshuffled, not rigidly translated. No offset can be carried forward.
-- **Known anchors (2608.1.2.7):** reflected `ScopingAttachPoint @ 0xB00`;
-  `EScopeType`-keyed maps `_48d730d9a3 @ 0xE50` and `_3d393f8215 @ 0xEC0`. The
-  active scope-side byte is the map key.
-- **Probe (03):** disassemble `.text` for reads of `[gun+0xE50]` / `[gun+0xEC0]`
-  (AOB `48 8D ?? 50 0E 00 00` / `48 8D ?? C0 0E 00 00`) and recover the adjacent
-  `cmp/mov byte [gun+X]` selector on the same base register; confirm the value
-  domain live (toggling a canted sight flips 0<->1). Record the true offset +
-  the anchor instruction. Also recover the true 2608.1.1.67 offset for a
-  known-good regression pair.
-- **Detector (04):** add `discover_active_scope_side` mirroring
-  `discover_projectile_explode_state` (reflection-anchor via `ScopingAttachPoint`,
-  recover the selector byte, exactly-one else typed `Unsupported`). Then the same
-  publish wiring EXPLODE_STATE now uses: `RuntimePathRole` + dedicated
-  `RuntimeDiscoveryTargetId` + `RuntimeTargetRecipe` + `build_target_outcome` +
-  `selected_publication` alias + coverage flip to `canonical`.
-
-### 2. ComponentVelocity → LAST_UPDATE_VELOCITY  (tickets 05 → 06)
+### 1. ComponentVelocity → LAST_UPDATE_VELOCITY  (tickets 05 → 06)
 - **Owner:** a `USceneComponent`-derived class. Resolve `0x374` (consumer's
   current value) vs the older `0x3E0` against the live 2608.1.2.7 image.
 - **Probe (05):** temporal — read the candidate field across two epochs and/or
@@ -44,7 +23,28 @@ fail-closed policy). Detailed tickets already exist under
   offset, then the same publish wiring as above so `LAST_UPDATE_VELOCITY` emits.
 
 **Reference:** `docs/research/tslgame-2608-1-2-7-native-scope-side-and-explode-state-20260826.md`
-and `.scratch/native-offset-detectors/issues/0{3,4,5,6}-*.md`.
+and `.scratch/native-offset-detectors/issues/0{5,6}-*.md`.
+
+## Done (2026-08-28)
+- **ACTIVE_SCOPE_SIDE — DROPPED.** In-game observation on 2608.1.2.7 shows
+  only `EScopeType::Main` is reachable this patch (canted-sight side-scope
+  toggling is not exercisable in the current build), so the byte carries no
+  discriminating value for downstream consumers and no detector is needed.
+  Static AoB anchoring hunt is documented at
+  `docs/research/tslgame-2608-1-2-7-active-scope-side-signature-recipe-20260828.md`
+  for future patches where side scopes return; tickets 03/04 will be revisited
+  then.
+
+## Done (2026-08-27)
+- **ITEM_DEFINITION = 0xB0** — code-anchored `ItemDefinition` detector
+  (`discover_item_definition` mirrors `discover_projectile_explode_state`)
+  published end-to-end into `output/2608.1.2.7/selected-offsets.rs:714` as
+  `NativeOffset(0xB0)`. Recipe (ticket 07):
+  `docs/research/tslgame-2608-1-2-7-item-definition-signature-recipe-20260827.md`;
+  detector (ticket 08): enums + parse arms + path/edge validation +
+  publication wiring + external coverage bump 84 → 85 + four fixture tests;
+  `cargo fmt`/`clippy`/`test --bins` green.
+  Reference: `.scratch/native-offset-detectors/issues/0{7,8}-*.md`.
 
 ## Done (2026-08-26)
 - **EXPLODE_STATE = 0x638** — code-anchored `ProjectileExplodeState` detector

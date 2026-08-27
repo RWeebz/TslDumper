@@ -22,10 +22,11 @@ pub enum RuntimeDiscoveryTargetId {
     RootComponent,
     ComponentTransform,
     ProjectileExplodeState,
+    ItemDefinition,
 }
 
 impl RuntimeDiscoveryTargetId {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ActorList,
         Self::ActorGcList,
         Self::PlayerController,
@@ -34,6 +35,7 @@ impl RuntimeDiscoveryTargetId {
         Self::RootComponent,
         Self::ComponentTransform,
         Self::ProjectileExplodeState,
+        Self::ItemDefinition,
     ];
 
     pub fn label(self) -> &'static str {
@@ -46,6 +48,7 @@ impl RuntimeDiscoveryTargetId {
             Self::RootComponent => "Root Component",
             Self::ComponentTransform => "Component Transform",
             Self::ProjectileExplodeState => "Projectile Explode State",
+            Self::ItemDefinition => "Item Definition",
         }
     }
 
@@ -57,7 +60,10 @@ impl RuntimeDiscoveryTargetId {
             Self::ComponentTransform => &[Self::ActorList],
             // Code-anchored native offset: proven from `.text` against a reflected
             // sibling, so it needs no traversal-target prerequisite.
-            Self::ActorList | Self::PlayerController | Self::ProjectileExplodeState => &[],
+            Self::ActorList
+            | Self::PlayerController
+            | Self::ProjectileExplodeState
+            | Self::ItemDefinition => &[],
         }
     }
 
@@ -71,6 +77,7 @@ impl RuntimeDiscoveryTargetId {
             Self::RootComponent => &["ROOT_COMPONENT"],
             Self::ComponentTransform => &["COMPONENT_TO_WORLD", "ACTOR_ROOT_COMPONENT_POSITION"],
             Self::ProjectileExplodeState => &["EXPLODE_STATE"],
+            Self::ItemDefinition => &["ITEM_DEFINITION"],
         }
     }
 
@@ -84,6 +91,7 @@ impl RuntimeDiscoveryTargetId {
             Self::RootComponent => "ROOT_COMPONENT_RECIPE",
             Self::ComponentTransform => "COMPONENT_TRANSFORM_RECIPE",
             Self::ProjectileExplodeState => "EXPLODE_STATE_RECIPE",
+            Self::ItemDefinition => "ITEM_DEFINITION_RECIPE",
         }
     }
 
@@ -116,6 +124,7 @@ impl RuntimeDiscoveryTargetId {
                 RuntimeOffsetId::RootComponentTranslation,
             ],
             Self::ProjectileExplodeState => &[RuntimeOffsetId::ProjectileExplodeState],
+            Self::ItemDefinition => &[RuntimeOffsetId::ItemDefinition],
         }
     }
 
@@ -142,6 +151,7 @@ impl RuntimeDiscoveryTargetId {
                 RuntimeOffsetId::RootComponentTranslation,
             ],
             Self::ProjectileExplodeState => &[RuntimeOffsetId::ProjectileExplodeState],
+            Self::ItemDefinition => &[RuntimeOffsetId::ItemDefinition],
         }
     }
 }

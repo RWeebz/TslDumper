@@ -232,6 +232,10 @@ impl CaptureRequest {
             // proves the ATslProjectile owner); attempted eagerly and produces a
             // typed omission when the projectile cluster is absent.
             RuntimeOffsetId::ProjectileExplodeState => true,
+            // Code-anchored native detector (UItem override-float getter/setter
+            // cluster pins the ItemDefinition pointer offset); attempted eagerly
+            // and produces a typed omission when the getter cluster is absent.
+            RuntimeOffsetId::ItemDefinition => true,
             RuntimeOffsetId::BoneArray
             | RuntimeOffsetId::TrajectoryGravityZ
             | RuntimeOffsetId::WeaponPrivateField

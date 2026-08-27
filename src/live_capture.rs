@@ -1003,6 +1003,22 @@ where
             push_runtime_record(&mut self.snapshot, &mut progress, record)?;
         }
 
+        if self
+            .handoff
+            .request
+            .should_run(RuntimeOffsetId::ItemDefinition)
+        {
+            if let Some(progress) = progress.as_mut() {
+                progress.running_discovery(
+                    RuntimeOffsetId::ItemDefinition,
+                    "code-anchoring the unreflected UItem ItemDefinition native pointer offset",
+                )?;
+            }
+            let record =
+                crate::runtime_offsets::discover_item_definition(self.module, &self.snapshot);
+            push_runtime_record(&mut self.snapshot, &mut progress, record)?;
+        }
+
         let deferred = self
             .handoff
             .request
@@ -1311,6 +1327,7 @@ fn runtime_discovery_label(id: RuntimeOffsetId) -> &'static str {
         RuntimeOffsetId::ProjectileExplodeState => "Projectile explode state",
         RuntimeOffsetId::MortarRotation => "Mortar rotation",
         RuntimeOffsetId::MortarEntity => "Mortar entity",
+        RuntimeOffsetId::ItemDefinition => "Item definition pointer",
     }
 }
 
@@ -1517,6 +1534,9 @@ fn build_target_outcome(
                     path: path(RuntimeOffsetId::ProjectileExplodeState),
                 }
             }
+            RuntimeDiscoveryTargetId::ItemDefinition => RuntimeTargetRecipe::ItemDefinition {
+                path: path(RuntimeOffsetId::ItemDefinition),
+            },
         })
     } else {
         None
@@ -1766,7 +1786,8 @@ fn bind_runtime_dependencies(snapshot: &mut crate::sdk_snapshot::SdkSnapshot) {
             | RuntimeOffsetId::TimeSeconds
             | RuntimeOffsetId::ProjectileExplodeState
             | RuntimeOffsetId::MortarRotation
-            | RuntimeOffsetId::MortarEntity => Vec::new(),
+            | RuntimeOffsetId::MortarEntity
+            | RuntimeOffsetId::ItemDefinition => Vec::new(),
         };
         for reference in required {
             if record
@@ -3106,6 +3127,12 @@ mod tests {
                     PatternTargetKind::LastUpdateVelocity,
                     "F3 0F 58 87 E0 03 00 00",
                     PatternDecoderKind::LastUpdateVelocityV1,
+                ),
+                catalog_entry(
+                    "item-definition",
+                    PatternTargetKind::ItemDefinition,
+                    "48 8B 81 ?? ?? ?? ?? 48 85 C0 74 0C 80 78 1F 01 75 06",
+                    PatternDecoderKind::ItemDefinitionV1,
                 ),
             ],
         }

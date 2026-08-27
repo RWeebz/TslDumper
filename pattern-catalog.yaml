@@ -134,3 +134,13 @@ patterns:
     aob: "F3 0F 58 87 E0 03 00 00 F3 0F 10 8F E4 03 00 00 F3 0F 58 4B"
     decoder: last_update_velocity_v1
     max_matches: 1
+  # 2608.1.2.7: eight sibling UItem override-float getter/setter members at
+  # RVAs 0x0113BBE0..0x0113C3E0 share this 18-byte prelude and only vary in
+  # their tail movss displacements. Every match carries `B0 00 00 00` in the
+  # wildcarded disp32 slot; the decoder requires a single distinct value.
+  # See docs/research/tslgame-2608-1-2-7-item-definition-signature-recipe-20260827.md.
+  - id: tslgame-item-definition-pointer-v1
+    target: item_definition
+    aob: "48 8B 81 ?? ?? ?? ?? 48 85 C0 74 0C 80 78 1F 01 75 06"
+    decoder: item_definition_v1
+    max_matches: 8
