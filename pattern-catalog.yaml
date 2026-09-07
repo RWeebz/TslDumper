@@ -38,6 +38,16 @@ patterns:
     aob: "3B 35 ?? ?? ?? ?? 7D ?? 48 39 1D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 89 44 24 ?? 75 ?? 48 8B D0 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 48 8B D0 EB ?? 05 ?? ?? ?? ?? 35 ?? ?? ?? ?? 89 44 24 ?? 8B 44 24 ?? 8B C8 C1 E9 18 C1 E0 08 0B C8 F7 D1 81 C1 ?? ?? ?? ?? C1 C9 18 81 F1 ?? ?? ?? ?? 89 4C 24 ?? 48 8B 54 24 ?? 48 63 C6 48 8D 0C 40 48 8D 04 CA EB 03 48 8B C3 F7 40 08 00 00 00 20"
     decoder: g_objects_storage_v1
     max_matches: 512
+  # 2608.1.2.9: the array load changed from `mov [rsp+X],rax` to `mov [rsp+X],rcx`
+  # (rcx loaded from array storage), the XeDecrypt call now uses `mov ecx,r15d`
+  # instead of `mov ecx,KEY`, the inline decrypt transform re-emitted as
+  # shr8/shl18/or/sub/ror8/xor (two-word), and the flags test changed from
+  # `test [rax+8],imm32` to `test [rax+8],r12d`. Stride 0x18 stable.
+  - id: tslgame-gobjects-index-guard-and-storage-v6
+    target: g_objects
+    aob: "3B 35 ?? ?? ?? ?? 7D ?? 48 8B 0D ?? ?? ?? ?? 48 89 4C 24 ?? 4D 85 C0 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 41 8B CF FF D0 4C 8B 05 ?? ?? ?? ?? 48 8B D0 EB ?? 8B C1 C1 E9 08 C1 E0 18 0B C1 41 2B C5 C1 C8 08 35 ?? ?? ?? ?? 89 44 24 ?? 8B 44 24 ?? 05 ?? ?? ?? ?? 35 ?? ?? ?? ?? 89 44 24 ?? 48 8B 54 24 ?? 48 63 C6 48 8D 0C 40 48 8D 04 CA EB 03 48 8B C3 44 85 60 08"
+    decoder: g_objects_storage_v1
+    max_matches: 512
   - id: tslgame-uobject-internal-index-consumer-v4
     target: u_object_layout
     aob: "8B 48 20 81 F1 ?? ?? ?? ?? 8B C1 8B F1 C1 E8 ?? 25 ?? ?? ?? ?? C1 E1 ?? 0B C1 C1 CE ?? 35 ?? ?? ?? ?? 33 F0 3B 35 ?? ?? ?? ?? 7D ??"
@@ -62,6 +72,14 @@ patterns:
   - id: tslgame-uobject-fname-header-consumer-v5
     target: u_object_layout
     aob: "44 8B ?? 1C 8B ?? 18 41 81 F0 ?? ?? ?? ?? 81 F2 ?? ?? ?? ?? 8B C2 8B CA C1 E8 ?? 25 ?? ?? ?? ?? C1 C9 ?? C1 E2 ?? 0B C2"
+    decoder: u_object_layout_v1
+    max_matches: 8
+  # 2608.1.2.9: FName moved to +0x0C (index) and +0x10 (number) from
+  # +0x18/+0x1C. The decode transform shape is stable; only the member
+  # displacements changed.
+  - id: tslgame-uobject-fname-header-consumer-v6
+    target: u_object_layout
+    aob: "44 8B ?? 10 8B ?? 0C 41 81 F0 ?? ?? ?? ?? 81 F2 ?? ?? ?? ?? 8B C2 8B CA C1 E8 ?? 25 ?? ?? ?? ?? C1 C9 ?? C1 E2 ?? 0B C2"
     decoder: u_object_layout_v1
     max_matches: 8
   - id: tslgame-reflection-ustruct-linker-v3
@@ -119,6 +137,30 @@ patterns:
     aob: "F7 40 08 00 00 00 20 0F 85 ?? ?? ?? ?? 41 F7 84 24 E8 00 00 00 00 04 00 00 74 ?? 49 8B 06 4C 8B 90 08 02 00 00 45 33 C9 4D 8B C7 49 8B D4 49 8B CE 41 FF D2"
     decoder: reflection_layout_v3
     max_matches: 4
+  # 2608.1.2.9: UStruct linker prologue stable; embedded mask changed from
+  # 0x7FFF to 0x3FFF (49 B9 00 00 00 00 FF 3F 00 00). Next +0x30,
+  # children/link +0xE0 stable. Unique at RVA 0x5036C0.
+  - id: tslgame-reflection-ustruct-linker-v8
+    target: reflection_layout
+    aob: "48 89 5C 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 81 EC C0 00 00 00 48 8B F2 4C 8B F1 48 B8 ?? ?? ?? ?? ?? ?? ?? ?? 48 BF ?? ?? ?? ?? ?? ?? ?? ?? 49 B9 00 00 00 00 FF 3F 00 00 49 BA ?? ?? ?? ?? ?? ?? ?? ?? 49 BD ?? ?? ?? ?? ?? ?? ?? ??"
+    decoder: reflection_layout_v3
+    max_matches: 1
+  # 2608.1.2.9: UFunction FunctionFlags moved to +0xEC (was +0xE8); native
+  # dispatch through vtable +0x208/+0x210 with the Native flag 0x400 stable.
+  - id: tslgame-reflection-ufunction-native-dispatch-v8
+    target: reflection_layout
+    aob: "F7 40 08 00 00 00 20 0F 85 ?? ?? ?? ?? 41 F7 84 24 EC 00 00 00 00 04 00 00 74 ?? 49 8B 06 4C 8B 90 08 02 00 00 45 33 C9 4D 8B C7 49 8B D4 49 8B CE 41 FF D2"
+    decoder: reflection_layout_v3
+    max_matches: 4
+  # 2608.1.2.9: UEnum Names array consumer. The linker and native-dispatch
+  # sites no longer reference the UEnum Names member displacement (0x48).
+  # This consumer iterates the Names array (Data +0x48, Count +0x50) and
+  # provides the missing 0x48 offset to the reflection candidate envelope.
+  - id: tslgame-reflection-uenum-names-consumer-v1
+    target: reflection_layout
+    aob: "48 8B 43 48 8B 4B 50 48 8D 0C C8 48 3B C1 74 1C 44 0F B7 02 66 44 39 00 74 0B 48 83 C0 08 48 3B"
+    decoder: reflection_layout_v3
+    max_matches: 1
   - id: tslgame-gworld-direct-store-v1
     target: g_world
     aob: "48 89 05 ?? ?? ?? ?? 48 83 C4 28 C3 C7 44 24 ?? ?? ?? ?? ?? C7 44 24 ?? ?? ?? ?? ?? 48 8B 44 24 ?? 48 89 05 ?? ?? ?? ?? 48 83 C4 28 C3"
@@ -127,6 +169,13 @@ patterns:
   - id: tslgame-projectile-explode-state-and-fuse-timer-v1
     target: projectile_warning
     aob: "80 BF 28 06 00 00 00 0F 85 ?? ?? ?? ?? 80 BF 5E 08 00 00 00 0F 85 ?? ?? ?? ?? F3 0F 10 97 24 08 00 00"
+    decoder: projectile_warning_v1
+    max_matches: 1
+  # 2608.1.2.9: ExplodeState moved to +0x648 (was +0x628), FuseTimer bool
+  # moved to +0x87E (was +0x85E), TimeTillExplosion moved to +0x844 (was +0x824).
+  - id: tslgame-projectile-explode-state-and-fuse-timer-v2
+    target: projectile_warning
+    aob: "80 BF 48 06 00 00 00 0F 85 ?? ?? ?? ?? 80 BF 7E 08 00 00 00 0F 85 ?? ?? ?? ?? F3 0F 10 97 44 08 00 00"
     decoder: projectile_warning_v1
     max_matches: 1
   - id: tslgame-scene-component-last-update-velocity-v1
@@ -142,5 +191,67 @@ patterns:
   - id: tslgame-item-definition-pointer-v1
     target: item_definition
     aob: "48 8B 81 ?? ?? ?? ?? 48 85 C0 74 0C 80 78 1F 01 75 06"
+    decoder: item_definition_v1
+    max_matches: 8
+  # --- Update-resilient signatures (generated 2026-09-08) ---
+  # These patterns wildcard struct-member offsets, transform constants,
+  # and all relocatable bytes so they survive layout shifts across builds.
+  # The decoder extracts actual offsets from the matched byte positions.
+  #
+  # GObjects: wildcards shift amounts in the inline decrypt transform
+  # (shr/shl/or/sub/ror shape is v6-specific but shift operands are free).
+  - id: tslgame-gobjects-index-guard-and-storage-v7
+    target: g_objects
+    aob: "3B 35 ?? ?? ?? ?? 7D ?? 48 8B 0D ?? ?? ?? ?? 48 89 4C 24 ?? 4D 85 C0 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 41 8B CF FF D0 4C 8B 05 ?? ?? ?? ?? 48 8B D0 EB ?? 8B C1 C1 E9 ?? C1 E0 ?? 0B C1 41 2B C5 C1 C8 ?? 35 ?? ?? ?? ?? 89 44 24 ?? 8B 44 24 ?? 05 ?? ?? ?? ?? 35 ?? ?? ?? ?? 89 44 24 ?? 48 8B 54 24 ?? 48 63 C6 48 8D 0C 40 48 8D 04 CA EB 03 48 8B C3 44 85 60 08"
+    decoder: g_objects_storage_v1
+    max_matches: 512
+  # UObject FName: wildcards the member displacement bytes (+0x0C, +0x10)
+  # so the pattern survives FName field migration within UObject.
+  - id: tslgame-uobject-fname-header-consumer-v7
+    target: u_object_layout
+    aob: "44 8B ?? ?? 8B ?? ?? 41 81 F0 ?? ?? ?? ?? 81 F2 ?? ?? ?? ?? 8B C2 8B CA C1 E8 ?? 25 ?? ?? ?? ?? C1 C9 ?? C1 E2 ?? 0B C2"
+    decoder: u_object_layout_v1
+    max_matches: 8
+  # Reflection UStruct linker: wildcards the stack frame size and all
+  # embedded 64-bit immediate constants including the mask value.
+  - id: tslgame-reflection-ustruct-linker-v9
+    target: reflection_layout
+    aob: "48 89 5C 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ?? ?? ?? ?? 48 8B F2 4C 8B F1 48 B8 ?? ?? ?? ?? ?? ?? ?? ?? 48 BF ?? ?? ?? ?? ?? ?? ?? ?? 49 B9 ?? ?? ?? ?? ?? ?? ?? ?? 49 BA ?? ?? ?? ?? ?? ?? ?? ??"
+    decoder: reflection_layout_v3
+    max_matches: 4
+  # Reflection UFunction dispatch: wildcards the FunctionFlags member
+  # offset and the vtable dispatch offset so it survives UFunction layout shifts.
+  - id: tslgame-reflection-ufunction-native-dispatch-v9
+    target: reflection_layout
+    aob: "F7 40 08 00 00 00 20 0F 85 ?? ?? ?? ?? 41 F7 84 24 ?? ?? ?? ?? 00 04 00 00 74 ?? 49 8B 06 4C 8B 90 ?? ?? ?? ?? 45 33 C9 4D 8B C7 49 8B D4 49 8B CE 41 FF D2"
+    decoder: reflection_layout_v3
+    max_matches: 4
+  # Reflection UEnum Names consumer: wildcards the Data and Count member
+  # offsets so it survives UEnum layout shifts.
+  - id: tslgame-reflection-uenum-names-consumer-v2
+    target: reflection_layout
+    aob: "48 8B 43 ?? 8B 4B ?? 48 8D 0C C8 48 3B C1 74 ?? 44 0F B7 02 66 44 39 00 74 ?? 48 83 C0 08 48 3B"
+    decoder: reflection_layout_v3
+    max_matches: 1
+  # ProjectileWarning: wildcards ExplodeState, FuseTimer, and
+  # TimeTillExplosion struct offsets plus jcc rel32 targets.
+  - id: tslgame-projectile-explode-state-and-fuse-timer-v3
+    target: projectile_warning
+    aob: "80 BF ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 80 BF ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? F3 0F 10 97 ?? ?? ?? ??"
+    decoder: projectile_warning_v1
+    max_matches: 1
+  # LastUpdateVelocity: wildcards the X and Y component offsets within
+  # USceneComponent so it survives member migration.
+  - id: tslgame-scene-component-last-update-velocity-v2
+    target: last_update_velocity
+    aob: "F3 0F 58 87 ?? ?? ?? ?? F3 0F 10 8F ?? ?? ?? ?? F3 0F 58 4B ??"
+    decoder: last_update_velocity_v1
+    max_matches: 1
+  # ItemDefinition: wildcards the validity-check struct offset so the
+  # pattern survives if the bool field moves; short-jump offsets (0C, 06)
+  # are instruction-size-determined and stable across recompiles.
+  - id: tslgame-item-definition-pointer-v2
+    target: item_definition
+    aob: "48 8B 81 ?? ?? ?? ?? 48 85 C0 74 0C 80 78 ?? 01 75 06"
     decoder: item_definition_v1
     max_matches: 8

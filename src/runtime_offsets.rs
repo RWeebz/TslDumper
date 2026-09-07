@@ -2924,8 +2924,10 @@ fn scan_projectile_explode_state_offsets(
 }
 
 /// Decode a bounded window before `movss_at` and return the displacement of the
-/// first `cmp byte [base + X]` guard reached on the way to the movss. The window
-/// is aligned by finding a start that decodes cleanly up to the movss.
+/// first `cmp byte [base + X]` guard reached on the way to the movss, but only
+/// when at least two distinct byte guards precede the movss in the same aligned
+/// cluster. This filters out code sites where a single unrelated guard (e.g., a
+/// different flag check) happens to precede the TimeTillExplosion read.
 fn explode_state_guard_before(
     section: &crate::bootstrap::ExecutableSection,
     movss_at: usize,
@@ -2943,7 +2945,7 @@ fn explode_state_guard_before(
             u64::from(section.rva.saturating_add(start as u32)),
             DecoderOptions::NONE,
         );
-        let mut guard: Option<u32> = None;
+        let mut guards: Vec<u32> = Vec::new();
         let mut aligned = false;
         while decoder.can_decode() {
             let instruction = decoder.decode();
@@ -2953,8 +2955,7 @@ fn explode_state_guard_before(
             if instruction.next_ip() > u64::from(movss_rva) {
                 break;
             }
-            if guard.is_none()
-                && instruction.mnemonic() == Mnemonic::Cmp
+            if instruction.mnemonic() == Mnemonic::Cmp
                 && instruction.op0_kind() == OpKind::Memory
                 && instruction.memory_base() == base
                 && instruction.memory_index() == iced_x86::Register::None
@@ -2962,16 +2963,17 @@ fn explode_state_guard_before(
                 && let Ok(displacement) = u32::try_from(instruction.memory_displacement64())
                 && displacement > 0
                 && displacement < MAX_PROJECTILE_STATE_OFFSET
+                && !guards.contains(&displacement)
             {
-                guard = Some(displacement);
+                guards.push(displacement);
             }
             if instruction.next_ip() == u64::from(movss_rva) {
                 aligned = true;
                 break;
             }
         }
-        if aligned {
-            return guard;
+        if aligned && guards.len() >= 2 {
+            return guards.first().copied();
         }
     }
     None
