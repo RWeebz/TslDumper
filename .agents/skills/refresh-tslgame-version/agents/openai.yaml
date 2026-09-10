@@ -1,7 +1,7 @@
 interface:
   display_name: "Refresh TslGame Version"
-  short_description: "Refresh TslGame with CE-first live evidence"
-  default_prompt: "Use $refresh-tslgame-version to refresh a TslGame build with Cheat Engine for bounded discovery and live validation, Ghidra only for static decompilation, and driver-backed capture for full acceptance."
+  short_description: "Refresh TslGame, triaging existing signatures before RE"
+  default_prompt: "Use $refresh-tslgame-version to refresh a TslGame build: rescan the accumulated Pattern Catalog signatures against the new build first and relax or re-anchor what drifted, escalate to Cheat Engine bounded discovery and live validation only for entries that genuinely lost their site, Ghidra only for static decompilation, and driver-backed capture for full acceptance."
 dependencies:
   tools:
     - type: "mcp"

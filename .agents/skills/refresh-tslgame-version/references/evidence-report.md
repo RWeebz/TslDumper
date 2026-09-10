@@ -36,22 +36,32 @@ Keep PID and load addresses labeled ephemeral.
 
 ## MCP session and capability resolution
 
+Record the two Cheat Engine tiers separately. Ghidra rows document
+whether the tier-3 fallback was needed at all this session.
+
 | Adapter | Instance/process | Program/module | Exact tool/capability | Status |
 | --- | --- | --- | --- | --- |
-| Cheat Engine MCP | | | process/module enumeration | |
-| Cheat Engine MCP | | | PE/section/address/protection reads | |
-| Cheat Engine MCP | | | bounded AOB/search/disassembly | |
-| Cheat Engine MCP | | | bounded read-only semantic probes | |
-| Ghidra MCP | | | bounded static function decompiler | |
+| Cheat Engine MCP (tier 1) | | | process/module enumeration | |
+| Cheat Engine MCP (tier 1) | | | PE/section/address/protection reads | |
+| Cheat Engine MCP (tier 1) | | | bounded AOB/search/disassembly | |
+| Cheat Engine MCP (tier 1) | | | bounded read-only semantic probes | |
+| Cheat Engine MCP + Lua (tier 2) | | | shellcode-copy Xenuine primitive (executed inside CE, not the target) | |
+| Cheat Engine MCP + Lua (tier 2) | | | anchor-based memory scan / encrypted-form search / cohort BitMix verification | |
+| Ghidra MCP (tier 3) | | | bounded static function decompiler (used only when tiers 1-2 could not resolve) | |
 | Driver transport | | | complete registry walk/bulk capture | |
 | Repository | | | decoder/validator/replay entry point | |
 
-State that Cheat Engine owned discovery, match enumeration, disassembly, bytes,
-and live probes. State that Ghidra was used only to decompile CE-selected static
-functions and that no Ghidra search, reference, instruction-listing, memory-map,
-or byte-read tool was used. Record missing capabilities as blockers. State that
-no Cheat Engine write, allocation, injection, Auto Assembler, debugger, pause,
-code-execution, or Lua tool was used.
+State that Cheat Engine (tier 1) owned discovery, match enumeration,
+disassembly, bytes, and live probes on the target. State whether the
+Cheat Engine Lua tier (tier 2) was exercised, and if so, list each
+purpose. State that Ghidra (tier 3) was used only to decompile
+CE-nominated static functions and that no Ghidra search, reference,
+instruction-listing, memory-map, or byte-read tool was used. Record
+missing capabilities as blockers. State that no Cheat Engine write,
+allocation, injection, Auto Assembler, debugger, pause, or
+code-execution tool was invoked against the target process. Lua-driven
+allocation and code-execution **inside Cheat Engine's own process** is
+allowed and expected; record each use.
 
 ## Capture sessions and elevation
 
@@ -86,13 +96,42 @@ unchanged.
 
 Use `changed`, `unchanged but revalidated`, `not applicable`, or `blocked`.
 
+## Signature-first triage
+
+Fill this in before any reverse engineering. One row per catalog entry, every
+accumulated version included, across every family — not only the families
+expected to have changed.
+
+| Entry | Version | Tier 0 result | Rung that matched | Drift class | Bracketed byte range | Outcome |
+| --- | --- | --- | --- | --- | --- | --- |
+| | | | | | | |
+
+Tier 0 result is `holds`, `over-broad`, or `lost`. Drift class is one of `none`,
+`offset/constant`, `register allocation`, `tail restructure`, `prologue
+restructure`, or `structural`. Outcome is `reuse`, `relaxation`, `re-anchor`, or
+`escalation`.
+
+For every entry whose class is not `none`, record which specific displacements,
+constants, or registers changed, with old and new values. That delta is what
+makes the next refresh cheap.
+
+Only entries with outcome `escalation` appear in the reverse-engineering
+evidence below. An entry that matched at some rung but failed its semantic gate
+is recorded as blocked here and escalated, never accepted.
+
 ## Pattern-family evidence
 
-Create one row per catalog entry, not merely one row per family.
+Create one row per catalog entry that reached reverse engineering, not merely
+one row per family. The **Recovery tier** column records the highest tier
+that produced the accepted result: `T1` (Cheat Engine AoB/disassembly only),
+`T2` (Cheat Engine + Lua — shellcode-copy Xenuine primitive, anchor scan,
+encrypted-form search, cohort BitMix verification), `T3` (Ghidra
+decompilation). Escalation is per entry, and lower tiers are always tried
+first.
 
-| Entry/family | Candidate AOB | CE matches | Ghidra decompiled functions | Decoder result | Viable identities | Decision |
-| --- | --- | ---: | ---: | --- | ---: | --- |
-| | | | | | | |
+| Entry/family | Candidate AOB | CE matches | Recovery tier | Ghidra decompiled functions | Decoder result | Viable identities | Decision |
+| --- | --- | ---: | :---: | ---: | --- | ---: | --- |
+| | | | | | | | |
 
 For each accepted or rejected candidate, record wildcard rationale, raw sites,
 decoded targets, canonical aliases, semantic probes, sample sizes, and the
@@ -101,9 +140,13 @@ note when the evidence is too large for this table.
 
 ### Static recovery trace
 
-| Entry/family | CE search/anchor | Ghidra-decompiled consumer/data flow | Rejection witness | CE byte window |
-| --- | --- | --- | --- | --- |
-| | | | | |
+For each entry, record which tier-2 Lua technique (if any) was applied
+before opening Ghidra. Ghidra columns stay empty for entries resolved at
+T1 or T2.
+
+| Entry/family | CE search/anchor | T2 Lua technique | Ghidra-decompiled consumer/data flow | Rejection witness | CE byte window |
+| --- | --- | --- | --- | --- | --- |
+| | | | | | |
 
 ### Live semantic probes
 

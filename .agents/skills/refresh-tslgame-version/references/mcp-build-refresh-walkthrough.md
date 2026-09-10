@@ -1,9 +1,27 @@
-# Cheat Engine-first and Ghidra-decompiler build-refresh walkthrough
+# Cheat-Engine-first (with Lua) build-refresh walkthrough
 
 Use this procedure to rediscover TslGame build-sensitive facts. Do not copy a
 previous build's RVA, member offset, key, transform, layout, or match index into
 the new result. Old research may explain a semantic consumer and may confirm an
 independently recovered result; it may not nominate or rank one.
+
+## Tool preference (repeat of the SKILL anchor)
+
+1. **Cheat Engine MCP** — enumeration, PE reads, AOB scans, disassembly,
+   protection queries, bounded typed reads.
+2. **Cheat Engine MCP + Lua scripting** — shellcode-copy Xenuine primitive
+   (executed **inside Cheat Engine's own process**, never in the target),
+   anchor-based memory scans, encrypted-form searches, BitMix verification
+   loops. See the SKILL for the reference Lua transcription.
+3. **Ghidra MCP** — last resort. Bounded decompilation of a specific
+   function window that Cheat Engine could not disambiguate on its own.
+   Ghidra byte search, references, instruction listing, memory-map, and
+   byte-read tools remain out of scope regardless of tier.
+
+Every step below assumes the tiers above have been exhausted before you
+move down. When a step reads "Decompile the containing function", that
+is a tier-3 escalation — first ensure the Cheat Engine + Lua techniques
+in §Cheat Engine Lua techniques cannot answer the same question.
 
 ## Contents
 
@@ -23,13 +41,21 @@ independently recovered result; it may not nominate or rank one.
 - Obtain a user-authorized static executable and a user-authorized running
   process. Obtain separate authorization before importing into or otherwise
   mutating a Ghidra project; access to the executable alone does not imply it.
-- Keep Cheat Engine read-only. Use process/module enumeration, AOB scanning,
-  disassembly, address information, protection queries, and memory reads only.
-- Never call Cheat Engine tools for writes, allocation, injection, Auto
-  Assembler, debugger control, pausing, code execution, or Lua evaluation.
-- Use Ghidra only to select/open the matching static program and decompile a
-  bounded function nominated by Cheat Engine evidence. Do not use Ghidra byte
-  search, references, instruction listing, memory-map inspection, or byte reads.
+- Keep Cheat Engine read-only **on the target process**. Use process/module
+  enumeration, AOB scanning, disassembly, address information, protection
+  queries, and memory reads on the target. Never invoke Cheat Engine tools
+  that write, allocate pages, inject a thread, run Auto Assembler, control
+  the debugger, pause execution, or execute code **against TslGame.exe**.
+- Cheat Engine's **Lua scripting** environment is authorized for
+  computations that run **inside Cheat Engine's own process**: the
+  shellcode-copy Xenuine primitive, structural memory scans, encrypted-form
+  searches, BitMix verification. The target's memory is only ever read.
+  Record every such invocation in the evidence note as "Cheat Engine Lua
+  <purpose>"; do not describe it as a target-process action.
+- Ghidra is the final fallback. Open it only to decompile a bounded
+  function nominated by Cheat Engine + Lua evidence when those tiers
+  cannot resolve the question. Do not use Ghidra byte search, references,
+  instruction listing, memory-map inspection, or byte reads.
 - Treat every PID, virtual address, load base, and live pointer as ephemeral
   evidence. Record a module-relative RVA only in build-scoped research, never
   as semantic selection input.
@@ -298,14 +324,84 @@ family invariant. Normalize equivalent passing aliases, then require exactly
 one distinct viable identity. A unique AOB match, readable pointer, old-value
 equality, or familiar string is insufficient.
 
+## 7a. Cheat Engine Lua techniques (tier-2, before Ghidra)
+
+Reach these techniques after the classic AoB probe returns nothing, or
+returns a matching site that resolves to an unpopulated candidate
+(all-zero slots, missing count-array parity, or a live count that
+doesn't match sampled contents).
+
+### 7a.1 Shellcode-copy Xenuine primitive
+
+Copy the target's XeDecrypt routine bytes into Cheat Engine's own
+process, patch the prologue so the key is consumed from `RCX`, and
+invoke via `executeCodeLocalEx`. This gives you `xe(key, value) -> plain`
+without ever creating a thread inside TslGame.exe. See the SKILL for the
+Lua reference implementation, or
+[`../../../external/src/game/decrypt.rs`](../../../external/src/game/decrypt.rs)
+for the pipeline in Rust.
+
+Use it to:
+
+- Turn an unknown BitMix/Xe formula into a testable oracle (encode a
+  known plaintext, search the module for the resulting ciphertext,
+  confirm by decrypting that ciphertext back).
+- Recover encrypted static-storage RVAs when the raw pointer never
+  lives in memory as literal bytes.
+
+### 7a.2 Anchor-based memory scan
+
+When a family's classic consumer AoB has drifted to a subsidiary
+registry, anchor the search on something you already know:
+
+- A cached class pointer from a static RVA (`DAT_7ff717d776f8` holds
+  `BoolProperty` in the observed build).
+- A known FName index (e.g., `3 = BoolProperty` from prior refresh
+  notes) whose decoded value should appear at a specific slot of the
+  correct array.
+
+Search the process heap for stride-N arrays whose slot at the expected
+InternalIndex equals the anchor pointer. The array base you recover is
+the real primary registry.
+
+### 7a.3 Encrypted-form static-storage search
+
+Once the shellcode-copy primitive is set up, compute
+`Xe_encrypt(raw_pointer)` (or the specific per-key encrypt for another
+Xenuine variant) and `AOBScan` for those bytes. Any hit inside the
+module's `.data`/`.rdata` is a candidate static that holds the encrypted
+pointer.
+
+### 7a.4 Adjacent-field triangulation
+
+When you find an encrypted static, dump ±0x80 around it as qwords,
+apply the discovered Xe key to each, and look for known-good decoded
+neighbours (array pointer + capacity + count). Structs like
+FUObjectArray almost always co-locate these three fields.
+
+### 7a.5 Cohort-based BitMix verification
+
+For a structural question ("what offset holds InternalIndex now?",
+"which decoder applies to Class?"), sample 8-16 UObjects drawn from
+disjoint slots of the primary array. Apply each candidate BitMix at
+every 4-byte offset. Accept only the offset+decoder pair where the
+decoded values agree with the sampled slots' indices (for
+InternalIndex) or resolve to pointers with a TslGame vtable (for Class
+and Outer).
+
+Ghidra escalation happens only when these five techniques cannot
+answer the question.
+
 ## 8. Family walkthroughs
 
 ### 8.1 XeDecrypt
 
 1. In Cheat Engine, enumerate bounded consumer candidates that load or guard a
-   callable routine through storage. Decompile each containing function in
-   Ghidra and trace RIP-relative storage, optional keyed slots, key
-   materialization, calling convention, and bounded function extent.
+   callable routine through storage. Use CE disassembly to trace RIP-relative
+   storage, optional keyed slots, key materialization, calling convention, and
+   bounded function extent. If Cheat Engine disassembly alone cannot classify a
+   candidate — for example when nested control flow crosses multiple basic
+   blocks — escalate that single candidate to Ghidra decompilation.
 2. Reject zero-filled/repeated tables and bare prologues that lack the consumer
    relationship. Treat data signatures as navigation only.
 3. Scan the consumer AOB in Cheat Engine, decode every storage/ABI candidate, and
@@ -314,15 +410,21 @@ equality, or familiar string is insufficient.
 4. In Cheat Engine, read storage and routine bytes, confirm executable
    protection, and exercise deterministic inverse/round-trip behavior through
    the repository's bounded decrypt-copy validator.
-5. Accept one routine family, not one arbitrary storage site.
+5. Once one XeDecrypt storage RVA is accepted, set up the **shellcode-copy
+   Xenuine primitive** (see §7a.1) *before* moving on to the GNames,
+   GObjects, or UObject families. Every subsequent structural family
+   benefits from having `xe(key, value)` available.
+6. Accept one routine family, not one arbitrary storage site.
 
 ### 8.2 GNames
 
 1. In Cheat Engine, enumerate FName accessor/constructor candidates and inspect
-   their bounded disassembly. Decompile the containing functions in Ghidra and
-   retain those whose data flow exposes ordered root dereferences, count/chunk
-   relationships, and entry lookup. Trace the complete root recipe rather than
-   one intermediate global.
+   their bounded disassembly. Retain those whose data flow (visible in CE
+   disassembly alone) exposes ordered root dereferences, count/chunk
+   relationships, and entry lookup. If a candidate's dataflow cannot be
+   classified from CE disassembly, escalate that single candidate to Ghidra
+   decompilation. Trace the complete root recipe rather than one intermediate
+   global.
 2. Find the coherent consumers of the element and chunk counts. Record the exact
    load instructions, operand sizes, signedness, and downstream comparisons.
    An accessor that reads only `root + chunks_offset` does not prove either
@@ -357,39 +459,72 @@ equality, or familiar string is insufficient.
 ### 8.3 GObjects
 
 1. In Cheat Engine, enumerate bounded consumers that decode a UObject
-   InternalIndex and compare it with a global count. Decompile each containing
-   function in Ghidra and trace the coherent nearby array storage,
-   count/capacity relationship, and item access; do not combine globals from
-   unrelated functions.
+   InternalIndex and compare it with a global count. From CE disassembly
+   alone, trace the coherent nearby array storage, count/capacity
+   relationship, and item access; do not combine globals from unrelated
+   functions. Ghidra decompilation is a per-candidate escalation, not the
+   default step.
 2. Decode array storage and count relationships from every matching site.
 3. In Cheat Engine, validate bounded count/capacity, readable item geometry,
    pointer decoding, and several distributed slots.
-4. For each sampled non-null UObject, require decoded InternalIndex equal to
-   its slot and retain exact pointer membership. Continue into class, name, and
-   outer invariants before accepting the registry candidate.
+4. **Verify that the array is actually populated.** A matching consumer AoB
+   can point to a subsidiary registry (per-frame cache, pending-destruction
+   queue, subsystem-private array) whose slots are all-null even when its
+   `count` field is non-zero. Sample slots at well-known indices —
+   `BoolProperty`, `ByteProperty`, `IntProperty` at their catalogued
+   FName IDs — and only accept the candidate whose slots hold real
+   UObject pointers with TslGame vtables.
+5. **If the classic consumer AoB points only at subsidiary registries**,
+   escalate to the §7a.2 anchor-based memory scan: read a cached UClass
+   pointer from a known static RVA (e.g. `BoolProperty` at its cache
+   slot), decode its InternalIndex, and search the process heap for
+   stride-N arrays holding that pointer at that index. The array base
+   you recover is the primary GObjects.
+6. Once the primary array is located, use §7a.3 encrypted-form search
+   with the shellcode-copy Xenuine primitive to find the encrypted
+   static that holds the array pointer, then §7a.4 adjacent-field
+   triangulation to lift the count / capacity / delta from neighbouring
+   qwords.
+7. For each sampled non-null UObject, require decoded InternalIndex equal to
+   its slot and retain exact pointer membership. Continue into class, name,
+   and outer invariants before accepting the registry candidate.
 
 ### 8.4 UObjectLayout
 
 1. Use Cheat Engine to enumerate repeated UObject consumer sites for
    InternalIndex, Class, FName index/number, Outer, flags, object size, and every
-   transform. Decompile their containing functions in Ghidra and follow each
-   decoded field to its role-specific consumer; adjacency is insufficient.
-2. Construct one coherent layout tuple per consumer family. Never build a
+   transform. From CE disassembly alone, follow each decoded field to its
+   role-specific consumer; adjacency is insufficient. When CE cannot cleanly
+   classify a field's role, escalate that single consumer site to Ghidra.
+2. **Prefer the shellcode-copy verification loop over per-consumer Ghidra
+   dives.** For each candidate offset+decoder pair, decode a known UObject's
+   field and check that the result is a canonical heap pointer with a
+   TslGame vtable (for Class/Outer) or matches its sampled slot (for
+   InternalIndex). This is the §7a.5 cohort BitMix verification and it
+   scales far better than reading one Ghidra decompilation per candidate.
+3. Recovering BitMix constants: search the module with an AoB that
+   matches the general BitMix shape
+   (`48 B? <imm64> 48 33 ?? 48 8B ?? 48 C1 C? ??`), then read the two
+   `48 B?` immediates from a hit to get K1/K2 and the `48 C1 C? ??`
+   operand to get the rotate amount. Distinct decoder pairs (Class vs
+   Outer vs Name) surface as distinct K1/K2 pairs across hits.
+4. Construct one coherent layout tuple per consumer family. Never build a
    cross-product from individually plausible offsets or transforms.
-3. In Cheat Engine, apply each tuple to several exact GObjects members spread
+5. In Cheat Engine, apply each tuple to several exact GObjects members spread
    across the registry. Require slot/index agreement, name resolution, class
    closure, and acyclic outer chains.
-4. Use same-base/varying-number cohorts and downstream FName word ordering to
+6. Use same-base/varying-number cohorts and downstream FName word ordering to
    distinguish name index from number. Reject a field merely resembling an old
    decoder output.
 
 ### 8.5 ReflectionLayout
 
 1. Classify the current reflection ABI before decoding member roles. Enumerate
-   bounded consumer sites in Cheat Engine, then use Ghidra decompilation to
-   recover coherent aggregate link walks, property link/setup-offset consumers,
-   enum-name consumers, Boolean encoding, and native-dispatch FunctionFlags
-   consumers.
+   bounded consumer sites in Cheat Engine and recover the coherent aggregate
+   link walks, property link/setup-offset consumers, enum-name consumers,
+   Boolean encoding, and native-dispatch FunctionFlags consumers from CE
+   disassembly. Ghidra decompilation is the escalation path for a single
+   consumer whose control flow CE cannot lay out; it is not the default step.
 2. Trace the role-defining downstream use. For example, generic mask overlap is
    weaker than a branch whose tested UFunction flows into native invocation.
 3. Decode complete layout candidates and preserve which sites prove which

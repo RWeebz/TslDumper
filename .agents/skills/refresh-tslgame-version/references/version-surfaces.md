@@ -32,6 +32,45 @@ checklist for each family. The root catalog currently has multiple entries for
 some families; inventory entries rather than assuming the old count remains
 correct.
 
+## Layout traps that fail quietly
+
+These are the reflection-layout mistakes that produce a *plausible* capture
+rather than an error, so nothing tells you they happened. Check each one
+explicitly on a new build.
+
+**Do not assume the previous build's ABI generation.** This engine has now moved
+in both directions: 2609.1.1.65 used FField-backed reflection with a
+`TArray<FField*>`, and 0x6AA24AEC reverted to UObject-backed `UProperty` on the
+`UField::Next` chain. Decide which one you are on before trusting any offset:
+if the property objects appear in GObjects with class names like
+`EnumProperty`/`StructProperty`, they are UObjects and `ChildProperties` is the
+same list as `Children`.
+
+**Do not assume stock UE field order.** 0x6AA24AEC uses the classic 0x28 UObject
+layout but with **Outer and Class swapped** relative to stock. Distinguish them
+by nullability, not by position: `ClassPrivate` is never null, `OuterPrivate` is
+null for exactly the top-level packages (~4.5% of objects). Confirm with the
+`Class(Class(x))` fixpoint.
+
+**`uproperty_type_data` is the expensive one to get wrong.** The
+PropertyLink/NextRef chains sit at lower offsets and hold *pointers to sibling
+properties*, so a wrong choice still dereferences to something that looks like a
+property and produces no error at all. On 0x6AA24AEC picking `+0x50` instead of
+`+0x88` silently dropped 20,530 properties; correcting it took omissions to 307.
+Validate by requiring a `StructProperty` to resolve to a `ScriptStruct`, an
+`ArrayProperty` to an inner property, and an `ObjectProperty` to a `Class` —
+check all three, because the wrong offset satisfies none of them.
+
+**Watch `reflection_omissions` as a signal, not a statistic.** A four-figure
+omission count on a build whose capture otherwise succeeds is a layout bug, not
+noise. Diff it against the previous refresh before promoting anything.
+
+**Property offsets may not be a field at all.** If no candidate dword in the
+property object looks like a plausible offset, the build is using an
+address-selected cipher; see `decoder-recovery-gf2.md` for how to get ground
+truth cheaply, and `PropertyOffsetEncoding` for the representations already
+modelled.
+
 ## Non-AOB discovery envelopes
 
 Audit these as admissibility rules, not as accepted numeric results:
