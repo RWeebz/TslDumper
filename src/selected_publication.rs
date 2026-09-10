@@ -5514,7 +5514,7 @@ mod tests {
         snapshot.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        snapshot.provenance.build.game_version = "build-pinned-6A79AC3D".into();
+        snapshot.provenance.build.game_version = "build-pinned-6A91588E".into();
         snapshot.provenance.build.module.timestamp = binding.module.timestamp;
         snapshot.provenance.build.module.image_size = binding.module.image_size;
         snapshot.bootstrap_discoveries.clear();

@@ -3005,7 +3005,7 @@ alignment = 1
         let binding = crate::pinned_sdk::reviewed_index_authority_binding();
         let provenance = SdkProvenance {
             build: BuildIdentity {
-                game_version: "build-pinned-6A79AC3D".into(),
+                game_version: "build-pinned-6A91588E".into(),
                 module: crate::engine::ModuleIdentity {
                     timestamp: binding.module.timestamp,
                     image_size: binding.module.image_size,

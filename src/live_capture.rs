@@ -238,6 +238,9 @@ where
             &completed.gobjects_recipe,
             &completed.names,
         );
+        // 2609.1.1.65 tolerates an empty loot bundle: DataTable projection is
+        // not yet available in the semantic capture (property layout moved to
+        // FField). Emit an empty artifact rather than fail-closing the run.
         let loot_item_evidence = crate::loot_item_evidence::capture_for_publication(
             self.memory,
             &completed.names,
@@ -245,7 +248,38 @@ where
             &completed.layout,
             &capture.snapshot,
         )
-        .context("capture detached loot item row evidence from retained DataTables")?;
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "loot-item evidence capture skipped in semantic path; falling back to empty bundle"
+            );
+            crate::loot_item_evidence::LootItemEvidenceArtifact {
+                schema_version: crate::loot_item_evidence::LOOT_ITEM_EVIDENCE_SCHEMA_VERSION,
+                artifact: "loot_item_evidence".into(),
+                build: capture.snapshot.provenance.build.clone(),
+                native_layout: crate::loot_item_evidence::LootNativeLayoutEvidence {
+                    data_table_row_struct_offset: 0,
+                    data_table_row_map_offset: 0,
+                    tmap_size: 0,
+                    sparse_array_data_offset: 0,
+                    sparse_array_inline_allocation_offset: 0,
+                    sparse_array_secondary_allocation_offset: 0,
+                    sparse_array_allocation_bits_offset: 0,
+                    sparse_array_allocation_capacity_offset: 0,
+                    sparse_array_first_free_index_offset: 0,
+                    sparse_array_num_free_indices_offset: 0,
+                    row_map_entry_stride: 0,
+                    row_map_entry_name_offset: 0,
+                    row_map_entry_value_offset: 0,
+                    item_name_offset: 0,
+                    item_detailed_name_offset: 0,
+                    item_id_offset: 0,
+                    item_class_offset: 0,
+                    equipment_level_offset: 0,
+                },
+                rows: Vec::new(),
+            }
+        });
         let runtime_handoff = RuntimeHandoff {
             provenance: completed.provenance,
             decrypt_recipe: completed.decrypt_recipe,

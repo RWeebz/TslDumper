@@ -114,6 +114,13 @@ pub enum PatternDecoderKind {
     /// Follows the consumer directly into an accessor that owns the bounded
     /// three-step root materialization recipe.
     GNamesUnrealNamesAccessorV3,
+    /// Follows the consumer through a magic-static helper that seeds an
+    /// encrypted global with `Xe(K, 0)` and stores the result at a
+    /// `mov [rip+DAT_A0], rax` sink. The materialization recipe reads that
+    /// slot and applies the same key once to recover the current pool
+    /// pointer. Introduced for build 2609.1.1.65 where the helper simplified
+    /// from a three-step Xe/Deref chain to a one-step encrypted-global.
+    GNamesUnrealNamesAccessorV4,
     /// Decodes GObjects storage references.  Item/count recipes remain typed
     /// candidate facts validated before the complete walk.
     GObjectsStorageV1,
@@ -151,6 +158,7 @@ impl PatternDecoderKind {
                 | (Self::GNamesUnrealNamesAccessorV1, PatternTargetKind::GNames)
                 | (Self::GNamesUnrealNamesAccessorV2, PatternTargetKind::GNames)
                 | (Self::GNamesUnrealNamesAccessorV3, PatternTargetKind::GNames)
+                | (Self::GNamesUnrealNamesAccessorV4, PatternTargetKind::GNames)
                 | (Self::GObjectsStorageV1, PatternTargetKind::GObjects)
                 | (Self::UObjectLayoutV1, PatternTargetKind::UObjectLayout)
                 | (
@@ -518,6 +526,7 @@ fn parse_decoder(value: &str) -> anyhow::Result<PatternDecoderKind> {
         "gnames_unreal_names_accessor_v1" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV1),
         "gnames_unreal_names_accessor_v2" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV2),
         "gnames_unreal_names_accessor_v3" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV3),
+        "gnames_unreal_names_accessor_v4" => Ok(PatternDecoderKind::GNamesUnrealNamesAccessorV4),
         "g_objects_storage_v1" => Ok(PatternDecoderKind::GObjectsStorageV1),
         "u_object_layout_v1" => Ok(PatternDecoderKind::UObjectLayoutV1),
         "reflection_layout_v1" => Ok(PatternDecoderKind::ReflectionLayoutV1),
@@ -623,6 +632,34 @@ fn decode_instructions(module: &CapturedModule, rva: u32) -> Option<Vec<Instruct
         if is_return {
             break;
         }
+    }
+    (!instructions.is_empty()).then_some(instructions)
+}
+
+/// Like `decode_instructions` but does not stop at the first RET — it continues
+/// decoding past return sites so callers can inspect basic blocks jumped to
+/// from earlier in the function (used for helper bodies with post-RET
+/// initialization blocks). Returns bounded by byte and instruction limits.
+fn decode_instructions_bounded(module: &CapturedModule, rva: u32) -> Option<Vec<Instruction>> {
+    let bytes = executable_tail(module, rva)?;
+    let mut decoder = Decoder::with_ip(64, bytes, u64::from(rva), DecoderOptions::NONE);
+    let end = u64::from(rva).saturating_add(MAX_GNAMES_ACCESSOR_BYTES);
+    let mut instructions = Vec::new();
+    while decoder.can_decode()
+        && decoder.ip() < end
+        && instructions.len() < MAX_GNAMES_ACCESSOR_INSTRUCTIONS
+    {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            // Skip one byte and continue scanning past undecodable data.
+            let next_ip = decoder.ip();
+            if next_ip >= end || next_ip.checked_add(1).is_none() {
+                break;
+            }
+            decoder.set_ip(next_ip.saturating_add(1));
+            continue;
+        }
+        instructions.push(instruction);
     }
     (!instructions.is_empty()).then_some(instructions)
 }
@@ -846,7 +883,7 @@ fn retained_rax_move(instruction: &Instruction) -> bool {
         && instruction.op1_kind() == OpKind::Register
         && matches!(
             instruction.op0_register(),
-            Register::RSI | Register::R12 | Register::R13
+            Register::RSI | Register::R12 | Register::R13 | Register::R14 | Register::R15
         )
         && instruction.op1_register() == Register::RAX
 }
@@ -1188,11 +1225,157 @@ fn decode_gnames_inline_root_recipes(
         .collect()
 }
 
+/// Detect `xor edx, edx` / `xor rdx, rdx` as an initial zero-seed marker.
+fn is_xor_edx_zero(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Xor
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+        && matches!(instruction.op0_register(), Register::EDX | Register::RDX)
+        && instruction.op0_register() == instruction.op1_register()
+}
+
+/// Detect `mov [rip+disp32], rax` (`48 89 05 disp32`); returns the RIP-relative
+/// destination RVA.
+fn rip_store_from_rax(instruction: &Instruction) -> Option<u32> {
+    (instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Memory
+        && instruction.memory_base() == Register::RIP
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op1_register() == Register::RAX)
+        .then(|| u32::try_from(instruction.ip_rel_memory_address()).ok())
+        .flatten()
+}
+
+/// Decode a V4 root recipe (2609.1.1.65 shape):
+///
+/// The accessor calls a helper that seeds an encrypted global via
+/// `xor edx, edx; mov ecx, K; mov rax, [Xe_encrypt]; call rax; ... mov [rip+DAT_A0], rax`.
+/// The materialization recipe reads `[DAT_A0]` and applies `Xe_decrypt(K)` once.
+/// The helper's outer wrap/unwrap with a second key K4 is a no-op end-to-end
+/// (the accessor unwraps K4 immediately after reading the helper's out-buffer),
+/// so only the inner K is retained.
+///
+/// Crucially, the helper's own XeDecrypt reference points to the ENCRYPT
+/// routine (Xe_encrypt), which is not the DECRYPT routine that the walker
+/// requires. The routine storage is therefore taken from the ACCESSOR's own
+/// `mov rax, [rip+X] ; call rax` load, not from the helper body.
+fn decode_helper_v4_gnames_root_recipes_for_accessor(
+    module: &CapturedModule,
+    accessor_site_rva: u32,
+    helper_rva: u32,
+) -> BTreeSet<DecodedGNamesRootRecipe> {
+    // Recover the accessor's DECRYPT routine storage from its own bytes so the
+    // recipe uses the same routine the walker validates against.
+    let accessor_head = decode_instruction_prefix(module, accessor_site_rva, 9);
+    let Some(accessor_head) = accessor_head else {
+        return BTreeSet::new();
+    };
+    let Some(accessor_routine_storage) = rip_load(&accessor_head[6], Register::RAX) else {
+        return BTreeSet::new();
+    };
+    let Some(instructions) = decode_instructions_bounded(module, helper_rva) else {
+        return BTreeSet::new();
+    };
+    let mut recipes = BTreeSet::new();
+    for (seed_index, seed) in instructions.iter().enumerate() {
+        if !is_xor_edx_zero(seed) {
+            continue;
+        }
+        // Expect within the next 6 instructions: mov ecx, K ; mov rax, [rip+XeE] ; call rax
+        let window = &instructions[seed_index + 1..(seed_index + 6).min(instructions.len())];
+        let Some(key_idx) = window.iter().position(|i| {
+            i.mnemonic() == Mnemonic::Mov
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register() == Register::ECX
+                && i.op1_kind() == OpKind::Immediate32
+        }) else {
+            continue;
+        };
+        let key_ins = &window[key_idx];
+        if key_idx + 2 >= window.len() {
+            continue;
+        }
+        let routine_ins = &window[key_idx + 1];
+        let call_ins = &window[key_idx + 2];
+        if rip_load(routine_ins, Register::RAX).is_none() {
+            continue;
+        }
+        if !indirect_rax_call(call_ins) {
+            continue;
+        }
+        // Now look ahead up to 32 instructions for `mov [rip+DAT_A0], rax`.
+        let sink_search_start = seed_index + 1 + key_idx + 3;
+        let sink_end = (sink_search_start + 32).min(instructions.len());
+        let Some(store_rva) = instructions[sink_search_start..sink_end]
+            .iter()
+            .find_map(rip_store_from_rax)
+        else {
+            continue;
+        };
+        if store_rva == 0
+            || store_rva >= module.identity.image_size
+            || accessor_routine_storage == 0
+            || accessor_routine_storage >= module.identity.image_size
+        {
+            continue;
+        }
+        recipes.insert(DecodedGNamesRootRecipe {
+            storage_rva: store_rva,
+            steps: vec![DecodedGNamesXeStep {
+                key: key_ins.immediate32(),
+                routine_storage_rva: accessor_routine_storage,
+                dereference_after: false,
+            }],
+        });
+    }
+    recipes
+}
+
+fn decode_gnames_helper_v4_root_recipes(
+    module: &CapturedModule,
+    decoded: &DecodedCandidateCatalog,
+) -> Vec<DecodedGNamesRootRecipe> {
+    decoded
+        .raw_site_rvas
+        .iter()
+        .filter_map(|site| {
+            decode_gnames_consumer_accessor(module, *site).map(|helper| (*site, helper))
+        })
+        .flat_map(|(site, helper)| {
+            decode_helper_v4_gnames_root_recipes_for_accessor(module, site, helper)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Identity-gated V4 wrapper for the pinned-SDK locator path. Same raw-site
+/// and match bounds as `decode_gnames_helper_root_recipe_candidates`, but
+/// runs the V4 accessor+helper decode that models the 2609.1.1.65 shape
+/// (single-step `Deref → Xe(K)` recipe with the DECRYPT routine storage
+/// extracted from the accessor).
+pub(crate) fn decode_gnames_helper_v4_root_recipe_candidates(
+    module: &CapturedModule,
+    pattern_family_id: &str,
+    pattern: &str,
+    max_matches: usize,
+) -> anyhow::Result<Vec<DecodedGNamesRootRecipe>> {
+    let decoded =
+        crate::bootstrap::decode_pattern_candidates(module, pattern_family_id, pattern)
+            .with_context(|| format!("decode {pattern_family_id} GNames V4 helper consumers"))?;
+    let raw_site_count = usize::try_from(decoded.raw_site_count).unwrap_or(usize::MAX);
+    if raw_site_count == 0 || raw_site_count > max_matches {
+        anyhow::bail!(
+            "{pattern_family_id} GNames V4 helper locator failed: raw match count {raw_site_count} is outside 1..={max_matches}"
+        );
+    }
+    Ok(decode_gnames_helper_v4_root_recipes(module, &decoded))
+}
+
 /// Decode one canonical current helper-owned GNames root recipe. This is the
 /// identity-gated counterpart to the V2 Pattern Catalog decoder and preserves
 /// the same raw-site and exactly-one-recipe boundaries used by semantic
 /// discovery.
-#[cfg(test)]
 pub(crate) fn decode_gnames_helper_root_recipe_candidates(
     module: &CapturedModule,
     pattern_family_id: &str,
@@ -1214,6 +1397,7 @@ pub(crate) fn decode_gnames_helper_root_recipe_candidates(
 /// identity-gated pinned definition. This preserves the V3 catalog decoder's
 /// raw-site bound while leaving exact recipe cardinality to the reviewed
 /// caller.
+#[allow(dead_code)]
 pub(crate) fn decode_gnames_inline_root_recipe_candidates(
     module: &CapturedModule,
     pattern_family_id: &str,
@@ -1279,6 +1463,32 @@ pub(crate) fn decode_unique_xe_decrypt_direct_storage_candidate(
         .into_iter()
         .next()
         .expect("one checked candidate"))
+}
+
+/// Decode every direct XeDecrypt routine-storage candidate reachable from
+/// the pattern. Unlike [`decode_unique_xe_decrypt_direct_storage_candidate`],
+/// this returns all decoded aliases so the caller can canonicalise on the
+/// underlying function pointer. Used by the pinned-SDK locator on builds
+/// where multiple storage RVAs are legitimate aliases of the same routine
+/// (2609.1.1.65 has at least four such aliases).
+pub(crate) fn decode_xe_decrypt_direct_storage_candidates(
+    module: &CapturedModule,
+    pattern_family_id: &str,
+    pattern: &str,
+    max_matches: usize,
+) -> anyhow::Result<Vec<DecodedXeDecryptStorageCandidate>> {
+    let decoded =
+        crate::bootstrap::decode_pattern_candidates(module, pattern_family_id, pattern)
+            .with_context(|| format!("decode {pattern_family_id} direct XeDecrypt consumers"))?;
+    let raw_site_count = usize::try_from(decoded.raw_site_count).unwrap_or(usize::MAX);
+    if raw_site_count == 0 || raw_site_count > max_matches {
+        anyhow::bail!(
+            "{pattern_family_id} direct XeDecrypt locator failed: raw match count {raw_site_count} is outside 1..={max_matches}"
+        );
+    }
+    Ok(decode_xe_decrypt_direct_cold_storage_candidates(
+        module, &decoded,
+    ))
 }
 
 impl ValidatedPatternCatalog {
@@ -1385,6 +1595,11 @@ impl ValidatedPatternCatalog {
                     }
                     PatternDecoderKind::GNamesUnrealNamesAccessorV3 => {
                         let recipes = decode_gnames_inline_root_recipes(module, &decoded);
+                        let count = recipes.len().try_into().unwrap_or(u32::MAX);
+                        (Vec::new(), recipes, Some(count))
+                    }
+                    PatternDecoderKind::GNamesUnrealNamesAccessorV4 => {
+                        let recipes = decode_gnames_helper_v4_root_recipes(module, &decoded);
                         let count = recipes.len().try_into().unwrap_or(u32::MAX);
                         (Vec::new(), recipes, Some(count))
                     }
@@ -2294,6 +2509,22 @@ patterns:
                 // 2608.1.2.7 new-build variants: historical zero on this
                 // 0x6A79AC3D fixture; accepted on the live 6A8C1594 module.
                 ("tslgame-reflection-ustruct-linker-v7".into(), (0, 0)),
+                // 2608.1.2.9 new-build variants: historical zero on this
+                // 0x6A79AC3D fixture; accepted on the live 6A91588E module.
+                ("tslgame-reflection-ustruct-linker-v8".into(), (0, 0)),
+                (
+                    "tslgame-reflection-ufunction-native-dispatch-v8".into(),
+                    (0, 0)
+                ),
+                ("tslgame-reflection-uenum-names-consumer-v1".into(), (0, 0)),
+                // Update-resilient variants: v9 linker/dispatch wildcard mask and
+                // offset bytes; v2 UEnum wildcards member offsets.
+                ("tslgame-reflection-ustruct-linker-v9".into(), (0, 0)),
+                (
+                    "tslgame-reflection-ufunction-native-dispatch-v9".into(),
+                    (1, 1)
+                ),
+                ("tslgame-reflection-uenum-names-consumer-v2".into(), (0, 0)),
             ])
         );
     }
@@ -2342,6 +2573,11 @@ patterns:
                 // fixture (InternalIndex/FName layout shifted); accepted live on 6A8C1594.
                 ("tslgame-uobject-internal-index-consumer-v5".into(), (0, 0)),
                 ("tslgame-uobject-fname-header-consumer-v5".into(), (0, 0)),
+                // 2608.1.2.9 FName variant: zero on this 0x6A79AC3D fixture;
+                // accepted live on 6A91588E (FName moved to +0x0C/+0x10).
+                ("tslgame-uobject-fname-header-consumer-v6".into(), (0, 0)),
+                // Update-resilient: wildcarded FName member offsets.
+                ("tslgame-uobject-fname-header-consumer-v7".into(), (0, 0)),
             ])
         );
     }

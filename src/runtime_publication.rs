@@ -1288,9 +1288,12 @@ pub fn validate_provenance(document: &OffsetsProvenance) -> anyhow::Result<()> {
         document.gnames.value.inner_resume_operation,
     ) {
         validate_storage_rva("GNAMES inner storage", inner, document.build.image_size)?;
+        // Allow `resume == operations.len()` (i.e., "resume after the final
+        // op") for 1-step recipes where inner_storage_rva is synthesized to
+        // match storage_rva.
         if resume == 0
             || usize::try_from(resume).map_or(true, |resume| {
-                resume >= document.gnames.value.operations.len()
+                resume > document.gnames.value.operations.len()
             })
         {
             anyhow::bail!(

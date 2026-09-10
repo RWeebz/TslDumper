@@ -6022,7 +6022,7 @@ mod tests {
         index.authority_model = SdkAuthorityModel::ReviewedBuildPinned {
             binding: binding.clone(),
         };
-        index.provenance.build.game_version = "build-pinned-6A79AC3D".into();
+        index.provenance.build.game_version = "build-pinned-6A91588E".into();
         index.provenance.build.module.timestamp = binding.module.timestamp;
         index.provenance.build.module.image_size = binding.module.image_size;
         index.bootstrap_discoveries.clear();

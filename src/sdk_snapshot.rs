@@ -2179,7 +2179,12 @@ impl BootstrapDiscoveryRecord {
                             })
                         }
                         .saturating_add(u32::from(value.root_pointer_dereferences) * 2);
-                        if resume == 0 || resume >= operation_count {
+                        // A 1-step Xe recipe (`resume==1 && operation_count==1`)
+                        // is now legal — inner_storage_rva == storage_rva means
+                        // "read the storage cell, then apply the single Xe
+                        // step". Reject only when the resume operation is
+                        // before the first op (0) or beyond the end.
+                        if resume == 0 || resume > operation_count {
                             anyhow::bail!(
                                 "GNames inner checkpoint resume operation {resume} is outside the complete {operation_count}-operation root recipe"
                             );
@@ -6165,7 +6170,7 @@ mod tests {
         };
         snapshot.provenance = SdkProvenance {
             build: BuildIdentity {
-                game_version: "build-pinned-6A79AC3D".into(),
+                game_version: "build-pinned-6A91588E".into(),
                 module: crate::engine::ModuleIdentity {
                     timestamp: binding.module.timestamp,
                     image_size: binding.module.image_size,

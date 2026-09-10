@@ -205,6 +205,12 @@ pub enum PropertyOffsetEncoding {
     #[default]
     Plain,
     AddressSelectedMixV1,
+    /// Build 0x6AA24AEC: same 50-case address-selected family as
+    /// `AddressSelectedMixV1`, but the cipher word is assembled from four
+    /// scattered UProperty bytes (+0x39, +0x38, +0x58, +0x68, low byte first),
+    /// the selector is derived from `property_address + 0x48`, and all fifty
+    /// per-case transforms were re-transcribed from this build's dispatch.
+    AddressSelectedMixV2,
     /// A bounded current-invocation `UProperty::SetupOffset` instruction
     /// program supplies the selector, scattered storage bytes, and inverse
     /// transform while the attached SDK Snapshot is captured.
