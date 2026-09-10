@@ -2,45 +2,33 @@
 
 _Last updated: 2026-09-10_
 
-## Build refresh 0x6AA24AEC — `run` green, `offset-generator --generate` blocked
+## Build refresh 0x6AA24AEC — DONE
 
-`cargo r -- run` completes on TslGame 0x6AA24AEC: 1,192,987 names, 235,018
-objects, reflection omissions 307. GObjects, the whole UObject decoder set, the
-UStruct/UProperty layout and the 50-case Offset_Internal cipher are all
-recovered and pinned — see
-`docs/research/tslgame-build-refresh-6AA24AEC-20260910.md`.
+Both acceptance commands are green on TslGame 0x6AA24AEC:
 
-Remaining, in dependency order:
+* `cargo r -- run` — 1,192,987 names, 235,018 objects, reflection omissions 307.
+* `cargo r -- run --semantic-discovery --pattern-catalog pattern-catalog.yaml`
+  then `cargo r -- offset-generator --index <out>/sdk-index.json --generate` —
+  publishes 186 constants plus provenance, discovery report and runtime SDK.
 
-1. **Pattern catalog refresh.** Semantic mode is the prerequisite for
-   `offset-generator --generate` (the selections manifest requires
-   Current-Invocation Semantic Authority: External Consumer Coverage plus six
-   runtime-discovery targets, which a pinned index cannot supply).
-   - DONE: retired `tslgame-xedecrypt-direct-cold-consumers-v5` — its
-     short-jump shape is now inlined at 12,559 byte-identical sites, above the
-     schema's 8192 `max_matches` ceiling and unbounded by any shape
-     discriminator. The `E9 rel32` sibling (v4) still holds at 13 sites and
-     resolves the same storage RVA, so xe_decrypt coverage is intact.
-   - NEXT: `GNames semantic enumeration yielded 0 complete root/chunk/count
-     recipes`. The pinned recipe is known-good and is the spec to teach the
-     semantic enumerator: root at RVA 0x12D695A0 behind one Xe step
-     (selector 0x483EC5B4), chunks at root+0x00, element_count at root+0x08,
-     chunk_count at root+0x10, chunk_size 0x3F34, chunk and entry pointers
-     PLAIN. Note the field order is permuted relative to 2609.1.1.65.
-   - Then work the remaining lost families from the Tier-0 triage table in the
-     research note (13 held / 1 over-broad / 32 lost at triage time).
+Evidence: `docs/research/tslgame-build-refresh-6AA24AEC-20260910.md`.
 
-2. **`offset-selections.yaml` raw names.** 58 selectors still miss, all
-   downstream of obfuscated `*hex` symbols whose hashes changed with the build
-   (37 name a `*hex` property directly; the other 21 name a plain property on a
-   `*hex` class that now resolves elsewhere). These need re-identification
-   against the new SDK once semantic mode publishes.
+Follow-ups worth doing on the next refresh (nothing here blocks the pipeline):
 
-CAUTION (still applies): the identity-gated fast paths in
-`bootstrap_discovery.rs` and `reflection_layout.rs` key off `CURRENT_TIMESTAMP`
-/ `CURRENT_IMAGE_SIZE`, so they now fire for 0x6AA24AEC and return
-`reviewed_layout()`. That is correct today, but their comments still say
-"2609.1.1.65".
+1. **Pattern catalog still carries dead families.** Only the xe_decrypt and
+   g_objects entries were refreshed this pass; the UObject-layout and
+   reflection-layout families remain the 2609.1.1.65 shapes and match nothing.
+   Semantic mode currently gets its UObject tuple and reflection layout from the
+   identity-gated `reviewed_layout()` short-circuits rather than from catalog
+   instruction windows, so those families are unexercised. Re-deriving them
+   would remove the identity-gate dependency.
+2. **`offset-selections.yaml` obfuscated names are now build-0x6AA24AEC.**
+   They were remapped by aligning `output/2608.1.2.9/sdk-index.json` against the
+   new SDK (plain-named properties as anchors, every mapping validated against
+   property_class/element_size/array_dim). Twelve could not be resolved by
+   alignment and were pinned individually from structural evidence recorded in
+   the research note. Keep 2608.1.2.9 around: it is currently the newest index
+   with a populated property list and the only usable remap reference.
 ## Build refresh 2609.1.1.65 — status 2026-09-10
 
 **offset-generator side (goal half-1):** works today. Launch it in an

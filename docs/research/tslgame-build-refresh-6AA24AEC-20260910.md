@@ -299,19 +299,77 @@ sole parameter of a single-parameter function always has offset 0, which yields
 properties of AActor/UActorComponent/USceneComponent/APlayerController/UWidget:
 zero out-of-range results.
 
-### Current state
+### Getting semantic mode and the offset generator green
 
-* `cargo r -- run` — **works**. 1,192,987 names, 235,018 objects,
-  reflection omissions 307. Spot-checked SDK output is genuine UE4 geometry.
-* `cargo r -- offset-generator --generate` — **not yet**. It reads the pinned
-  index fine, but `offset-selections.yaml` requires
-  *Current-Invocation Semantic Authority* (External Consumer Coverage plus six
-  runtime-discovery targets), and 58 of its selectors name raw `*hex` symbols
-  whose hashes changed with the build.
-* Semantic mode is the prerequisite and is blocked on the pattern catalog:
-  `tslgame-xedecrypt-direct-cold-consumers-v5` had to be retired (its
-  short-jump shape is now inlined at 12,559 byte-identical sites, past the
-  schema's 8192 ceiling and unbounded by any shape discriminator), and the next
-  blocker is `GNames semantic enumeration yielded 0 complete recipes` — the
-  catalog's GNames layout probes have not been taught this build's permuted
-  pool-root field order (chunks +0x00, element_count +0x08, chunk_count +0x10).
+`offset-selections.yaml` requires *Current-Invocation Semantic Authority*
+(External Consumer Coverage plus six runtime-discovery targets), which a pinned
+index structurally cannot supply, so semantic mode had to work first. Four
+things were blocking it:
+
+1. **`tslgame-xedecrypt-direct-cold-consumers-v5` was unbounded.** Its
+   `EB rel8` tail became the compiler's default and is now inlined at 12,559
+   byte-identical sites (same storage target, same selector, same 20-byte
+   tail). Narrowing on the key immediate, on the rel8 displacement, or by
+   extending past the jump all still select the whole cohort, and 12,559 is
+   above the schema's 8192 ceiling on `max_matches`. Retired; the `E9 rel32`
+   sibling still holds at 13 sites and resolves the same storage RVA.
+
+2. **`probe_entry_name` rejected the live name pool.** The GNames geometry probe
+   validates the last populated entry of the last chunk, and that entry on this
+   build is the font face `"-Bold"`. The charset filter only accepted
+   `[A-Za-z0-9_/.]`, so a legitimate hyphen failed the probe and the whole
+   enumeration returned zero recipes. Widened to printable ASCII — FName text is
+   not identifier-restricted: font faces, display names with spaces, and this
+   engine's `*<hex>` symbols are all normal — and a name longer than the probe
+   window now validates its readable prefix instead of being rejected for having
+   no terminator.
+
+3. **The reviewed-identity UObject short-circuit sat behind a bail it does not
+   need.** `discover_uobject_tuple_after_gnames_from_catalog` required a
+   UObject-layout catalog locator *before* reaching the identity gate that
+   composes the tuple from `reviewed_layout()` and never consults an instruction
+   window. Reordered so the requirement applies only to the generic probe.
+
+4. **The GObjects catalog entry matched nothing**, so the prober fell through to
+   a stale sibling that resolved a 16-byte-stride reserve region. Added
+   `tslgame-gobjects-primary-array-guard-v2` with the register-wildcarded shape.
+
+### Remapping `offset-selections.yaml`
+
+72 selectors named `*hex` symbols whose hashes changed with the build. They were
+remapped by aligning `output/2608.1.2.9/sdk-index.json` (the newest index with a
+populated property list) against the new SDK: plain-named properties act as
+anchors, declarations are aligned first so obfuscated owners resolve, and
+**every** mapping is validated against
+`(property_class, element_size, array_dim)` — a signature mismatch is dropped
+rather than guessed. That resolved 60.
+
+The remaining twelve were pinned individually from structural evidence:
+
+| selector | evidence |
+| --- | --- |
+| `PlayerCameraManager` camera cache | the class holds exactly two `StructProperty` of size 1504; the target is the first (CameraCache, not LastFrameCameraCache) |
+| `*67d81e098a`, `*980f637811`, `*9a00c6e927` | owner classes matched by identical property sequences under a uniform offset shift |
+| `Engine::*641bb51df4` | the two `UCurveBase` subclasses both shrank by 8 bytes, preserving their size ordering |
+| `TslCharacter` last-team-num | first `IntProperty` after `Team`, at `Team+16` in both builds |
+| `TslWeapon_Trajectory` gravity-Z | the sole `FloatProperty` of the class |
+| `TslWeapon_Gun` zeroing array | first of the adjacent `ArrayProperty` pair preceding `WeaponGunData` |
+| weapon-config enum | the `Bool` / `Enum` / `Map(80)` triple reproduces exactly |
+| `PLAYER_STATISTICS` | both builds hold exactly two `StructProperty` of size 12 in that class and the other is nailed by `PlayTime` |
+| `PLAYER_STATE_KILLED` | both builds hold exactly one `BoolProperty` with a non-null packed-bool mask in that class |
+
+Path-step owners (`path step 2 must declare struct ...`) were taken straight from
+the generator's own error text and applied in a loop until stable.
+
+### Current state — both acceptance commands green
+
+* `cargo r -- run` — 1,192,987 names, 235,018 objects, reflection omissions 307.
+* `cargo r -- run --semantic-discovery --pattern-catalog pattern-catalog.yaml`
+  followed by `cargo r -- offset-generator --index <out>/sdk-index.json
+  --generate` — publishes 186 constants, provenance, discovery report and the
+  runtime SDK header.
+
+Note that semantic mode still reaches its UObject tuple and reflection layout
+through the identity-gated `reviewed_layout()` short-circuits rather than from
+catalog instruction windows; the UObject-layout and reflection-layout catalog
+families were not re-derived this pass.

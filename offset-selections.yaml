@@ -28,7 +28,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslCharacter
-          property: "*af497bc182"
+          property: "*089c40aa68"
   - name: LAST_TEAM_NUM
     selector:
       kind: exact_path
@@ -36,7 +36,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslCharacter
-          property: "*9b10c4d2cf"
+          property: "*335760be1c"
   - name: MESH
     selector:
       kind: exact_path
@@ -76,7 +76,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: VehicleRiderComponent
-          property: "*5c442cd119"
+          property: "*2d021c4cd2"
   - name: REPLICATED_MOVEMENT
     selector:
       kind: exact_path
@@ -88,7 +88,7 @@ reflection:
         - package: Engine
           owner_kind: struct
           owner: RepMovement
-          property: "*70559737f9"
+          property: "*5719488588"
   - name: SEAT_INDEX
     selector:
       kind: exact_path
@@ -104,14 +104,14 @@ reflection:
         - package: Engine
           owner_kind: class
           owner: PlayerCameraManager
-          property: "*10b1fc487d"
+          property: "*db70705669"
         - package: Engine
           owner_kind: struct
-          owner: "*7073b015f2"
-          property: "*001deedbe9"
+          owner: "*3663b8ac95"
+          property: "*a02dd76252"
         - package: Engine
           owner_kind: struct
-          owner: "*1114f10bf8"
+          owner: "*feffdbe66f"
           property: Location
   - name: CAMERA_CACHE_ROTATION
     selector:
@@ -120,14 +120,14 @@ reflection:
         - package: Engine
           owner_kind: class
           owner: PlayerCameraManager
-          property: "*10b1fc487d"
+          property: "*db70705669"
         - package: Engine
           owner_kind: struct
-          owner: "*7073b015f2"
-          property: "*001deedbe9"
+          owner: "*3663b8ac95"
+          property: "*a02dd76252"
         - package: Engine
           owner_kind: struct
-          owner: "*1114f10bf8"
+          owner: "*feffdbe66f"
           property: Rotation
   - name: CAMERA_CACHE_FOV
     selector:
@@ -136,14 +136,14 @@ reflection:
         - package: Engine
           owner_kind: class
           owner: PlayerCameraManager
-          property: "*10b1fc487d"
+          property: "*db70705669"
         - package: Engine
           owner_kind: struct
-          owner: "*7073b015f2"
-          property: "*001deedbe9"
+          owner: "*3663b8ac95"
+          property: "*a02dd76252"
         - package: Engine
           owner_kind: struct
-          owner: "*1114f10bf8"
+          owner: "*feffdbe66f"
           property: FOV
   - name: WEAPON_PROCESSOR
     selector:
@@ -159,8 +159,8 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*9a00c6e927"
-          property: "*9cf86591e3"
+          owner: "*d9ef1fe703"
+          property: "*c477800759"
   - name: CURRENT_WEAPON_INDEX
     selector:
       kind: exact_path
@@ -168,11 +168,11 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: WeaponProcessorComponent
-          property: "*8f5d65f152"
+          property: "*13d0dd5581"
         - package: TslGame
           owner_kind: struct
-          owner: "*8f5d65f152"
-          property: "*64df07b936"
+          owner: "*13d0dd5581"
+          property: "*e1bd23a21f"
   - name: WEAPON_TRAJECTORY_OVERRIDE
     selector:
       kind: exact_path
@@ -180,7 +180,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon_Trajectory
-          property: "*f0949190d1"
+          property: "*b59a1ed3d8"
   - name: WEAPON_TRAJECTORY_DATA
     selector:
       kind: exact_path
@@ -196,7 +196,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: WeaponTrajectoryData
-          property: "*d9fee89219"
+          property: "*9d0706cb2c"
   - name: TRAJECTORY_GRAVITY_Z
     selector:
       kind: exact_path
@@ -204,7 +204,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon_Trajectory
-          property: "*172fdd7abf"
+          property: "*9159f2609f"
   - name: MESH_3P_WEAPON
     selector:
       kind: exact_path
@@ -212,7 +212,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon
-          property: "*911d29d62a"
+          property: "*f24761505c"
   - name: WEAPON_ATTACHMENT_SLOT_RECORDS
     selector:
       kind: exact_path
@@ -220,7 +220,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon
-          property: "*d7840ebf77"
+          property: "*b02a225c89"
   - name: WEAPON_ATTACHMENT_ASSET_DATA
     selector:
       kind: exact_path
@@ -228,14 +228,14 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon
-          property: "*46ffc583ad"
+          property: "*6976c39192"
   - name: WEAPON_ATTACHMENT_DATA
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*3583dc86ba"
+          owner: "*13e6446820"
           property: WeaponAttachmentData
   - name: WEAPON_ATTACHED_ITEM_INDICES
     selector:
@@ -244,7 +244,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon
-          property: "*ff8fc77e13"
+          property: "*3dc8697787"
   - name: FIRING_ATTACH_POINT
     selector:
       kind: exact_path
@@ -252,7 +252,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon
-          property: "*e760f77d8c"
+          property: "*7328595a06"
   - name: SCOPING_ATTACH_POINT
     selector:
       kind: exact_path
@@ -268,7 +268,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslWeapon_Gun
-          property: "*564af5794b"
+          property: "*6cd0e480bd"
   - name: DEFAULT_ZEROING_DISTANCES
     selector:
       kind: exact_path
@@ -279,24 +279,24 @@ reflection:
           property: WeaponConfig
         - package: TslGame
           owner_kind: struct
-          owner: "*4bcbadc3a3"
-          property: "*6ec5536ed6"
+          owner: "*76e88772fe"
+          property: "*741a9e6e4d"
   - name: ATTACHMENT_OBJECTS_BOUNDED
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*1eed1f2a28"
-          property: "*c14ac44edc"
+          owner: "*2dcb34867e"
+          property: "*fb7a9a975a"
   - name: DISPROVED_PARTICLE_FIELD
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*1eed1f2a28"
-          property: "*3860e97ee6"
+          owner: "*2dcb34867e"
+          property: "*7158469464"
   - name: WEAPON_CONFIG_WEAPON_CLASS
     selector:
       kind: exact_path
@@ -307,24 +307,24 @@ reflection:
           property: WeaponConfig
         - package: TslGame
           owner_kind: struct
-          owner: "*4bcbadc3a3"
-          property: "*6d9c92e761"
+          owner: "*76e88772fe"
+          property: "*d194e75db0"
   - name: BALLISTIC_CURVE
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*2f641a6924"
-          property: "*eb704c7cc3"
+          owner: "*f033e1f2e0"
+          property: "*ced517632a"
   - name: FLOAT_CURVES
     selector:
       kind: exact_path
       path:
         - package: Engine
           owner_kind: class
-          owner: "*641bb51df4"
-          property: "*684b71f0e1"
+          owner: "*5e2750edbb"
+          property: "*b4ad4b6de1"
   - name: KEYS
     selector:
       kind: exact_path
@@ -356,7 +356,7 @@ reflection:
         - package: Engine
           owner_kind: class
           owner: PlayerController
-          property: "*3f472ef096"
+          property: "*267f401a86"
   - name: PLAYER_STATE
     selector:
       kind: exact_path
@@ -373,7 +373,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslPlayerStateBase
-          property: "*910951aa1b"
+          property: "*4e80ea594b"
   - name: PLAYER_STATISTICS
     selector:
       kind: exact_path
@@ -381,7 +381,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslPlayerStateBase
-          property: "*00f5b8f9f9"
+          property: "*aa663299e8"
   - name: CAPSULE_COMPONENT
     selector:
       kind: exact_path
@@ -484,7 +484,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*22de18a562"
+          owner: "*876fe450e7"
           property: GravityScale
   - name: TIME_TILL_EXPLOSION
     selector:
@@ -510,7 +510,7 @@ reflection:
         - package: Engine
           owner_kind: class
           owner: SkinnedMeshComponent
-          property: "*e85610dfba"
+          property: "*c19053c805"
   - name: B_ALWAYS_CREATE_PHYSICS_STATE
     selector:
       kind: exact_path
@@ -558,7 +558,7 @@ reflection:
         - package: Engine
           owner_kind: class
           owner: PlayerController
-          property: "*48c4da9971"
+          property: "*00a66d936c"
   - name: BLOCK_INPUT_WIDGET_LIST
     selector:
       kind: exact_path
@@ -566,7 +566,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslBaseHUD
-          property: "*cbadebe939"
+          property: "*347c4cf7ef"
   - name: B_SHOW_MOUSE_CURSOR
     selector:
       kind: exact_path
@@ -582,7 +582,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslCharacter
-          property: "*8452d31b9e"
+          property: "*f5b8b11d8c"
   - name: LAYOUT_DATA
     selector:
       kind: exact_path
@@ -630,14 +630,14 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslGameStateBase
-          property: "*790c485ae5"
+          property: "*e22665d40d"
   - name: SAFETY_ZONE_POSITION
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*67e7c207f8"
+          owner: "*89d28cc6e1"
           property: SafetyZonePosition
   - name: SAFETY_ZONE_RADIUS
     selector:
@@ -645,7 +645,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*67e7c207f8"
+          owner: "*89d28cc6e1"
           property: SafetyZoneRadius
   - name: BLUE_ZONE_RADIUS
     selector:
@@ -653,7 +653,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*67e7c207f8"
+          owner: "*89d28cc6e1"
           property: BluezoneRadius
   - name: BLUE_ZONE_POSITION
     selector:
@@ -661,8 +661,8 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*67e7c207f8"
-          property: "*883c3fc489"
+          owner: "*89d28cc6e1"
+          property: "*69c487fd3b"
   - name: NUM_ALIVE_TEAMS
     selector:
       kind: exact_path
@@ -798,14 +798,14 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: DroppedItemGroup
-          property: "*948d0aafd6"
+          property: "*8b99a88ba8"
   - name: DROPPED_ITEM_GROUP_MANAGER_WORLD
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*67d81e098a"
+          owner: "*04b0ffa228"
           property: World
   - name: DROPPED_ITEM_GROUP_ATTACHED_ITEMS
     selector:
@@ -822,7 +822,7 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslDroppedItemGroupManager
-          property: "*d99511286b"
+          property: "*660afa5207"
   - name: DROPPED_ITEM_GROUP_COMPONENTS
     selector:
       kind: exact_path
@@ -830,14 +830,14 @@ reflection:
         - package: TslGame
           owner_kind: class
           owner: TslDroppedItemGroupManager
-          property: "*a298fce178"
+          property: "*14c289a8c5"
   - name: DROPPED_ITEM_GROUP_COMPONENT_ITEM
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*d2b33f3e3f"
+          owner: "*846a0b4528"
           property: Item
   - name: ACTOR_BLUEPRINT_CREATED_COMPONENTS
     selector:
@@ -885,7 +885,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*677ee76517"
+          owner: "*7dff736ba8"
           property: DroppedItemMeshData
   - name: ITEM_DEFINITION_ID
     selector:
@@ -893,7 +893,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*677ee76517"
+          owner: "*7dff736ba8"
           property: ItemID
   - name: ITEM_ROW_ITEM_NAME
     selector:
@@ -901,7 +901,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*677ee76517"
+          owner: "*7dff736ba8"
           property: ItemName
   - name: ITEM_ROW_ITEM_DETAILED_NAME
     selector:
@@ -909,7 +909,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*677ee76517"
+          owner: "*7dff736ba8"
           property: ItemDetailedName
   - name: ITEM_ROW_ITEM_ID
     selector:
@@ -917,7 +917,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*677ee76517"
+          owner: "*7dff736ba8"
           property: ItemID
   - name: ITEM_ROW_ITEM_CLASS
     selector:
@@ -925,7 +925,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*677ee76517"
+          owner: "*7dff736ba8"
           property: ItemClass
   - name: EQUIPABLE_ITEM_LEVEL_TYPE
     selector:
@@ -933,7 +933,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: struct
-          owner: "*a57286e754"
+          owner: "*ade180f0b5"
           property: EquipableItemLevelType
   - name: ATTACHED_ITEMS
     selector:
@@ -1077,7 +1077,7 @@ reflection:
       path:
         - package: Engine
           owner_kind: class
-          owner: "*604cac00da"
+          owner: "*9d85998ee1"
           property: SocketName
   - name: STATIC_RELATIVE_SCALE
     selector:
@@ -1085,7 +1085,7 @@ reflection:
       path:
         - package: Engine
           owner_kind: class
-          owner: "*604cac00da"
+          owner: "*9d85998ee1"
           property: RelativeScale
   - name: STATIC_RELATIVE_LOCATION
     selector:
@@ -1093,7 +1093,7 @@ reflection:
       path:
         - package: Engine
           owner_kind: class
-          owner: "*604cac00da"
+          owner: "*9d85998ee1"
           property: RelativeLocation
   - name: STATIC_RELATIVE_ROTATION
     selector:
@@ -1101,7 +1101,7 @@ reflection:
       path:
         - package: Engine
           owner_kind: class
-          owner: "*604cac00da"
+          owner: "*9d85998ee1"
           property: RelativeRotation
   - name: INPUT_YAW_SCALE
     selector:
@@ -1190,7 +1190,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*980f637811"
+          owner: "*6c7f0ccc53"
           property: Durability
   - name: DURABILITY_MAX
     selector:
@@ -1198,8 +1198,8 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*980f637811"
-          property: "*66578959c2"
+          owner: "*6c7f0ccc53"
+          property: "*19663a504b"
   - name: VEHICLE_COMMON_COMPONENT
     selector:
       kind: exact_path
@@ -1222,7 +1222,7 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*9bfa1ccfe2"
+          owner: "*7742b76aa6"
           property: Fuel
   - name: VEHICLE_FUEL_MAX
     selector:
@@ -1230,15 +1230,15 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*9bfa1ccfe2"
-          property: "*3e6e218d67"
+          owner: "*7742b76aa6"
+          property: "*a283705d70"
   - name: VEHICLE_HEALTH
     selector:
       kind: exact_path
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*9bfa1ccfe2"
+          owner: "*7742b76aa6"
           property: Health
   - name: VEHICLE_HEALTH_MAX
     selector:
@@ -1246,8 +1246,8 @@ reflection:
       path:
         - package: TslGame
           owner_kind: class
-          owner: "*9bfa1ccfe2"
-          property: "*004789688b"
+          owner: "*7742b76aa6"
+          property: "*788fe054fb"
   - name: GLOBAL_ANIM_RATE_SCALE
     selector:
       kind: exact_path

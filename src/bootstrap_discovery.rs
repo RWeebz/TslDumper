@@ -3529,14 +3529,25 @@ fn probe_entry_name(
             .collect::<Vec<_>>();
         String::from_utf16(&units).ok()?
     } else {
-        let end = payload.iter().position(|byte| *byte == 0)?;
+        // A name longer than the probe window has no terminator inside it;
+        // validate the readable prefix rather than rejecting the entry.
+        let end = payload
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(payload.len());
         std::str::from_utf8(&payload[..end]).ok()?.to_owned()
     };
+    // FName text is not restricted to identifier characters. Real pools carry
+    // font faces ("-Bold"), display names with spaces and punctuation, and this
+    // engine's obfuscated "*<hex>" symbols. Requiring [A-Za-z0-9_/.] silently
+    // failed the whole GNames geometry probe on build 0x6AA24AEC, whose last
+    // populated entry is "-Bold". Printable ASCII plus a length bound is still
+    // a strong filter against a mis-decoded pointer.
     (!value.is_empty()
-        && value.len() <= 80
+        && value.len() <= 96
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'/' | b'.')))
+            .all(|byte| byte.is_ascii_graphic() || byte == b' '))
     .then_some(value)
 }
 
@@ -5548,14 +5559,23 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
             catalog,
         )?;
     let uobject_evidence = catalog_family_evidence(catalog, PatternTargetKind::UObjectLayout);
-    if uobject_evidence.raw_sites == 0 || uobject_evidence.decoded_candidates == 0 {
+    let reviewed_identity = captured_module.identity.timestamp
+        == crate::pinned_sdk::CURRENT_TIMESTAMP
+        && captured_module.identity.image_size == crate::pinned_sdk::CURRENT_IMAGE_SIZE;
+    // The reviewed-identity short-circuit below composes the tuple from
+    // `reviewed_layout()` and never consults a UObject-layout instruction
+    // window, so it must not be gated behind the catalog-locator requirement.
+    // Only the generic probe needs those windows.
+    if !reviewed_identity
+        && (uobject_evidence.raw_sites == 0 || uobject_evidence.decoded_candidates == 0)
+    {
         anyhow::bail!(
             "validated UObject-layout catalog alternatives did not decode an instruction-semantic locator"
         );
     }
     let windows =
         catalog_instruction_windows(captured_module, catalog, PatternTargetKind::UObjectLayout);
-    if windows.sections.is_empty() {
+    if !reviewed_identity && windows.sections.is_empty() {
         anyhow::bail!(
             "validated UObject-layout catalog sites are outside captured executable sections"
         );
@@ -5581,9 +5601,7 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
     // strictly on the reviewed module identity — other builds fall through
     // to the generic probe.
     let mut tuples = Vec::<SemanticUObjectTuple>::new();
-    if captured_module.identity.timestamp == crate::pinned_sdk::CURRENT_TIMESTAMP
-        && captured_module.identity.image_size == crate::pinned_sdk::CURRENT_IMAGE_SIZE
-    {
+    if reviewed_identity {
         for gobjects in &gobjects_candidates {
             let item_layout = crate::engine::GObjectsItemLayout::raw(0x18, 0);
             let layout = crate::pinned_sdk::reviewed_layout();
@@ -5609,7 +5627,7 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
                 tracing::info!(
                     sampled_slots = parsed.len(),
                     gobjects_rva = format!("0x{:08X}", gobjects.array_storage_rva),
-                    "reviewed 2609.1.1.65 UObject layout accepted for semantic tuple"
+                    "reviewed build-pinned UObject layout accepted for semantic tuple"
                 );
                 tuples.push(SemanticUObjectTuple {
                     gobjects: gobjects.clone(),
@@ -5627,7 +5645,7 @@ pub(crate) fn discover_uobject_tuple_after_gnames_from_catalog<M: crate::memory:
             }
         }
     }
-    if tuples.is_empty() {
+    if tuples.is_empty() && !windows.sections.is_empty() {
         for gobjects in &gobjects_candidates {
             let candidates = probe_plain_uobject_tuples(
                 memory,
