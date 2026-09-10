@@ -11,6 +11,19 @@ patterns:
     aob: "48 8B 05 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? FF D0 48 8B D0 E9 ?? ?? ?? ??"
     decoder: xe_decrypt_storage_v3
     max_matches: 32
+  # 2609.1.1.65 had a sibling `tslgame-xedecrypt-direct-cold-consumers-v5`
+  # whose tail was `EB rel8` (jmp short) instead of `E9 rel32`; it matched six
+  # sites there.
+  #
+  # RETIRED on build 0x6AA24AEC. The short-jump form became the compiler's
+  # default for this helper and is now inlined at 12559 byte-identical sites
+  # (same storage disp target 0x10EEC228, same selector 0x483EC5AD, same
+  # 20-byte tail), so no shape-level discriminator can bound it: narrowing on
+  # the key immediate, on the rel8 displacement, or by extending past the jump
+  # all still select the whole cohort, and 12559 exceeds the schema's 8192
+  # ceiling on max_matches. The `E9 rel32` sibling above still holds at 13
+  # in-module sites on this build and resolves the same storage RVA, so
+  # xe_decrypt coverage is unaffected.
   - id: tslgame-gnames-unreal-names-accessor-v2
     target: g_names
     aob: "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??"
@@ -23,6 +36,23 @@ patterns:
     target: g_names
     aob: "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 75 ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 ?? 8B ??"
     decoder: gnames_unreal_names_accessor_v2
+    max_matches: 8
+  # 2609.1.1.65: the guarded-init check compiled with a long-form JNE
+  # (`0F 85 rel32`) instead of the short `75 rel8`, and the tail store
+  # settled on `4C 8B F8` (mov r15,rax) rather than any 2-byte reg move.
+  # Same helper indirection, same XeDecrypt call ABI. Two matches (both
+  # sibling FName accessor call sites; primary storage RVA 0x1177B828).
+  #
+  # NOTE: the AoB matches at Tier 0 but the v2 and v3 helper decoders both
+  # reject the new-build helper because the root recipe simplified from a
+  # three-step Xe/Deref/Xe/Deref/Xe chain to a single Deref+Xe. A future
+  # refresh must extend the helper decoder grammar (or introduce v4) before
+  # this entry can be accepted through the semantic gate. Preserved for the
+  # signature-first triage record on the next refresh.
+  - id: tslgame-gnames-unreal-names-accessor-helper-v2
+    target: g_names
+    aob: "E8 ?? ?? ?? ?? 48 8B 08 48 83 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B D1 B9 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? FF D0 4C 8B F8"
+    decoder: gnames_unreal_names_accessor_v4
     max_matches: 8
   - id: tslgame-gobjects-index-guard-and-storage-v4
     target: g_objects
@@ -48,6 +78,41 @@ patterns:
     aob: "3B 35 ?? ?? ?? ?? 7D ?? 48 8B 0D ?? ?? ?? ?? 48 89 4C 24 ?? 4D 85 C0 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B D1 41 8B CF FF D0 4C 8B 05 ?? ?? ?? ?? 48 8B D0 EB ?? 8B C1 C1 E9 08 C1 E0 18 0B C1 41 2B C5 C1 C8 08 35 ?? ?? ?? ?? 89 44 24 ?? 8B 44 24 ?? 05 ?? ?? ?? ?? 35 ?? ?? ?? ?? 89 44 24 ?? 48 8B 54 24 ?? 48 63 C6 48 8D 0C 40 48 8D 04 CA EB 03 48 8B C3 44 85 60 08"
     decoder: g_objects_storage_v1
     max_matches: 512
+  # 2609.1.1.65: GObjects architecture simplified. The array pointer is now
+  # stored RAW (no XeDecrypt), item stride shrank from 0x18 to 0x10, and the
+  # consumer no longer performs an inline decrypt at the guard site.
+  # Live geometry (recorded via CE reads at RVAs 0x13532F28 / 0x13532F30):
+  #   array_ptr = raw pointer, no keyed unwrap
+  #   count32   = 32-bit little-endian, immediately after the array slot
+  # Signature: guard (`cmp esi, [count]`) + tail (`movsxd rcx, esi; add rcx, rcx;
+  # mov rax, [array]; movups xmm6, [rax+rcx*8]`) — 5 unique matches across the
+  # module. Any single match reveals both storage RVAs.
+  #
+  # NOTE: the shared decoder `g_objects_storage_v1` currently expects the keyed
+  # `FF D0` XeDecrypt path. A new decoder grammar (`g_objects_storage_v2`) that
+  # models the raw-pointer + 16-byte-stride shape is required before this entry
+  # passes the semantic gate. Published now so Tier 0 finds the site immediately
+  # and the drift is measurable for the next refresh.
+  - id: tslgame-gobjects-index-guard-and-storage-v8
+    target: g_objects
+    aob: "3B 35 ?? ?? ?? ?? 7D ?? 48 63 CE 48 03 C9 48 8B 05 ?? ?? ?? ?? 0F 10 34 C8"
+    decoder: g_objects_storage_v1
+    max_matches: 8
+  # 2609.1.1.65: PRIMARY GObjects consumer (as opposed to the subsidiary
+  # registry that v6/v7/v8 identified). Reads count32 at RVA 0x132A2F70,
+  # then loads the encrypted array pointer at RVA 0x132A2F60 and XeDecrypts
+  # with keyed call using key 0x483ECCB9 through XeDecrypt storage at
+  # RVA 0x1177B300. Post-decryption, iterates FUObjectItems at 24-byte stride.
+  # The AoB is intentionally broad (matches every hardware-Xe fallback caller
+  # of this array) so the semantic decoder pool absorbs the whole cohort and
+  # canonicalizes on the shared (array_rva, count_rva) pair. Recovered via
+  # Ghidra + Cheat Engine + local shellcode-copy Xe execution
+  # (docs/research/tslgame-build-refresh-2609-1-1-65-*.md).
+  - id: tslgame-gobjects-primary-array-guard-v1
+    target: g_objects
+    aob: "44 8B 15 ?? ?? ?? ?? 41 3B FA 0F 8D ?? ?? ?? ?? 4C 8B 1D ?? ?? ?? ?? 4C 8B 0D ?? ?? ?? ?? 4D 85 DB 75 ?? 48 8B 05 ?? ?? ?? ?? 49 8B D1 B9 ?? ?? ?? ?? FF D0"
+    decoder: g_objects_storage_v1
+    max_matches: 512
   - id: tslgame-uobject-internal-index-consumer-v4
     target: u_object_layout
     aob: "8B 48 20 81 F1 ?? ?? ?? ?? 8B C1 8B F1 C1 E8 ?? 25 ?? ?? ?? ?? C1 E1 ?? 0B C1 C1 CE ?? 35 ?? ?? ?? ?? 33 F0 3B 35 ?? ?? ?? ?? 7D ??"
@@ -61,6 +126,78 @@ patterns:
     aob: "35 ?? ?? ?? ?? 8B F0 C1 E0 ?? C1 CE ?? 25 ?? ?? ?? ?? 33 F0 81 F6 ?? ?? ?? ?? 3B 35 ?? ?? ?? ?? 7D ??"
     decoder: u_object_layout_v1
     max_matches: 512
+  # 2609.1.1.65: InternalIndex moved to UObject+0x10 (was +0x28) and the
+  # decode BitMix32 constants rotated. Recovered directly from the GObjects
+  # consumer at RVA 0xE4F2EC (address 0x7FF71165F2EC in this live session).
+  # Instruction shape: `mov ecx, [r14+0x10]; xor ecx, K1; mov esi, ecx;
+  # ror esi, N1; mov eax, ecx; shr eax, N2; and eax, MASK; shl ecx, N3;
+  # or eax, ecx; xor eax, K2; xor esi, eax` — matches 346 sites, well within
+  # the u_object_layout max_matches bound.
+  # NOTE: the `u_object_layout_v1` decoder expects the old post-`35 K1` prefix
+  # anchoring. The new form starts with `mov ecx, [r14+0x10]` — a v2 decoder
+  # is required. Published now for Tier 0 discovery; blocked at the semantic
+  # gate until the decoder is extended.
+  - id: tslgame-uobject-internal-index-consumer-v6
+    target: u_object_layout
+    aob: "41 8B 4E 10 81 F1 ?? ?? ?? ?? 8B F1 C1 CE ?? 8B C1 C1 E8 ?? 25 ?? ?? ?? ?? C1 E1 ?? 0B C1 35 ?? ?? ?? ?? 33 F0"
+    decoder: u_object_layout_v1
+    max_matches: 512
+  # 2609.1.1.65: UObject.Class BitMix64 pointer decoder.
+  #   mov rax, [rcx+0x08]
+  #   mov rcx, 0x8C00F471093F0DD2   ; K1
+  #   xor rax, rcx
+  #   mov rcx, rax
+  #   ror rcx, 0x0B
+  #   and rax, 0xFFFFFFFFFFFFF800   ; left mask
+  #   shl rax, 0x15                  ; left shift 21
+  #   mov rdx, 0xD5F4705FF9AE3439   ; K2
+  #   xor rax, rdx
+  #   xor rcx, rax
+  # 6 live matches — every match's window carries the same BitMix64
+  # instruction program, which the UObject tuple probe extracts as a
+  # pointer decoder.
+  - id: tslgame-uobject-class-decoder-v1
+    target: u_object_layout
+    aob: "48 8B 41 08 48 B9 D2 0D 3F 09 71 F4 00 8C 48 33 C1 48 8B C8 48 C1 C9 0B 48 25 00 F8 FF FF 48 C1 E0 15 48 BA 39 34 AE F9 5F 70 F4 D5 48 33 C2 48 33 C8"
+    decoder: u_object_layout_v1
+    max_matches: 32
+  # 2609.1.1.65: UObject.Outer BitMix64 pointer decoder.
+  #   mov r14, 0x6DCF008A1BEB0543   ; K1
+  #   xor rdx, r14                   ; rdx = enc ^ K1 (enc pre-loaded by caller)
+  #   mov rcx, rdx
+  #   ror rcx, 0x21                  ; ror 33
+  #   mov rax, rdx
+  #   shr rax, 1
+  #   mov r15, 0x7FFFFFFF00000000   ; right mask
+  #   and rax, r15
+  #   shl rdx, 0x3F                  ; shl 63
+  #   or rax, rdx
+  #   xor rcx, rax
+  #   mov rax, 0xB29ED60821DC7403   ; K2
+  #   xor rcx, rax
+  - id: tslgame-uobject-outer-decoder-v1
+    target: u_object_layout
+    aob: "49 BE 43 05 EB 1B 8A 00 CF 6D 49 33 D6 48 8B CA 48 C1 C9 21 48 8B C2 48 D1 E8 49 BF 00 00 00 00 FF FF FF 7F 49 23 C7 48 C1 E2 3F 48 0B C2 48 33 C8 48 B8 03 74 DC 21 08 D6 9E B2 48 33 C8"
+    decoder: u_object_layout_v1
+    max_matches: 32
+  # 2609.1.1.65: UObject.FName pair BitMix32 decoder (read from decoded
+  # Class then re-decoded per-field: Number at +0x24, Index at +0x28).
+  # Provides both word programs to the UObject tuple probe.
+  #   mov eax, [rcx+0x24]
+  #   xor eax, 0xEF01255E            ; K1 for Number
+  #   mov edx, eax ; ror edx, 0x0C
+  #   shl eax, 4 ; mov r8d, 0xFFFF0000 ; and eax, r8d
+  #   xor edx, eax ; xor edx, 0x29705521
+  #   mov eax, [rcx+0x28]
+  #   xor eax, 0x075674D6            ; K1 for Index
+  #   mov ecx, eax ; ror ecx, 0x10
+  #   and eax, r8d
+  #   xor ecx, eax ; xor ecx, 0xE739DD50
+  - id: tslgame-uobject-fname-pair-decoder-v1
+    target: u_object_layout
+    aob: "8B 41 24 35 5E 25 01 EF 8B D0 C1 CA 0C C1 E0 04 41 B8 00 00 FF FF 41 23 C0 33 D0 81 F2 21 55 70 29 8B 41 28 35 D6 74 56 07 8B C8 C1 C9 10 41 23 C0 33 C8 81 F1 50 DD 39 E7"
+    decoder: u_object_layout_v1
+    max_matches: 256
   - id: tslgame-uobject-protected-header-consumer-v4
     target: u_object_layout
     aob: "8B 53 10 48 B8 ?? ?? ?? ?? ?? ?? ?? ?? 4C 8B 4F 18 81 F2 ?? ?? ?? ?? 44 8B 43 14 4C 33 C8 8B C2 8B CA C1 E8 ?? 41 81 F0 ?? ?? ?? ?? 25 ?? ?? ?? ?? C1 C9 ?? C1 E2 ?? 0B C2"
@@ -150,6 +287,15 @@ patterns:
   - id: tslgame-reflection-ufunction-native-dispatch-v8
     target: reflection_layout
     aob: "F7 40 08 00 00 00 20 0F 85 ?? ?? ?? ?? 41 F7 84 24 EC 00 00 00 00 04 00 00 74 ?? 49 8B 06 4C 8B 90 08 02 00 00 45 33 C9 4D 8B C7 49 8B D4 49 8B CE 41 FF D2"
+    decoder: reflection_layout_v3
+    max_matches: 4
+  # 2609.1.1.65: UFunction FunctionFlags moved to +0x138 (was +0xEC); native
+  # dispatch vtable +0x208 stable; Native flag mask 0x400 stable. One unique
+  # match at RVA 0x004383CC. Derived from Ghidra decompilation of the
+  # containing UFunction dispatch site plus CE disassembly of the exact bytes.
+  - id: tslgame-reflection-ufunction-native-dispatch-v10
+    target: reflection_layout
+    aob: "F7 40 08 00 00 00 20 0F 85 ?? ?? ?? ?? 41 F7 84 24 38 01 00 00 00 04 00 00 74 ?? 49 8B 06 4C 8B 90 08 02 00 00 45 33 C9 4D 8B C7 49 8B D4 49 8B CE 41 FF D2"
     decoder: reflection_layout_v3
     max_matches: 4
   # 2608.1.2.9: UEnum Names array consumer. The linker and native-dispatch
