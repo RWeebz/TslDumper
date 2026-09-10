@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 default-run = "dumper"
 
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 [dependencies]
 anyhow = "1"
 tracing = "0.1"

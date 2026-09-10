@@ -1,6 +1,6 @@
 ---
 name: refresh-pattern-catalog
-description: Recover, verify, and safely update this repository's TslGame Pattern Catalog AOB locators, replay tests, and research evidence with Cheat Engine MCP owning bounded AOB scans, disassembly, bytes, and live probes, while Ghidra MCP is used only to decompile CE-selected static functions. Use when a build change makes a XeDecrypt, GNames, GObjects, UObjectLayout, ReflectionLayout, or GWorld entry stale, missing, over-broad, or ambiguous, or when accepted and rejected signature research must be preserved.
+description: Recover, verify, and safely update this repository's TslGame Pattern Catalog AOB locators, replay tests, and research evidence, triaging the family's accumulated signatures against the new build before any research and escalating to reverse engineering only for roles that genuinely lost their site. Cheat Engine MCP + Lua scripting owns bounded AOB scans, disassembly, bytes, live probes, the shellcode-copy Xenuine primitive, and structural memory scans. Ghidra MCP is the final fallback — used only to decompile a CE-selected static function when Cheat Engine + Lua cannot answer the question. Use when a build change makes a XeDecrypt, GNames, GObjects, UObjectLayout, ReflectionLayout, or GWorld entry stale, missing, over-broad, or ambiguous, or when accepted and rejected signature research must be preserved.
 ---
 
 # Refresh Pattern Catalog
@@ -29,12 +29,17 @@ tool result, scan order, or uniqueness into production authority.
 ## Open one research session
 
 1. Before editing YAML or source, attach read-only Cheat Engine to the intended
-   process/module and bind it to the build's first PE dump. Then open the same
-   dump as the static Ghidra program. Never substitute an old RVA or guessed
-   member offset when either identity cannot be established.
+   process/module and bind it to the build's first PE dump. Ghidra is opened
+   later, on demand, only when a CE-nominated function needs decompilation
+   (see the parent skill's tier order). Never substitute an old RVA or
+   guessed member offset when live identity cannot be established.
 2. Resolve Cheat Engine process/module, AOB, disassembly, address/protection,
-   and bounded-read capabilities once. Resolve only Ghidra's decompiler tool.
-   Do not use Ghidra search, reference, instruction-listing, memory-map, or
+   and bounded-read capabilities once. Also confirm the Cheat Engine Lua
+   tier is usable (exercise `executeCodeLocalEx` on a trivial constant-
+   returning stub) so the shellcode-copy Xenuine primitive is available
+   when this family's recovery needs it. Resolve Ghidra's decompiler tool
+   only when a specific CE-nominated function must be decompiled. Do not
+   use Ghidra search, reference, instruction-listing, memory-map, or
    byte-read tools for this workflow.
 3. Create the family evidence row before scanning. Update it after every raw
    match set, decoder result, live rejection, or accepted identity so a retry can
@@ -44,16 +49,53 @@ tool result, scan order, or uniqueness into production authority.
    replace a timed-out bounded search with an unbounded retry. Preserve separate
    match/decoder accounting per catalog entry.
 
+## Triage the family's existing signatures first
+
+Run this before any static or live research. Reverse engineering is the
+escalation path for an entry, not the entry point for a family. The full ladder
+is
+[signature-first-triage.md](../refresh-tslgame-version/references/signature-first-triage.md).
+
+1. Rescan every accumulated version of this family's entries against the new
+   build, oldest through newest. An older version sometimes matches again after
+   a refactor reverts a shape, and that saves the family outright.
+2. When a build-specific entry is lost, scan its update-resilient sibling before
+   anything else. If the sibling holds, the family drifted only in offsets or
+   constants: accept it through the normal semantic gate, read the new
+   displacements out of the matched bytes, and add a build-specific entry
+   recording them.
+3. For entries still lost, run the relaxation ladder — prefix probe, suffix
+   probe, immediate relaxation, skeleton probe — to bracket the drifted byte
+   range and assign a drift class.
+4. Try re-anchoring before full research. A restructured pattern usually still
+   has a live site and lost only its anchor: rebuild from the containing
+   function's prologue, from a caller whose pattern still holds, or from an
+   adjacent role in the same family.
+5. Continue to full static and live research only for roles that reached the
+   structural class or failed re-anchoring.
+
+Triage nominates candidate sites and predicts cost. It is never acceptance
+authority: every nominated site still passes the unchanged decode and
+exactly-one-live-semantic-identity gates below, and no tie is ever broken by a
+similarity score, prefix length, scan order, match index, or a previous build's
+RVA.
+
 ## Reproduce and bound the failure
 
 1. Record the current failure as zero matches, decode rejection, semantic
-   rejection, or ambiguity. Preserve its candidate accounting.
+   rejection, or ambiguity. Preserve its candidate accounting. Include the
+   triage rung that matched, or that all rungs failed.
 2. Record PE timestamp, image size, and hash in research notes. Treat them as
    evidence identifying the fixture, never as selection inputs.
 3. Use known RVAs only to navigate static/live evidence and check decoded
    results. Never put them in the catalog or use them to choose a match.
-4. Keep Cheat Engine operations read-only. Do not patch, inject, allocate, or
-   alter the attached process while researching a locator.
+4. Keep Cheat Engine operations read-only **on the target process**. Do
+   not patch, inject a thread into TslGame.exe, write into TslGame's
+   memory, allocate pages in TslGame's address space, or alter the
+   attached process while researching a locator. Running the
+   shellcode-copy Xenuine primitive **inside Cheat Engine's own process**
+   (see the parent SKILL) is permitted and expected for structural
+   discovery — that is not a target-process action.
 5. Preserve the exact baseline capture state/log when the family failure was
    observed. Do not rerun a completed baseline merely to recover output that is
    already recorded.
@@ -61,12 +103,16 @@ tool result, scan order, or uniqueness into production authority.
 ## Collect independent static and live evidence
 
 1. Inspect PE identity, sections, candidate bytes, and instruction boundaries
-   through Cheat Engine and the PE dump. Confirm the Ghidra program is the same
-   dumped image before decompiling it.
+   through Cheat Engine and the PE dump. When Ghidra is later opened for
+   a specific escalated function, confirm it is loaded from the same
+   dumped image before decompiling.
 2. Use CE AOB results and bounded disassembly to nominate containing functions.
-   Convert each address to a module-relative RVA and decompile only those
-   functions in Ghidra. Prefer a consumer whose decompiled data flow exposes the
-   target's role and downstream use.
+   Convert each address to a module-relative RVA. **Try Cheat Engine + Lua
+   verification first** — sample cohorts, cohort-based BitMix probes,
+   anchor scans, and encrypted-form searches (parent SKILL §7a) resolve
+   most structural questions without opening Ghidra. Escalate the single
+   function to Ghidra decompilation only when CE disassembly + Lua
+   verification cannot classify its role or extract its constants.
 3. Use data-table patterns only as navigation or corroboration when repeated
    tables cannot identify one semantic role.
 4. Generate candidate signatures from stable opcodes, register flow, and
@@ -102,18 +148,24 @@ Only after semantic closure:
 
 1. Update the AOB, stable ID/version when its meaning changed, decoder kind, and
    bounded `max_matches` in `pattern-catalog.yaml`.
-2. Update the owning research note with build identity, exact AOB, wildcard
-   rationale, static/live counts, decoded-target evidence, semantic result, and
-   all rejected alternatives. Record a failed investigation even when no
-   catalog change is safe.
-3. Add or update a catalog contract fixture and a replay-backed test at the
+2. When the family drifted only in offsets or constants, publish both entries:
+   the update-resilient pattern that survived, and a build-specific pattern
+   recording this build's exact displacements. The resilient entry carries the
+   next update; the build-specific entry makes the next drift measurable. Keep
+   superseded versions rather than deleting them — the accumulated history is
+   what the next refresh's Tier 0 rescan searches.
+3. Update the owning research note with build identity, exact AOB, wildcard
+   rationale, static/live counts, decoded-target evidence, semantic result, the
+   triage rung and drift class, and all rejected alternatives. Record a failed
+   investigation even when no catalog change is safe.
+4. Add or update a catalog contract fixture and a replay-backed test at the
    `ValidatedPatternCatalog -> LiveCapture/CaptureResult` boundary. Include a
    negative case proving distinct viable identities remain ambiguous.
    For a GNames count-width change, also poison the bytes adjacent to each valid
    32-bit count so the replay rejects accidental qword reads.
-4. Preserve the target's existing production mechanism. For XeDecrypt, use the
+5. Preserve the target's existing production mechanism. For XeDecrypt, use the
    bounded patched executable-copy path in the existing decrypt module.
-5. If several entries changed for one family, promote them together only when
+6. If several entries changed for one family, promote them together only when
    the decoder and exactly-one semantic result close over their combined alias
    set. Otherwise keep successful and blocked entries explicitly separate.
 

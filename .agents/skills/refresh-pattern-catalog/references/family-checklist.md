@@ -32,12 +32,20 @@ historical; do not delete it merely because a newer variant is current.
 
 ## Tool boundary
 
-- Use Cheat Engine for process/module identity, searches capped at 100 results
-  where supported, AOB scans, bytes, disassembly, address/protection checks, and
-  bounded live probes.
-- Use Ghidra only to decompile a bounded static function selected by a CE-derived
-  module-relative RVA. Do not use Ghidra search, xrefs/references, instruction
-  listing, memory maps, or byte reads.
+- **Tier 1 — Cheat Engine MCP.** Process/module identity, searches capped
+  at 100 results where supported, AOB scans, bytes, disassembly,
+  address/protection checks, and bounded live probes on the target.
+- **Tier 2 — Cheat Engine MCP + Lua scripting.** The shellcode-copy
+  Xenuine primitive (executed inside CE's own process, not the target),
+  anchor-based memory scans, encrypted-form searches, adjacent-field
+  triangulation, and cohort BitMix verification (see the parent SKILL
+  and walkthrough §7a). This tier resolves most structural drifts
+  without opening Ghidra.
+- **Tier 3 — Ghidra MCP.** Reach for this only when tiers 1 and 2 cannot
+  answer the question. Bounded decompilation of a static function
+  selected by a CE-derived module-relative RVA. Do not use Ghidra
+  search, xrefs/references, instruction listing, memory maps, or byte
+  reads regardless of tier.
 - Use the repository driver transport for complete registry walks and bulk
   capture so MCP timeouts do not turn partial reads into evidence.
 

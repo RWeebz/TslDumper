@@ -1,7 +1,7 @@
 interface:
   display_name: "Refresh Pattern Catalog"
-  short_description: "Recover TslGame AOBs with CE-first evidence"
-  default_prompt: "Use $refresh-pattern-catalog to recover a stale TslGame locator with bounded Cheat Engine scans and probes, Ghidra only for static decompilation, and repository decoder/replay validation."
+  short_description: "Recover TslGame AOBs, reusing signatures before RE"
+  default_prompt: "Use $refresh-pattern-catalog to recover a stale TslGame locator: rescan the family's accumulated signatures and relax or re-anchor what drifted before any research, then bounded Cheat Engine scans and probes for what genuinely lost its site, Ghidra only for static decompilation, and repository decoder/replay validation."
 dependencies:
   tools:
     - type: "mcp"

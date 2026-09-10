@@ -1,16 +1,16 @@
-# Graph Report - Dumper  (2026-08-26)
+# Graph Report - Dumper  (2026-09-02)
 
 ## Corpus Check
-- 355 files · ~486,610 words
+- 365 files · ~520,937 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
-- 5684 nodes · 14654 edges · 369 communities (359 shown, 10 thin omitted)
-- Extraction: 100% EXTRACTED · 0% INFERRED · 0% AMBIGUOUS · INFERRED: 35 edges (avg confidence: 0.8)
+- 5938 nodes · 15035 edges · 385 communities (374 shown, 11 thin omitted)
+- Extraction: 100% EXTRACTED · 0% INFERRED · 0% AMBIGUOUS · INFERRED: 37 edges (avg confidence: 0.8)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `ed7203d7`
+- Built from commit: `23272915`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -371,18 +371,34 @@
 - TslGame 2608.1.1.67 ExplodeState owner, width, and value domain
 - 6. Hardcoded discovery envelopes and ABI assumptions
 - DiscoveryOutcome<T>
+- LAST_UPDATE_VELOCITY
+- RuntimePathRecipe
+- run_live_runtime_refresh_attempt
+- Vec
+- coordinate_eager_runtime_and_detached_selection
+- Fingerprint stable code and bound runtime decrypt routines
+- Phased implementation plan
+- TODO — TslGame Dumper (build 2608.1.2.7)
+- Internal-index decoder
+- Five different decoding roles
+- RuntimeRefreshModalState
+- Pattern-assisted current-invocation bootstrap discovery
+- ADR 0016: Layer core offsets and runtime enrichment
+- First-milestone live acceptance procedure
+- Path
+- PlainGNamesHeapDecrypt
 
 ## God Nodes (most connected - your core abstractions)
-1. `SdkSnapshot` - 225 edges
+1. `SdkSnapshot` - 230 edges
 2. `TuiState` - 167 edges
 3. `MemoryReader` - 133 edges
-4. `PointerDecrypt` - 110 edges
-5. `CapturedModule` - 105 edges
+4. `CapturedModule` - 110 edges
+5. `PointerDecrypt` - 110 edges
 6. `ObjectSnapshot` - 92 edges
 7. `SdkDeclarationBrowser` - 74 edges
 8. `AggregateIdentity` - 63 edges
 9. `GNames` - 56 edges
-10. `RuntimeDiscoveryRecord` - 54 edges
+10. `RuntimeDiscoveryRecord` - 56 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `xe_step()` --references--> `GNamesXeStep`  [EXTRACTED]
@@ -403,7 +419,7 @@
 - **Detached TUI Action Model** — docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_save_only_action, docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_execute_action, docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_fresh_capture_action, docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_detached_tslgame_state [EXTRACTED 1.00]
 - **Visible TUI Feedback Model** — docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_modal_progress_state, docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_discard_confirmation_modal, docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_actions_panel, docs_adr_0025_vim_navigation_and_progress_tracked_tui_actions_standalone_recapture_notice [INFERRED 0.85]
 
-## Communities (369 total, 10 thin omitted)
+## Communities (385 total, 11 thin omitted)
 
 ### Community 0 - "SdkDeclarationBrowser"
 Cohesion: 0.14
@@ -411,23 +427,23 @@ Nodes (23): command_name(), direct_read_chunk_size(), direct_read_layout(), dire
 
 ### Community 1 - "bootstrap_discovery.rs"
 Cohesion: 0.07
-Nodes (112): CapturedModule, are_adjacent_u32_members(), canonical_gnames_count_transforms(), canonical_gnames_pointer_keys(), canonical_gnames_xe_keys(), canonical_user_address(), catalog_family_evidence(), catalog_gnames_root_recipe_executes_ordered_keyed_dereferences() (+104 more)
+Nodes (94): CapturedModule, canonical_gnames_count_transforms(), canonical_gnames_pointer_keys(), canonical_gnames_xe_keys(), canonical_user_address(), catalog_family_evidence(), catalog_instruction_windows(), catalog_rip_targets() (+86 more)
 
 ### Community 2 - "pattern_catalog.rs"
 Cohesion: 0.06
 Nodes (94): DecodedCandidateCatalog, catalog_entry(), append_keyed_call(), catalog_rejects_duplicate_ids_unknown_kinds_and_decoder_mismatches(), catalog_rejects_static_or_executable_shapes_before_any_capture(), complete_catalog(), current_gnames_consumers_close_the_reviewed_accessor_root_recipe(), current_gnames_helper_closes_one_three_step_root_recipe() (+86 more)
 
 ### Community 3 - "offset_generator.rs"
-Cohesion: 0.06
-Nodes (111): actor_array_path_generates_separate_pointer_and_array_components(), add_bootstrap_outputs(), add_decoder_function(), add_runtime_constant(), aggregate(), aggregate_identity_selection_is_exact_and_non_emitting(), catalog_and_rust_have_exact_name_value_bijection_and_fixed_labels(), checked_in_manifest_is_canonical_yaml() (+103 more)
+Cohesion: 0.05
+Nodes (110): actor_array_path_generates_separate_pointer_and_array_components(), add_bootstrap_outputs(), add_decoder_function(), add_runtime_constant(), aggregate(), aggregate_identity_selection_is_exact_and_non_emitting(), catalog_and_rust_have_exact_name_value_bijection_and_fixed_labels(), checked_in_manifest_is_canonical_yaml() (+102 more)
 
 ### Community 4 - "sdk_dump.rs"
 Cohesion: 0.08
-Nodes (64): SdkModel, Sized, aggregate_order_places_local_dependencies_before_consumers(), capture_includes_generated_types_and_derives_class_prefixes_from_inheritance(), cpp_enum_name(), cpp_identifiers(), decode_address_selected_property_offset(), decode_optional_pointer_with() (+56 more)
+Nodes (65): SdkModel, Sized, aggregate_order_places_local_dependencies_before_consumers(), capture_includes_generated_types_and_derives_class_prefixes_from_inheritance(), cpp_enum_name(), cpp_identifiers(), decode_address_selected_property_offset(), decode_optional_pointer_with() (+57 more)
 
 ### Community 5 - "pinned_sdk.rs"
 Cohesion: 0.06
-Nodes (75): ReviewedCodeIdentity, artifact_tree(), capture_bound(), capture_fixture(), capture_live(), capture_then_publish_fixture(), capture_with_decrypt(), CapturedModuleDescription (+67 more)
+Nodes (76): ReviewedCodeIdentity, artifact_tree(), BoundCurrentBuild, capture_bound(), capture_fixed_object_sample(), capture_fixture(), capture_live(), capture_then_publish_fixture() (+68 more)
 
 ### Community 6 - "canonical_names.rs"
 Cohesion: 0.08
@@ -435,11 +451,11 @@ Nodes (60): aggregate(), aggregate_alias_rejects_each_independent_identity_and_i
 
 ### Community 7 - "MemoryReader"
 Cohesion: 0.07
-Nodes (50): AtomicU8, class_chain_reaches_self_fixpoint(), closes_to_gobjects_slot(), has_acyclic_outer_chain(), has_metaclass_closure(), IdentityDecrypt, PlainGNamesHeapDecrypt, select_metaclass_convergent_tuple() (+42 more)
+Nodes (51): AtomicU8, are_adjacent_u32_members(), class_chain_reaches_self_fixpoint(), closes_to_gobjects_slot(), has_acyclic_outer_chain(), has_metaclass_closure(), IdentityDecrypt, probe_plain_uobject_tuples() (+43 more)
 
 ### Community 8 - "driver.rs"
-Cohesion: 0.12
-Nodes (29): GWorldDiscovery, gworld_record(), actor_cohort_relation(), ActorArrayDiscovery, component_transform_discovery(), component_velocity_record(), ComponentTransformCandidate, ComponentTransformDiscovery (+21 more)
+Cohesion: 0.20
+Nodes (19): component_transform_discovery(), component_velocity_record(), ComponentTransformCandidate, ComponentTransformDiscovery, ComponentVelocityCandidate, discover_component_transform_from_retained_actors(), discover_component_velocity_from_transform(), ownership_class_name() (+11 more)
 
 ### Community 9 - "SelectedOffsetLayout"
 Cohesion: 0.10
@@ -447,7 +463,7 @@ Nodes (29): applying_a_preview_order_requires_the_same_group_membership(), assig
 
 ### Community 10 - "TuiState"
 Cohesion: 0.08
-Nodes (9): KeyCode, ensure_index_visible(), LayoutRow, Pane, projected_group_items(), Arc, Into, SavedView (+1 more)
+Nodes (7): KeyCode, ensure_index_visible(), Into, Option, Result, state_supports_add_retarget_rename_remove_and_inline_breadcrumbs(), TuiState
 
 ### Community 11 - "GNames"
 Cohesion: 0.10
@@ -455,94 +471,94 @@ Nodes (34): complete_walk_accounts_for_every_reported_name_id(), complete_walk_e
 
 ### Community 12 - "sdk_dump_replay.rs"
 Cohesion: 0.09
-Nodes (46): JoinHandle, capture_and_emit_from_module(), capture_and_emit_replay(), command_scoped_driver_sdk_dump_replay(), compact_driver_fixture(), current_build_fixture(), current_build_module(), current_build_sdk_dump_replay_verifies_success_and_unreliable_reads() (+38 more)
+Nodes (47): JoinHandle, capture_and_emit_from_module(), capture_and_emit_replay(), command_scoped_driver_sdk_dump_replay(), compact_driver_fixture(), current_build_fixture(), current_build_module(), current_build_sdk_dump_replay_verifies_success_and_unreliable_reads() (+39 more)
 
 ### Community 13 - "selected_publication.rs"
-Cohesion: 0.16
-Nodes (44): actor_gc_fixture(), actor_gc_list_publishes_a_complete_typed_runtime_sdk_companion(), actor_list_omission_withholds_native_aliases_but_keeps_sdk_alias(), actor_list_publication_preserves_each_pointer_recipe_independently(), actor_list_publishes_separate_property_runtime_aliases_and_typed_recipe(), compile_cpp_header(), compile_rust_catalog(), complete_external_consumer_coverage_publishes_accepted_items_and_typed_omissions() (+36 more)
+Cohesion: 0.15
+Nodes (46): actor_gc_fixture(), actor_gc_list_publishes_a_complete_typed_runtime_sdk_companion(), actor_list_omission_withholds_native_aliases_but_keeps_sdk_alias(), actor_list_publication_preserves_each_pointer_recipe_independently(), actor_list_publishes_separate_property_runtime_aliases_and_typed_recipe(), CombinedCoreSupportingSection, compile_cpp_header(), compile_rust_catalog() (+38 more)
 
 ### Community 14 - "tui.rs"
 Cohesion: 0.10
-Nodes (66): add_alias_dialog_validates_live_and_preserves_the_draft(), add_flow_can_explicitly_choose_unassigned_and_explains_the_consequence(), add_flow_commits_alias_and_named_group_as_one_transaction(), add_without_a_property_opens_an_actionable_notice(), alias_rename_dialog_is_visible_and_enter_commits(), applied_sort_saves_order_but_never_serializes_transient_catalog_state(), bulk_folding_uses_parent_headers_and_never_persists_or_dirties(), cancelling_add_at_either_step_leaves_the_manifest_unchanged() (+58 more)
+Nodes (60): CrosstermBackend, add_alias_dialog_validates_live_and_preserves_the_draft(), add_flow_can_explicitly_choose_unassigned_and_explains_the_consequence(), add_flow_commits_alias_and_named_group_as_one_transaction(), add_without_a_property_opens_an_actionable_notice(), alias_rename_dialog_is_visible_and_enter_commits(), applied_sort_saves_order_but_never_serializes_transient_catalog_state(), bulk_folding_uses_parent_headers_and_never_persists_or_dirties() (+52 more)
 
 ### Community 15 - "RuntimeOffsetId"
 Cohesion: 0.12
 Nodes (17): 1. Establish the reflected boundary, 2. Enumerate pointer interpretations, 3. Enumerate bounded structural grammars, 4. Close exact object semantics, 5. Require uniqueness and preserve failures, 6. Publish the traversal, not a flattened number, Conservative consumer behavior, Corrected current-build result (+9 more)
 
 ### Community 16 - "String"
-Cohesion: 0.09
-Nodes (46): RawValue, property(), typed_property(), BrowserActivation, BrowserRowKind, aggregate(), property(), AggregateIdentity (+38 more)
+Cohesion: 0.11
+Nodes (34): RawValue, aggregate(), Artifacts, CapturedRegistries, CaptureInput, CaptureResult, DecryptValue, derive_enum_references() (+26 more)
 
 ### Community 17 - "Invocation"
 Cohesion: 0.05
 Nodes (40): Branch, Co-location, Cognitive Load, Completion Criterion, Context Load, Context Pointer, Description, Duplication (+32 more)
 
 ### Community 18 - "sdk_runtime.rs"
-Cohesion: 0.10
-Nodes (41): accepts_single_and_double_question_mark_wildcards_identically(), AobPattern, capture_executable_sections(), capture_executable_sections_with_policy(), captured_module_from_image(), current_build_fixture_resolves_all_three_embedded_locators(), data_section_test_image(), data_skip_policy_omits_named_and_unnamed_data_without_relaxing_default_capture() (+33 more)
+Cohesion: 0.05
+Nodes (64): HashSet, accepts_single_and_double_question_mark_wildcards_identically(), AobPattern, capture_executable_sections(), capture_executable_sections_with_policy(), captured_module_from_image(), current_build_fixture_resolves_all_three_embedded_locators(), data_section_test_image() (+56 more)
 
 ### Community 19 - "ObjectSnapshot"
-Cohesion: 0.13
-Nodes (33): ambiguous_convenience_input_returns_structured_exact_candidates(), declaration_kind_name(), ExactTraversalRequest, fixture(), json_is_the_authoritative_search_contract_with_exact_identity(), render_search_text(), render_traversal_text(), request_error() (+25 more)
+Cohesion: 0.14
+Nodes (32): ambiguous_convenience_input_returns_structured_exact_candidates(), declaration_kind_name(), ExactTraversalRequest, fixture(), json_is_the_authoritative_search_contract_with_exact_identity(), property(), render_search_text(), render_traversal_text() (+24 more)
 
 ### Community 20 - "RuntimeDiscoveryTargetId"
 Cohesion: 0.15
-Nodes (21): build_target_outcome(), build_target_outcomes(), DetachedRuntimeDecision, actor_gc_list_is_a_distinct_target_with_actor_list_as_its_prerequisite(), closed_dependencies(), collect_dependencies(), compile_with_dependencies(), component_transform_is_dependency_closed_and_owns_two_runtime_discoveries() (+13 more)
+Nodes (20): DetachedRuntimeDecision, actor_gc_list_is_a_distinct_target_with_actor_list_as_its_prerequisite(), closed_dependencies(), collect_dependencies(), compile_with_dependencies(), component_transform_is_dependency_closed_and_owns_two_runtime_discoveries(), projectile_explode_state_is_a_standalone_code_anchored_target(), request_compiler_rejects_dependency_cycles() (+12 more)
 
 ### Community 21 - "sdk_snapshot.rs"
-Cohesion: 0.19
-Nodes (25): bootstrap_detector_report(), complete_fixture_publishes_fixed_schema_seven_catalog_and_compilable_rust(), core_failure_still_writes_the_discovery_report_and_no_authoritative_pair(), discovery_report(), discovery_report_with_candidates(), enrichment_is_atomic_and_explicitly_null_without_blocking_core(), every_core_family_and_typed_failure_outcome_writes_only_a_report(), fixture() (+17 more)
+Cohesion: 0.20
+Nodes (24): bootstrap_detector_report(), complete_fixture_publishes_fixed_schema_seven_catalog_and_compilable_rust(), core_failure_still_writes_the_discovery_report_and_no_authoritative_pair(), discovery_report(), discovery_report_with_candidates(), DiscoveryReport, enrichment_is_atomic_and_explicitly_null_without_blocking_core(), every_core_family_and_typed_failure_outcome_writes_only_a_report() (+16 more)
 
 ### Community 22 - "CaptureRequest"
 Cohesion: 0.10
-Nodes (20): CaptureRequest, CaptureSafetyPolicy, current_capture_safety_policy_has_reviewed_registry_boundaries(), deferred_omissions_do_not_block_but_a_required_omission_does(), eager_runtime_attempts_every_closed_target_once(), first_milestone_requires_only_included_runtime_results(), OptionalCapability, OutputProfile (+12 more)
+Nodes (19): CaptureRequest, CaptureSafetyPolicy, current_capture_safety_policy_has_reviewed_registry_boundaries(), deferred_omissions_do_not_block_but_a_required_omission_does(), eager_runtime_attempts_every_closed_target_once(), first_milestone_requires_only_included_runtime_results(), OptionalCapability, OutputProfile (+11 more)
 
 ### Community 23 - "XeDecrypt"
-Cohesion: 0.11
-Nodes (27): AtomicU64, c_void, KeyedXeDecryptFn, capture_bounded_xe_shellcode(), capture_keyed_shellcode(), decoded_xe_routine_extent(), decodes_the_complete_current_keyed_routine_through_its_return(), DefaultXeDecryptAbi (+19 more)
+Cohesion: 0.27
+Nodes (17): capture_bounded_xe_shellcode(), capture_keyed_shellcode(), decoded_xe_routine_extent(), decodes_the_complete_current_keyed_routine_through_its_return(), DefaultXeDecryptAbi, is_canonical_user_address(), keyed_default_storage_uses_the_keyed_call_abi(), keyed_stub_preserves_the_rdx_to_rcx_shuffle() (+9 more)
 
 ### Community 24 - "reflection_layout.rs"
-Cohesion: 0.22
-Nodes (37): coherent_empty_enums_do_not_erase_the_evidenced_names_role(), current_build_module(), current_build_replay_ignores_live_compatible_linker_mask_member_for_function_flags(), current_build_replay_rejects_two_closing_alignment_roles(), current_build_replay_selects_one_complete_reflection_layout(), equivalent_native_dispatch_sites_canonicalize_to_one_function_flags_candidate(), function_flags_selection_ignores_catalog_site_and_object_order(), function_flags_selection_is_relocation_invariant() (+29 more)
+Cohesion: 0.24
+Nodes (35): coherent_empty_enums_do_not_erase_the_evidenced_names_role(), current_build_module(), current_build_replay_ignores_live_compatible_linker_mask_member_for_function_flags(), current_build_replay_rejects_two_closing_alignment_roles(), current_build_replay_selects_one_complete_reflection_layout(), equivalent_native_dispatch_sites_canonicalize_to_one_function_flags_candidate(), function_flags_selection_ignores_catalog_site_and_object_order(), function_flags_selection_is_relocation_invariant() (+27 more)
 
 ### Community 25 - "Result"
-Cohesion: 0.36
-Nodes (17): and_register_constant(), binary_registers(), immediate_u32(), immediate_u64(), next_instruction_index(), preceding_xor_key(), register_constant_before(), register_immediate() (+9 more)
+Cohesion: 0.17
+Nodes (29): and_register_constant(), binary_registers(), current_split_register_word_programs_are_recovered_from_data_flow(), decoded_word_programs(), immediate_u32(), immediate_u64(), is_gpr32(), next_instruction_index() (+21 more)
 
 ### Community 26 - "current_build_module"
 Cohesion: 0.20
-Nodes (18): acyclic(), decode_setup_offset_program(), decoded_reflection_facts(), executable_window(), function_flags_consumer_facts(), is_register(), OffsetProgramVm, register_family() (+10 more)
+Nodes (18): acyclic(), decode_setup_offset_program(), executable_window(), former_generic_function_flag_nominations(), function_flags_consumer_facts(), is_register(), OffsetProgramVm, register_family() (+10 more)
 
 ### Community 27 - ".into_records"
-Cohesion: 0.12
-Nodes (13): atomic_write(), atomic_write_bundle(), replace_file(), Formatter, Path, Result, RuntimeArrayGeometry, RuntimeArrayOwner (+5 more)
+Cohesion: 0.08
+Nodes (28): DecryptEvidence, GNamesEvidence, GObjectsEvidence, ReflectionLayoutEvidence, Into, String, unsupported_optional_record(), Option (+20 more)
 
 ### Community 28 - "Issue tracker: GitHub"
 Cohesion: 0.06
 Nodes (30): Before exploring, read these, Domain Docs, File structure, Flag ADR conflicts, Use the glossary's vocabulary, Conventions, Issue tracker: GitHub, Pull requests as a triage surface (+22 more)
 
 ### Community 29 - "Result"
-Cohesion: 0.11
-Nodes (17): Event, KeyEvent, MouseEvent, read_tui_event(), rect_contains(), Duration, Instant, PathBuf (+9 more)
+Cohesion: 0.10
+Nodes (34): Event, KeyEvent, MouseEvent, Default, SelectionManifest, completed_refreshes_save_publish_replace_whole_epochs_and_discard_exactly(), drain_runtime_refresh(), drive_save_progress() (+26 more)
 
 ### Community 30 - "String"
-Cohesion: 0.16
-Nodes (32): HexU64, RuntimePathRole, accepted_member_offset(), accepted_runtime_record(), add_actor_list_aliases(), add_canonical_alias(), add_canonical_alias_from_property_alias(), add_canonical_property_aliases() (+24 more)
+Cohesion: 0.17
+Nodes (35): HexU64, RuntimePathRole, accepted_member_offset(), accepted_runtime_record(), add_actor_list_aliases(), add_canonical_alias(), add_canonical_alias_from_property_alias(), add_canonical_property_aliases() (+27 more)
 
 ### Community 31 - "String"
-Cohesion: 0.08
-Nodes (31): ProjectedBrowserRow, AliasAction, AliasEditorState, automatic_discoveries_are_visible_but_not_editable_selections(), BrowserNode, BrowserRow, BrowserTreeRow, CatalogFilterEditorState (+23 more)
+Cohesion: 0.06
+Nodes (40): Color, ProjectedBrowserRow, AliasAction, AliasEditorState, automatic_discoveries_are_visible_but_not_editable_selections(), BrowserNode, BrowserRow, BrowserTreeRow (+32 more)
 
 ### Community 32 - "bootstrap.rs"
-Cohesion: 0.07
-Nodes (38): PropertyOffsetEncoding, DecodedReflectionFacts, FieldTraversalEvidence, former_generic_function_flag_nominations(), former_generic_mask_and_live_cohort_path_admits_both_regression_candidates(), function_flags_site_module(), FunctionFlagsConsumerFact, has_primary_type_role() (+30 more)
+Cohesion: 0.08
+Nodes (33): decoded_reflection_facts(), DecodedReflectionFacts, FieldTraversalEvidence, function_flags_site_module(), FunctionFlagsConsumerFact, has_primary_type_role(), has_secondary_type_role(), IdentityDecrypt (+25 more)
 
 ### Community 33 - "runtime_offsets.rs"
-Cohesion: 0.11
-Nodes (14): Color, CatalogSortConfirmation, CatalogSortDirection, CatalogSortField, CatalogSortPreview, compare_optional_last(), layout_header(), layout_table_row() (+6 more)
+Cohesion: 0.12
+Nodes (27): cmd_derive(), cmd_dump(), cmd_scan(), cmd_scan_gameinstance(), cmd_scan_gobjects(), cmd_scan_wide(), cmd_watch(), compute_derived_key() (+19 more)
 
 ### Community 34 - "SdkSnapshot"
-Cohesion: 0.06
+Cohesion: 0.07
 Nodes (64): Receiver, RecvTimeoutError, a_detached_cancellation_can_retry_with_a_new_refresh_identity(), a_provisional_outcome_from_another_refresh_epoch_is_rejected(), ActiveRefreshGuard, asynchronous_cancellation_marks_pending_work_cancelled_and_reserves_one_attempt(), baseline(), cancellation_detaches_at_attachment_gworld_target_sampling_and_final_validation_checkpoints() (+56 more)
 
 ### Community 35 - "Triage"
@@ -550,8 +566,8 @@ Cohesion: 0.06
 Nodes (29): Bad agent brief, Behavioral, not procedural, Complete acceptance criteria, Durability over precision, Examples, Explicit scope boundaries, Good agent brief (bug), Good agent brief (enhancement) (+21 more)
 
 ### Community 36 - "SemanticAnchor"
-Cohesion: 0.24
-Nodes (12): push_runtime_record(), ReplayObject, revalidate_retained_world_cohort(), Duration, Into, Option, Result, RuntimeDiscoveryOutcome (+4 more)
+Cohesion: 0.20
+Nodes (14): LiveRuntimeCapture<'a, M>, push_runtime_record(), ReplayObject, revalidate_retained_world_cohort(), Duration, FnMut, Into, Option (+6 more)
 
 ### Community 37 - "discover_actor_array_from_world"
 Cohesion: 0.11
@@ -559,7 +575,7 @@ Nodes (18): Alternate 64-bit decoder, Alternate health path selected by `+0x3502
 
 ### Community 38 - "engine.rs"
 Cohesion: 0.06
-Nodes (44): test_discovered_bootstrap(), test_discovered_decrypt(), test_discovered_gnames(), test_discovered_gobjects(), current_engine(), current_fuobject_item_reads_live_pointer_at_offset_zero(), current_reflection_layout_matches_live_ue427_records(), current_secondary_name_index_uses_updated_low_word_recipe() (+36 more)
+Nodes (46): test_discovered_bootstrap(), test_discovered_decrypt(), test_discovered_gnames(), test_discovered_gobjects(), current_engine(), current_fuobject_item_reads_live_pointer_at_offset_zero(), current_reflection_layout_matches_live_ue427_records(), current_secondary_name_index_uses_updated_low_word_recipe() (+38 more)
 
 ### Community 39 - "Process"
 Cohesion: 0.07
@@ -570,52 +586,52 @@ Cohesion: 0.04
 Nodes (41): Capture runtime eagerly before detached selection and publish one combined selected catalog, Combined physical artifact with preserved authority sections, Complete GNames and GObjects recipes, Context, Decision, Eager runtime outcomes and detached publication selection, Failure boundaries, Illustrative generated Rust (+33 more)
 
 ### Community 41 - "TslGame current-build index decoder and World-path research"
-Cohesion: 0.07
-Nodes (30): 2026-07-24 implementation update: SDK-first runtime reattachment, 2026-07-25 build-pinned GObjects companion correction, 2026-07-25 build-pinned live acceptance, Acceptance gaps and limitations, Actor-container branch, Actor schema and validator do not fit the live shape, Anchored code site and bytes, Authority boundary (+22 more)
+Cohesion: 0.08
+Nodes (24): 2026-07-24 implementation update: SDK-first runtime reattachment, 2026-07-25 build-pinned GObjects companion correction, 2026-07-25 build-pinned live acceptance, Acceptance gaps and limitations, Actor-container branch, Actor schema and validator do not fit the live shape, Authority boundary, Bounded reflection-link membership correction (+16 more)
 
 ### Community 42 - "teach/SKILL.md"
 Cohesion: 0.07
 Nodes (25): Learning Record Format, Numbering, Optional sections, Supersession, Template, What does _not_ qualify, When to write a learning record, MISSION.md Format (+17 more)
 
 ### Community 43 - "TslGame UObject, FName, and reflection-name decoder research"
-Cohesion: 0.07
-Nodes (29): 1. UObject `NamePrivate` / FName field decoding, 2026-07-24 reflection-layout promotion update, 2026-07-25 SetupOffset / V3 promotion update, 2026-07-27 FunctionFlags locator correction, 2026-07-27 UEnum entry-orientation correction, 2. FName component semantics, 3. GNames/FNameEntry decoding, 4. Class pointer decoding (+21 more)
+Cohesion: 0.09
+Nodes (23): 2026-07-24 reflection-layout promotion update, 2026-07-25 SetupOffset / V3 promotion update, 2026-07-27 FunctionFlags locator correction, 2026-07-27 UEnum entry-orientation correction, Acceptance invariants, Bounded current-build discovery procedure, Current-build live UObject closure, Established current-build facts (+15 more)
 
 ### Community 44 - "gworld.rs"
 Cohesion: 0.09
 Nodes (21): `APawn` inheritance baseline (2026-08-07), Authorization and blockers, Baseline failures, Build identity, Build-pinned promotion, Camera location/rotation/FOV comparison, Canonical names and selectors, Capture sessions and elevation (+13 more)
 
 ### Community 45 - "Result"
-Cohesion: 0.07
-Nodes (61): AggregateLocation, broad_function_search_is_exact_cardinality_and_viewport_bounded(), browser_sort_reorders_only_declaration_siblings_and_preserves_selection(), BrowserIdentity, BrowserRow, BrowserSort, BrowserView, BrowserWork (+53 more)
+Cohesion: 0.13
+Nodes (16): BrowserActivation, BrowserIdentity, BrowserRow, BrowserView, BrowserWork, format_path_row(), PackageDeclaration, PackagePathNode (+8 more)
 
 ### Community 46 - "live_capture.rs"
-Cohesion: 0.16
-Nodes (29): CanonicalDisplayProjection, SdkPropertyIdentity, aggregate(), convenience_and_exact_paths_share_the_same_composition(), convenience_resolution_fails_closed_with_exact_candidates(), fixture(), property_by_identity(), resolve_owner() (+21 more)
+Cohesion: 0.15
+Nodes (30): CanonicalDisplayProjection, SdkPropertyIdentity, aggregate(), convenience_and_exact_paths_share_the_same_composition(), convenience_resolution_fails_closed_with_exact_candidates(), fixture(), property(), property_by_identity() (+22 more)
 
 ### Community 47 - "provenance"
-Cohesion: 0.17
-Nodes (24): Ok, S, Serialize, build_runtime_enrichment(), edge(), gobjects_recipe(), HexU8, load_provenance() (+16 more)
+Cohesion: 0.23
+Nodes (18): Ok, S, edge(), load_provenance(), published_array(), render_rust(), D, Error (+10 more)
 
 ### Community 48 - "Build-Agnostic TslGame Access, Traversal, and Enumeration"
-Cohesion: 0.08
-Nodes (26): Access invariants, Build-Agnostic TslGame Access, Traversal, and Enumeration, Capability dependencies and failure behavior, Capability pipeline, CI and architectural enforcement, Current baseline and residual hardcoding, Executive answer, External primary sources (+18 more)
+Cohesion: 0.11
+Nodes (19): Access invariants, Build-Agnostic TslGame Access, Traversal, and Enumeration, Capability dependencies and failure behavior, Capability pipeline, CI and architectural enforcement, Current baseline and residual hardcoding, Executive answer, External primary sources (+11 more)
 
 ### Community 49 - "Option"
-Cohesion: 0.15
-Nodes (11): crate::engine::BitMix64, crate::engine::PointerDecoding, PointerDecodingValue, ReviewedBuildPinnedAuthority, ReviewedCodeIdentity, ReviewedModuleIdentity, From, PointerDecoding (+3 more)
+Cohesion: 0.11
+Nodes (14): crate::engine::BitMix64, crate::engine::PointerDecoding, GObjectsItemLayoutValue, GObjectsSlotIdentityValue, ObjectRegistryItemLayout, PointerDecodingValue, ReviewedBuildPinnedAuthority, From (+6 more)
 
 ### Community 50 - "main.rs"
 Cohesion: 0.08
-Nodes (13): Cli, Commands, exact_sdk_query_request_accepts_the_utf8_bom_emitted_by_powershell_pipes(), PatternCatalogArgs, PatternCatalogCommand, read_exact_traversal_request(), run_sdk_query(), SdkQueryArgs (+5 more)
+Nodes (11): exact_sdk_query_request_accepts_the_utf8_bom_emitted_by_powershell_pipes(), read_exact_traversal_request(), require_dumpable_snapshot(), run_sdk_query(), SdkQueryArgs, SdkQueryFormat, semantic_generation_rejects_nonempty_output_before_capture_without_force(), semantic_window_target_requires_the_tslgame_module_name() (+3 more)
 
 ### Community 51 - "What You Must Do When Invoked"
 Cohesion: 0.08
 Nodes (24): For /graphify add and --watch, For /graphify query, For the commit hook and native CLAUDE.md integration, For --update and --cluster-only, /graphify, Honesty Rules, Interpreter guard for subcommands, Part A - Structural extraction for code files (+16 more)
 
 ### Community 52 - "HexU32"
-Cohesion: 0.15
-Nodes (30): actor_array_discovers_encrypted_data_with_raw_actor_elements(), actor_array_discovers_raw_data_with_encrypted_actor_elements(), actor_array_discovers_the_unique_bounded_tarray_of_captured_actor_instances(), actor_array_discovery_follows_independently_relocated_geometry_and_addresses(), actor_array_discovery_follows_member_relocation_without_an_oracle_input(), actor_array_keeps_bounded_tombstones_and_duplicates_visible_without_weakening_identity(), actor_array_keeps_duplicate_semantic_arrays_ambiguous_even_when_they_share_storage(), actor_array_omits_a_value_when_no_candidate_has_actor_semantics() (+22 more)
+Cohesion: 0.13
+Nodes (33): actor_array_discovers_encrypted_data_with_raw_actor_elements(), actor_array_discovers_raw_data_with_encrypted_actor_elements(), actor_array_discovers_the_unique_bounded_tarray_of_captured_actor_instances(), actor_array_discovery_follows_independently_relocated_geometry_and_addresses(), actor_array_discovery_follows_member_relocation_without_an_oracle_input(), actor_array_keeps_bounded_tombstones_and_duplicates_visible_without_weakening_identity(), actor_array_keeps_duplicate_semantic_arrays_ambiguous_even_when_they_share_storage(), actor_array_omits_a_value_when_no_candidate_has_actor_semantics() (+25 more)
 
 ### Community 53 - "Primary Actor Array runtime path and `ActorsForGC`"
 Cohesion: 0.08
@@ -639,7 +655,7 @@ Nodes (17): Accepted artifacts and equivalence, Authorization conclusion, Build-
 
 ### Community 58 - ".new"
 Cohesion: 0.22
-Nodes (23): Frame, Rect, centered_rect(), draw(), draw_alias_dialog(), draw_browser(), draw_catalog_filter(), draw_catalog_sort() (+15 more)
+Nodes (22): Frame, Rect, centered_rect(), draw(), draw_alias_dialog(), draw_browser(), draw_catalog_filter(), draw_catalog_sort() (+14 more)
 
 ### Community 59 - "PipelineStage"
 Cohesion: 0.16
@@ -654,12 +670,12 @@ Cohesion: 0.13
 Nodes (36): bind_runtime_dependencies(), current_schema_replay(), current_schema_replay_accepts_bounded_xedecrypt_routine_reads(), current_schema_replay_accepts_zero_only_fname_number_cohort(), current_schema_replay_collapses_runtime_equivalent_gobjects_key_recipes(), current_schema_replay_crosses_sdk_json_then_same_attachment_runtime_gate(), current_schema_replay_ignores_untyped_reflection_member_prefixes(), current_schema_replay_rejects_distinct_xedecrypt_routine_identities() (+28 more)
 
 ### Community 62 - "WordDecoder32"
-Cohesion: 0.23
-Nodes (17): ActorComponentPair, component_velocity_discovers_one_common_two_epoch_member_with_moving_and_stationary_samples(), component_velocity_equal_semantic_members_remain_ambiguous(), component_velocity_follows_member_relocation_without_oracle_input(), component_velocity_omits_when_no_vector_agrees_with_temporal_displacement(), component_velocity_rejects_a_stale_actor_component_identity(), component_velocity_rejects_insufficient_or_unbounded_elapsed_time(), component_velocity_rejects_root_component_identity_change_between_epochs() (+9 more)
+Cohesion: 0.13
+Nodes (35): actor_cohort_relation(), ActorComponentPair, component_transform_omits_both_values_when_no_layout_agrees(), component_transform_reports_read_failed_without_selecting_partial_samples(), component_velocity_discovers_one_common_two_epoch_member_with_moving_and_stationary_samples(), component_velocity_equal_semantic_members_remain_ambiguous(), component_velocity_follows_member_relocation_without_oracle_input(), component_velocity_omits_when_no_vector_agrees_with_temporal_displacement() (+27 more)
 
 ### Community 63 - "Dumper"
-Cohesion: 0.09
-Nodes (21): Accepted semantic Core Offset Catalog (2608.1.2.7), AOB rescan on live 2608.1.2.7 (read-only, no elevation), Baseline captures (reproduce the new-build boundary), Build identity, Family derivation progress (semantic capture iterations), Family re-derivation status, GNames (fixed, live-validated), GNames root-recipe shape change (evidence) (+13 more)
+Cohesion: 0.08
+Nodes (23): Accepted semantic Core Offset Catalog (2608.1.2.7), AOB rescan on live 2608.1.2.7 (read-only, no elevation), Baseline captures (reproduce the new-build boundary), Build identity, Family derivation progress (semantic capture iterations), Family re-derivation status, GNames (fixed, live-validated), GNames root-recipe shape change (evidence) (+15 more)
 
 ### Community 64 - "HTML Report Format"
 Cohesion: 0.10
@@ -678,16 +694,16 @@ Cohesion: 0.10
 Nodes (19): Bootstrap and globals, Camera, health, and roster, Classification, Conclusion, Discovery bounds, Dumper offset-catalog integration evidence, Elevated production acceptance, Evidence boundary and build identity (+11 more)
 
 ### Community 68 - "Result"
-Cohesion: 0.16
-Nodes (22): aggregate_rejection_summary(), AuthorityEvidence, debug_candidate_report(), debug_candidate_sort_key(), DebugCandidateReport, DebugPointerStepReport, DependencyReport, DetectorReport (+14 more)
+Cohesion: 0.21
+Nodes (20): aggregate_rejection_summary(), debug_candidate_detail(), debug_candidate_report(), debug_candidate_sort_key(), DebugCandidateReport, DebugPointerStepReport, dependency_status(), DependencyReport (+12 more)
 
 ### Community 69 - "managed_publication.rs"
 Cohesion: 0.23
 Nodes (16): forced_sdk_and_runtime_promotion_replace_managed_artifacts_only(), incomplete_stage_and_mid_promotion_failure_preserve_prior_managed_set(), promote(), promote_impl(), promote_runtime_complete(), promote_runtime_incomplete(), promote_sdk(), root() (+8 more)
 
 ### Community 70 - "Vec"
-Cohesion: 0.06
-Nodes (64): actor_array_path_keeps_the_pointer_boundary_typed(), capture_normalizes_encrypted_object_wrapper_to_its_exact_sdk_target(), closed_models_reject_unknown_fields(), CoordinateKind, current_capture_retains_exact_direct_array_and_set_enum_references(), current_schema_load_rederives_normalized_targets_from_captured_cpp_types(), current_schema_round_trips_identity_evidence_and_zero_member_offset(), DecryptValue (+56 more)
+Cohesion: 0.12
+Nodes (33): actor_array_path_keeps_the_pointer_boundary_typed(), closed_models_reject_unknown_fields(), complete_registry_walks(), current_schema_load_rederives_normalized_targets_from_captured_cpp_types(), empty_complete_registry_walks(), enriched_eager_accounting_requires_every_supported_target_exactly_once(), fixture(), immediately_preceding_schema_requires_recapture_for_typed_discovery_contract() (+25 more)
 
 ### Community 71 - "template.sh"
 Cohesion: 0.22
@@ -706,12 +722,12 @@ Cohesion: 0.23
 Nodes (16): detect_from_memory(), detects_current_live_tslgame_version_through_driver(), extend_version_scan(), find_rdata_section(), find_version_markers(), is_version_char(), parse_version_at(), read_u16() (+8 more)
 
 ### Community 75 - "BTreeSet"
-Cohesion: 0.24
-Nodes (15): FakeMemory, component_transform_emits_two_typed_records_from_one_common_multi_object_layout(), component_transform_equal_semantic_regions_remain_ambiguous(), component_transform_follows_relocated_layout_without_oracle_input(), component_transform_follows_relocated_translation_member_grammar(), component_transform_omits_both_values_when_no_layout_agrees(), component_transform_reports_read_failed_without_selecting_partial_samples(), component_transform_requires_diverse_location_samples() (+7 more)
+Cohesion: 0.06
+Nodes (35): 10.1. XeNuine `Xe` decrypt — full algorithm (re-derived live), 10.2. Live topology walk (Xe-decrypted, verified), 10.3. `GroggyHealth = 0x1E90` — refuted more strongly by the runtime table, 10.4. In-process class identification via vtable delta, 10.5. What was observable in lobby state — and what wasn't, 10.6. Filter recipe that will find a live encrypted-health actor once in a match, 10.7. Full ESP-ready decoder (external observer, self-contained), 10.8. Build-relocation strategy (+27 more)
 
 ### Community 76 - "SdkDeclarationIdentity"
-Cohesion: 0.11
-Nodes (20): build_relationship_index(), default_declaration_relationships(), LiveAddress, relationship_failure_states_round_trip_without_selecting_an_endpoint(), BTreeSet, Default, FnMut, Into (+12 more)
+Cohesion: 0.21
+Nodes (13): default_declaration_relationships(), relationship_failure_states_round_trip_without_selecting_an_endpoint(), BTreeSet, Display, Into, Self, schema_ten_round_trips_exact_declaration_relationships(), SdkDeclarationIdentity (+5 more)
 
 ### Community 77 - "Decision"
 Cohesion: 0.11
@@ -758,8 +774,8 @@ Cohesion: 0.43
 Nodes (3): CapturedRanges, CapturedRead, BTreeMap
 
 ### Community 88 - "MemoryTuning"
-Cohesion: 0.15
-Nodes (16): append_gnames_keyed_call(), blocked_target_outcomes(), gnames_accessor(), gnames_consumer(), NoReadMemory, read_vec3(), AtomicUsize, BTreeMap (+8 more)
+Cohesion: 0.18
+Nodes (9): NoReadMemory, read_vec3(), AtomicUsize, BTreeMap, BTreeSet, Instant, Mutex, TemporalReplayMemory (+1 more)
 
 ### Community 89 - "Version refresh evidence report"
 Cohesion: 0.12
@@ -770,8 +786,8 @@ Cohesion: 0.31
 Nodes (15): build_snapshot(), file_record(), git_status(), main(), parse_args(), parse_offset_selections(), parse_pattern_catalog(), parse_rust_surface() (+7 more)
 
 ### Community 91 - "Answers"
-Cohesion: 0.18
-Nodes (11): 1. Why are the five symbols missing?, 2. What authority supplies each missing symbol?, 3. Can `UWORLD` be recovered by traversing all objects at runtime?, 4. Which required path members actually exist in the captured SDK?, 5. What does the Actors example establish?, 6. Why are `GAME_INSTANCE`, `LOCAL_PLAYERS`, and `PLAYER_CONTROLLER` absent as flat constants while their values are in recipes?, 7. What should a later implementation session verify or change?, Answers (+3 more)
+Cohesion: 0.13
+Nodes (15): 1. Why are the five symbols missing?, 2. What authority supplies each missing symbol?, 3. Can `UWORLD` be recovered by traversing all objects at runtime?, 4. Which required path members actually exist in the captured SDK?, 5. What does the Actors example establish?, 6. Why are `GAME_INSTANCE`, `LOCAL_PLAYERS`, and `PLAYER_CONTROLLER` absent as flat constants while their values are in recipes?, 7. What should a later implementation session verify or change?, Answers (+7 more)
 
 ### Community 92 - "target_offset.txt coverage against the SDK and selected offsets"
 Cohesion: 0.13
@@ -786,8 +802,8 @@ Cohesion: 0.14
 Nodes (30): command_scoped_read_memory_v2_uses_a_fresh_connection_and_returns_classified_result(), complete_page_walk_round_trip_covers_resident_4k_2m_and_1g_mappings(), concurrent_page_table_change_retry_count_and_failing_level_are_preserved(), decoded(), deterministic_demand_zero_page_captures_all_non_resident_evidence(), deterministic_resident_4k_page_walk_captures_all_paging_evidence(), deterministic_untouched_page_becomes_readable_after_target_touch(), DriverPagingLevel (+22 more)
 
 ### Community 95 - "select_validated_unreal_target"
-Cohesion: 0.13
-Nodes (14): A, E, coordinate_eager_runtime_and_detached_selection(), eager_coordinator_fake_proves_single_attachment_counts_order_and_detached_selection(), FakeTargetValidation, FakeUnrealTargetAdapter, LiveUnrealTargetAdapter, D (+6 more)
+Cohesion: 0.26
+Nodes (8): FakeTargetValidation, FakeUnrealTargetAdapter, LiveUnrealTargetAdapter, Result, select_validated_unreal_target(), semantic_target_adapter_fails_closed_for_every_window_module_and_pe_boundary(), UnrealTargetAdapter, Target
 
 ### Community 96 - "Diagnosing Bugs"
 Cohesion: 0.14
@@ -798,16 +814,16 @@ Cohesion: 0.25
 Nodes (7): Candidate families, Current code-site evidence, Decision rule, Initial evidence row, Replay binding, Scope and build binding, TslGame 2607.1.2.7 reflection pattern-generation evidence
 
 ### Community 99 - "Vec"
-Cohesion: 0.23
-Nodes (9): Debug, LiveCapture<'a, M>, LiveCaptureResult, LiveRuntimeCapture, LiveRuntimeCapture<'a, M>, M, Self, RuntimeHandoff (+1 more)
+Cohesion: 0.15
+Nodes (13): Debug, LiveCapture, LiveCapture<'a, M>, LiveCaptureResult, LiveRuntimeCapture, Display, Error, Formatter (+5 more)
 
 ### Community 100 - "AggregateIdentity"
-Cohesion: 0.22
-Nodes (6): Bounded current-process check, Current health and DBNO storage, Manifest impact, `PlayerStatistics = 0x934`, Scope, TslGame v2607.1.2.7 health/DBNO and player-statistics audit
+Cohesion: 0.12
+Nodes (14): Conclusion, Current-process code corroboration, Encryption and historical research boundary, Exact player-character relationship, Other DBNO/Groggy/downed-health declarations, Related character-side DBNO controls, not alternate health values, Result, TslGame v2607.1.2.7 `GroggyHealth = 0x1860` identity audit (+6 more)
 
 ### Community 102 - "Refresh TslGame Version"
-Cohesion: 0.25
-Nodes (5): ADR 0015: Publish typed traversal recipes in Rust and JSON, Consequences, Context, Decision, Status
+Cohesion: 0.19
+Nodes (28): AggregateLocation, broad_function_search_is_exact_cardinality_and_viewport_bounded(), browser_sort_reorders_only_declaration_siblings_and_preserves_selection(), BrowserSort, build_aggregate_locations(), build_declaration_orders(), build_enum_locations(), coincident_native_and_script_packages_share_one_node_with_both_raw_identities() (+20 more)
 
 ### Community 103 - "Steps"
 Cohesion: 0.15
@@ -838,8 +854,8 @@ Cohesion: 0.17
 Nodes (12): Cheat Engine live semantic closure, Comparison index closes through retained GNames, Exact current-build programs, Ghidra consumer and data-flow evidence, Locked invocation identity, Non-zero number behavior, `OBJECT_ID_2` must remain separate, Production acceptance boundary (+4 more)
 
 ### Community 110 - "EngineDefinition"
-Cohesion: 0.17
-Nodes (23): discover_fixture_ownership(), discover_world_ownership(), discover_world_ownership_from_world(), ownership_chain_accepts_unrelated_acyclic_game_instance_outer(), ownership_chain_accepts_unrelated_acyclic_local_player_outer(), ownership_chain_discovers_complete_path_from_sdk_proved_unreferenced_gaps(), ownership_chain_discovers_mixed_pointer_recipes_without_reverse_outer_ownership(), ownership_chain_discovery_follows_every_relocated_member_and_array_component() (+15 more)
+Cohesion: 0.14
+Nodes (33): component_transform_emits_two_typed_records_from_one_common_multi_object_layout(), component_transform_equal_semantic_regions_remain_ambiguous(), component_transform_follows_relocated_layout_without_oracle_input(), component_transform_follows_relocated_translation_member_grammar(), component_transform_requires_diverse_location_samples(), component_transform_requires_exact_owned_scene_component_samples(), component_transform_requires_one_common_layout_across_all_objects(), discover_fixture_ownership() (+25 more)
 
 ### Community 111 - "For each issue the user raises"
 Cohesion: 0.18
@@ -850,8 +866,8 @@ Cohesion: 0.18
 Nodes (11): Archived v2607 target identity is not an engine version, Compiled version records, Conclusion, Consequences for Dumper, Direct engine-version evidence in the archived v2607 image, Embedded metadata strings, Historical TslDumper evidence, Limitations and next proof step (+3 more)
 
 ### Community 113 - "MemoryReadResult"
-Cohesion: 0.17
-Nodes (19): attach_capture_target(), capture_and_emit(), capture_and_emit_with_decision(), capture_interactive_sdk_baseline(), CaptureArgs, CapturePublication, CapturePublication<'a>, CaptureTarget (+11 more)
+Cohesion: 0.16
+Nodes (15): capture_and_emit(), capture_and_emit_with_decision(), capture_failure_bundle_preserves_the_original_error_and_phase_authority(), CapturePhase, CapturePublication, CapturePublication<'a>, CaptureTarget, incomplete_pattern_catalog_fails_before_output_or_process_attachment() (+7 more)
 
 ### Community 114 - "Ask Matt"
 Cohesion: 0.20
@@ -870,40 +886,40 @@ Cohesion: 0.20
 Nodes (9): Create a new note, Find index notes, Find related notes, Linking, Naming conventions, Obsidian Vault, Search for notes, Vault location (+1 more)
 
 ### Community 118 - "ADR 0017: Select runtime discovery targets before reattachment"
-Cohesion: 0.20
-Nodes (7): Into, String, unsupported_optional_record(), ActorArrayProbe, ComponentTransformProbe, BuildIdentity, CaptureId
+Cohesion: 0.14
+Nodes (14): ActorArrayProbe, ComponentTransformProbe, explode_state_guard_before(), prepend_actor_path_debug_steps(), PrimaryLevelActorArrayCandidate, reflected_time_till_explosion(), BTreeSet, Option (+6 more)
 
 ### Community 119 - "Runtime attachment, World selection, and catalog publication"
 Cohesion: 0.20
 Nodes (10): Decisions to pressure-test before implementation, Detach versus retain, Executive answer, Publication recommendation, Recommended TUI and attachment state machine, Runtime attachment, World selection, and catalog publication, What the current output proves, What Windows requires (+2 more)
 
 ### Community 120 - "SDK runtime-layout architecture recommendation"
-Cohesion: 0.20
+Cohesion: 0.18
 Nodes (10): Current implementation gaps, Decisive findings, Field-by-field disposition, GObjects has three decoding boundaries, Implementation sequence for the later `$implement` pass, Recommended module boundary, Reflection roles were inverted or flattened, Review conclusion (+2 more)
 
 ### Community 121 - "TslGame hardcoded data and pattern-searching audit"
-Cohesion: 0.09
-Nodes (23): 10. Implication for a future TslGame version-refresh skill, 1. Current CLI authority routing, 2.1 Pinned definition and identity, 2.2 Fixed extraction and layout program, 2.3 Classification, 2. Default Build-Pinned SDK Capture: mixed constants and AOB locators, 4.1 GWorld, 4.2 Ownership and gameplay paths (+15 more)
+Cohesion: 0.05
+Nodes (41): 10. Implication for a future TslGame version-refresh skill, 1. Current CLI authority routing, 2.1 Pinned definition and identity, 2.2 Fixed extraction and layout program, 2.3 Classification, 2. Default Build-Pinned SDK Capture: mixed constants and AOB locators, 3.1 Current catalog inventory, 3.2 Selection semantics (+33 more)
 
 ### Community 122 - "Staged checklist"
-Cohesion: 0.28
-Nodes (6): DecryptEvidence, GNamesEvidence, GObjectsEvidence, ReflectionLayoutEvidence, BootstrapDiscoveryRecord, UObjectLayoutEvidence
+Cohesion: 0.06
+Nodes (31): 1. Class + property topology — Confirmed, 2. 32-byte size — Plausible, 3. Derivation formula — Plausible, ingredients confirmed, 3a. MD5 primitive — Confirmed, 3b. Uppercase-hex encoder — Confirmed, 3c. Full formula — Plausible, unclosed, 4. Server RPC name — Confirmed (name) / Refuted (as a UFunction on `*cb18d33d18`), 5. Encrypted per-player replication — Confirmed (RepNotify functions) / Untested (a distinct derived-key property) (+23 more)
 
 ### Community 123 - "Result"
-Cohesion: 0.10
-Nodes (26): HashSet, WritableSection, catalog_route_reads_only_authorized_store_when_bulk_data_capture_is_skipped(), catalog_route_uses_only_authorized_direct_store_targets_without_writable_fallback(), catalog_storage_qword(), decoded_worlds(), discover(), discover_from_catalog() (+18 more)
+Cohesion: 0.11
+Nodes (27): action_decode(), action_dump(), action_monitor(), action_scan(), action_watch(), _decode_ciphertext(), decode_slot(), LiveProbe (+19 more)
 
 ### Community 124 - "Result"
-Cohesion: 0.10
-Nodes (14): Consequences, Context, Decision, Pattern-assisted current-invocation bootstrap discovery, Supersession, Failure handling, First-milestone live acceptance procedure, Preconditions (+6 more)
+Cohesion: 0.20
+Nodes (5): First-milestone reflection and runtime acceptance boundary, Purpose, Reflection ABI acceptance, Remaining live acceptance work, World and native actor-container acceptance
 
 ### Community 125 - "RuntimeDiscoveryRecord"
 Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: Why does lowercase x in the offset catalog appear to do nothing, and how should save, publish, and TslGame recapture behave?, Source Nodes
 
 ### Community 126 - "ADR 0015: Publish typed traversal recipes in Rust and JSON"
-Cohesion: 0.22
-Nodes (15): ActorsBranch, LocalPlayersPath, OwnershipBranch, publish_edge(), published_role(), PublishedArrayGeometry, PublishedPathEdge, PublishedPathLocation (+7 more)
+Cohesion: 0.15
+Nodes (20): ActorsBranch, build_runtime_enrichment(), LocalPlayersPath, OwnershipBranch, publish_edge(), published_role(), PublishedArrayGeometry, PublishedPathEdge (+12 more)
 
 ### Community 127 - "Steps"
 Cohesion: 0.22
@@ -930,36 +946,36 @@ Cohesion: 0.29
 Nodes (16): classify_sites(), disasm_at(), find_func_start(), find_vector_clusters(), gen_sig(), get_text_section(), init(), main() (+8 more)
 
 ### Community 133 - "ADR 0017: Select runtime discovery targets before reattachment"
-Cohesion: 0.14
-Nodes (33): closure_test_object(), ObjectInfo, ObjectSnapshot, HashMap, String, class_is(), cohort(), function_flag_candidates() (+25 more)
+Cohesion: 0.13
+Nodes (35): closure_test_object(), ObjectInfo, ObjectSnapshot, HashMap, String, class_is(), cohort(), function_flag_candidates() (+27 more)
 
 ### Community 134 - "CaptureAndEmitResult"
 Cohesion: 0.24
 Nodes (9): OsString, format_rust(), invalid_generated_rust_reports_rustfmt_failure(), Result, Vec, rustfmt_formats_generated_source_from_standard_input(), implicit_and_explicit_run_select_the_pinned_mode_without_a_catalog(), normalized_args() (+1 more)
 
 ### Community 135 - "Dumper"
-Cohesion: 0.14
-Nodes (21): RuntimeOffsetId, alias_source_comment(), external_mapping_items(), missing_authority_diagnostic(), published_discovery_paths(), published_recipe_matches_target(), PublishedPathAlternative, PublishedPathEdge (+13 more)
+Cohesion: 0.16
+Nodes (18): RuntimeOffsetId, alias_source_comment(), published_discovery_paths(), published_recipe_matches_target(), PublishedPathAlternative, PublishedPathEdge, PublishedPathLocation, PublishedPathRecipe (+10 more)
 
 ### Community 136 - "BuildIdentity"
-Cohesion: 0.17
-Nodes (28): acknowledged_pawn_spec(), acknowledged_pawn_uses_unique_encrypted_pawn_fingerprint_when_name_is_raw(), controller_pawn_spec(), discover_component_transform(), discover_component_velocity_with_decrypt(), discover_reflected_pointer_member(), discover_selected_pointer_member(), duplicate_encrypted_pawn_fingerprints_remain_ambiguous() (+20 more)
+Cohesion: 0.25
+Nodes (17): acknowledged_pawn_spec(), acknowledged_pawn_uses_unique_encrypted_pawn_fingerprint_when_name_is_raw(), controller_pawn_spec(), discover_reflected_pointer_member(), discover_selected_pointer_member(), duplicate_encrypted_pawn_fingerprints_remain_ambiguous(), exact_declaration_dependency(), reflected_pawn_member_offsets_do_not_require_live_terminal_samples() (+9 more)
 
 ### Community 137 - "Refresh Pattern Catalog"
-Cohesion: 0.18
-Nodes (10): Evidence record, GNames, GObjects, GWorld, Pattern Catalog family checklist, ReflectionLayout, Semantic closure by family, Tool boundary (+2 more)
+Cohesion: 0.09
+Nodes (19): Evidence record, GNames, GObjects, GWorld, Pattern Catalog family checklist, ReflectionLayout, Semantic closure by family, Tool boundary (+11 more)
 
 ### Community 138 - "Result"
 Cohesion: 0.29
 Nodes (6): Consequences, Context, Decision, Refresh the live Runtime Capture Catalog from the SDK-first TUI, Rejected alternatives, Supersedes and preserves
 
 ### Community 139 - "provenance"
-Cohesion: 0.13
-Nodes (30): build_live_runtime_capture_catalog(), CombinedCoreSupportingSection, CoreSupportingProjection, ExternalConsumerCoverageReport, load_provenance(), render_combined_core_item(), render_rust(), require_document_schema() (+22 more)
+Cohesion: 0.14
+Nodes (19): legacy_selected_document_schemas_require_explicit_regeneration(), load_provenance(), render_runtime_sdk(), require_recipe(), resolve_pinned_catalog(), Box, Self, UObjectLayoutEvidence (+11 more)
 
 ### Community 140 - "Bounded current-build discovery procedure"
-Cohesion: 0.10
-Nodes (50): ActorArrayCandidate, align_up(), array_layout_candidates(), CandidateWindow, captured_class_full_name(), captured_instance_addresses(), contiguous_qword_windows(), decode_pointer() (+42 more)
+Cohesion: 0.12
+Nodes (45): ActorArrayCandidate, ActorArrayDiscovery, align_up(), array_layout_candidates(), CandidateWindow, captured_instance_addresses(), contiguous_qword_windows(), decode_pointer() (+37 more)
 
 ### Community 141 - "Process"
 Cohesion: 0.25
@@ -986,16 +1002,16 @@ Cohesion: 0.15
 Nodes (12): 1. Parse the user's request, 2. Run the scanner, 3. Evaluate results, 4. If the tool finds no unique signature, 5. Verify with full scan, 6. Add to pattern-catalog.yaml, 7. Run tests, AOB Signature Generation (+4 more)
 
 ### Community 147 - ".rebuild_browser"
-Cohesion: 0.22
-Nodes (13): DiscoveryStatus, ExternalConsumerCoverageOutcome, ExternalConsumerCoverageResult, LiveRuntimeCaptureCatalog, LiveRuntimeCaptureDiscoveryCatalogEntry, LiveRuntimeCaptureTargetCatalogEntry, prerequisite_status(), SelectedCoreDetectorReport (+5 more)
+Cohesion: 0.14
+Nodes (19): DiscoveryStatus, build_live_runtime_capture_catalog(), discovery_diagnostic(), external_mapping_items(), ExternalConsumerCoverageOutcome, ExternalConsumerCoverageReport, ExternalConsumerCoverageResult, LiveRuntimeCaptureCatalog (+11 more)
 
 ### Community 148 - "Semantic closure by family"
-Cohesion: 0.29
-Nodes (12): executable_native_pointer_strengthens_one_competing_flags_candidate(), executable_native_strengthening_follows_the_live_member_when_relocated(), function_address(), is_executable_module_pointer(), native_pointer_closure_offsets(), null_native_member_on_non_native_functions_is_valid_evidence(), readable_non_executable_native_pointer_does_not_become_required(), select_function_flags_with_native_evidence() (+4 more)
+Cohesion: 0.33
+Nodes (11): executable_native_pointer_strengthens_one_competing_flags_candidate(), executable_native_strengthening_follows_the_live_member_when_relocated(), former_generic_mask_and_live_cohort_path_admits_both_regression_candidates(), function_address(), null_native_member_on_non_native_functions_is_valid_evidence(), readable_non_executable_native_pointer_does_not_become_required(), select_function_flags_with_native_evidence(), SelectedFunctionFlags (+3 more)
 
 ### Community 149 - "8. Family walkthroughs"
-Cohesion: 0.13
-Nodes (15): Authority model, Bounded candidate windows, Candidate generation, Complete-chain validation, Current accepted evidence, Current accepted evidence, Evidence ledger, Executive result (+7 more)
+Cohesion: 0.10
+Nodes (20): 1. Resolve the active Level from reflection, 2. Find the actor container, 3. Discover and validate the array header, Authority model, Bounded candidate windows, Candidate generation, Complete-chain validation, Current accepted evidence (+12 more)
 
 ### Community 150 - "Ubiquitous Language"
 Cohesion: 0.29
@@ -1074,8 +1090,8 @@ Cohesion: 0.12
 Nodes (15): Consequences, Context, Decision, Index SDK declaration browsing and retain exact enum links, Rejected alternatives, CLI audit, Conclusion, Exact camera-cache path in the current SDK (+7 more)
 
 ### Community 169 - "ADR 0014: Make exact-identity build-pinned SDK capture the default"
-Cohesion: 0.12
-Nodes (13): Collect independent static and live evidence, Decode before accepting, Open one research session, Publish a verified refresh, Refresh Pattern Catalog, Reproduce and bound the failure, Start from repository authority, Verify the repository state (+5 more)
+Cohesion: 0.20
+Nodes (6): current_schema_round_trips_identity_evidence_and_zero_member_offset(), FnMut, Item, Iterator, SdkLoadStage, SdkSnapshot
 
 ### Community 170 - "loop-me/SKILL.md"
 Cohesion: 0.40
@@ -1086,8 +1102,8 @@ Cohesion: 0.20
 Nodes (9): Build and scope, Candidate G1 — `UWorld::Tick` game-time commit run, Candidate G2 — `UWorld::TimeSince` render-time floor, Decision rule, Decoded displacements per image, Defensible `max_matches`, Evidence, TslGame 2608.1.1.67 UWorld::TimeSeconds consumer-site evidence (+1 more)
 
 ### Community 172 - "tslgame-reflection-name-decoder-research.md"
-Cohesion: 0.07
-Nodes (24): ADR 0013: Emit the SDK before runtime reattachment, Consequences, Context, Decision, Status, Supersedes, ADR 0016: Layer core offsets and runtime enrichment, Consequences (+16 more)
+Cohesion: 0.11
+Nodes (14): ADR 0013: Emit the SDK before runtime reattachment, Consequences, Context, Decision, Status, Supersedes, ADR 0015: Publish typed traversal recipes in Rust and JSON, Consequences (+6 more)
 
 ### Community 173 - "Schema 5 requires pre-consumption bootstrap evidence"
 Cohesion: 0.40
@@ -1098,8 +1114,8 @@ Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: How does CAMERA_CACHE_FOV get the two 0x10 components when Engine::PlayerCameraManager::*6335449dc4 GObjects Reflection is not accessible in the TUI?, Source Nodes
 
 ### Community 175 - "ADR 0015: Publish typed traversal recipes in Rust and JSON"
-Cohesion: 0.15
-Nodes (13): Completed semantic capture and bounded manager confirmation, Continuation: source-only owner/type recheck, Continuation verification status, Follow-up: `PhysxSDK = 0x11992F48`, Independent bounded live check, Pattern-generation attempt, Question, Result (+5 more)
+Cohesion: 0.11
+Nodes (19): Bounded CE confirmation boundary, Completed semantic capture and bounded manager confirmation, Container and pointer-recipe boundaries, Continuation: source-only owner/type recheck, Continuation verification status, Follow-up: `PhysxSDK = 0x11992F48`, Independent bounded live check, Pattern-generation attempt (+11 more)
 
 ### Community 176 - "Issue Tracker"
 Cohesion: 0.40
@@ -1550,8 +1566,8 @@ Cohesion: 0.29
 Nodes (6): Exhaustive descendant check, Read-only live reverse-super check, Result, Scope, TslGame 2607.1.2.7 `ATslMortarPawn` derived-type audit, What this does and does not establish
 
 ### Community 289 - "4. Runtime and non-AOB semantic discovery"
-Cohesion: 0.22
-Nodes (10): capture_until_review_complete(), CaptureAndEmitResult, detached_recapture_repeats_full_capture_until_review_completes(), PatternCatalogInitArgs, FnMut, String, Vec, SdkQueryCommand (+2 more)
+Cohesion: 0.24
+Nodes (12): capture_until_review_complete(), detached_recapture_repeats_full_capture_until_review_completes(), interactive_terminal(), LiveArgs, pinned_mode_rejects_semantic_and_post_sdk_options(), FnMut, run_build_pinned(), run_full() (+4 more)
 
 ### Community 290 - "TslGame v2607.1.2.7 health/DBNO and player-statistics audit"
 Cohesion: 0.25
@@ -1615,7 +1631,7 @@ Nodes (8): ADR 0014: Make exact-identity build-pinned SDK capture the default, C
 
 ### Community 325 - "TerminalSession"
 Cohesion: 0.18
-Nodes (5): InitialRegisterValues, SelectorRegisterValues, DecodedPropertyOffsetProgram, PropertyOffsetProgramShape, Self
+Nodes (10): InitialRegisterValues, SelectorRegisterValues, DecodedPropertyOffsetProgram, live_zero_element_sizes_do_not_erase_ue4_13_property_base_roles(), property_base_replay(), property_stride_is_not_used_as_unknown_type_alignment(), PropertyOffsetProgramShape, Self (+2 more)
 
 ### Community 326 - "Q: How does to find the offset of Local_Players and Actors, also UWorld, and summarize it?"
 Cohesion: 0.40
@@ -1646,35 +1662,35 @@ Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: Find all the missing offset from SDK and update selected offsets, offset selections, RECENTLY_RENDERED mask, and unresolved AOB/recipe handling., Source Nodes
 
 ### Community 333 - "RuntimeRefreshModalState"
-Cohesion: 0.20
-Nodes (7): Authority routing, Duplicates, fixtures, and historical oracles, Non-AOB discovery envelopes, Pattern families, Presentation and consumer intent, Route-specific artifact expectations, TslGame version-sensitive surfaces
+Cohesion: 0.12
+Nodes (11): Refresh capture runner, Route contract, State and elevation, Surface snapshots, Authority routing, Duplicates, fixtures, and historical oracles, Non-AOB discovery envelopes, Pattern families (+3 more)
 
 ### Community 334 - "TslGame 2607.1.2.7 UObject pattern-generation evidence"
 Cohesion: 0.40
 Nodes (4): Build and scope, Decision rule, Evidence, TslGame 2607.1.2.7 UObject pattern-generation evidence
 
 ### Community 335 - "TemporalReplayMemory"
-Cohesion: 0.13
-Nodes (28): automatic_bootstrap_provenance(), GeneratedProvenance, ReflectionRoleFailure, Display, Error, Formatter, bootstrap_evidence(), canonical_anchors() (+20 more)
+Cohesion: 0.12
+Nodes (25): automatic_bootstrap_provenance(), GeneratedDecoderProvenance, GeneratedProvenance, ReflectionRoleFailure, Display, Error, Formatter, AuthorityEvidence (+17 more)
 
 ### Community 336 - "3. Production semantic route: Pattern Catalog AOBs"
-Cohesion: 0.20
-Nodes (10): Stage 0 — Freeze scope and authority, Stage 1 — Generate a complete version-sensitive inventory, Stage 2 — Refresh Reviewed Build-Pinned SDK Authority, Stage 3 — Refresh the semantic Pattern Catalog, Stage 4 — Revalidate non-AOB semantic envelopes, Stage 5 — Refresh presentation and selection inputs, Stage 6 — Refresh fixtures, tests, and evidence, Stage 7 — Run integrity gates (+2 more)
+Cohesion: 0.09
+Nodes (21): Accepted semantic Core Offset Catalog (2608.1.2.9), AOB rescan on live 2608.1.2.9 (read-only, no elevation), Authorization and blockers, Baseline failures, Build identity, Build-pinned promotion, Canonical names and selectors, Capture sessions and elevation (+13 more)
 
 ### Community 337 - "3. Production semantic route: Pattern Catalog AOBs"
 Cohesion: 0.40
 Nodes (4): Build and scope, Decision rule, Evidence, TslGame 2607.1.2.7 GWorld pattern-generation evidence
 
 ### Community 338 - "ADR 0014: Make exact-identity build-pinned SDK capture the default"
-Cohesion: 0.25
-Nodes (8): Conclusion, Current-process code corroboration, Encryption and historical research boundary, Exact player-character relationship, Other DBNO/Groggy/downed-health declarations, Related character-side DBNO controls, not alternate health values, Result, TslGame v2607.1.2.7 `GroggyHealth = 0x1860` identity audit
+Cohesion: 0.10
+Nodes (20): 2608.1.2.7 offset: `0x638` (confirmed), ACTIVE_SCOPE_SIDE, Confirmed vs needs-live-probe, Confirmed vs needs-live-probe, Detector and wiring (implemented), Detector plan (mirror `discover_projectile_explode_state`), EXPLODE_STATE (reference approach, consolidated), Non-authority statement (+12 more)
 
 ### Community 339 - "8. Family walkthroughs"
 Cohesion: 0.25
 Nodes (7): Decision rule, Initial evidence row, Proposed bounded locator, Read-only live disassembly, Replay binding, Scope and identity, TslGame 2607.1.2.7 GObjects pattern-generation evidence
 
 ### Community 340 - ".connect"
-Cohesion: 0.22
+Cohesion: 0.29
 Nodes (7): Already accepted: use the canonical generated output, Exact declarations found, but not an accepted pasted value, Manifest consequence, Question, Scope and decision rule, TslGame v2607.1.2.7 pasted-offset reconciliation, Unsupported, unresolved, or outside the manifest model
 
 ### Community 341 - "ADR 0013: Emit the SDK before runtime reattachment"
@@ -1702,7 +1718,7 @@ Cohesion: 0.29
 Nodes (7): 1. Start from a fresh current-invocation capture, 2. Verify the capture identity and bootstrap before inspecting numbers, 3. Inspect GWorld candidate accounting, 4. Inspect the complete LocalPlayers ownership chain, 5. Inspect the complete Actor List path, 6. Validate detached publication and migrate the consumer, Rediscovery playbook after a game update
 
 ### Community 347 - "TerminalSession"
-Cohesion: 0.20
+Cohesion: 0.17
 Nodes (6): Decision, Evidence scope, Live CE observations, Question, Static Ghidra observations, TslGame v2607.1.2.7 PhysX storage CE/Ghidra assessment
 
 ### Community 348 - "Q: okay now we need to add the GObject Reflection to the ../Dumper/offset-selections as well"
@@ -1710,8 +1726,8 @@ Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: okay now we need to add the GObject Reflection to the ../Dumper/offset-selections as well, Source Nodes
 
 ### Community 349 - "ADR 0015: Publish typed traversal recipes in Rust and JSON"
-Cohesion: 0.10
-Nodes (41): DiscoveredBootstrap, DiscoveredDecrypt, DiscoveredGNames, DiscoveredGObjects, PreGNamesBootstrap, PointerDecoding, ResolvedBootstrap, bootstrap_debug_candidates() (+33 more)
+Cohesion: 0.09
+Nodes (44): catalog_gnames_root_recipe_executes_ordered_keyed_dereferences(), DiscoveredBootstrap, DiscoveredDecrypt, DiscoveredGNames, DiscoveredGObjects, PreGNamesBootstrap, PointerDecoding, Vec (+36 more)
 
 ### Community 350 - "Q: Okay don't forget to put all of the offset we need in the src\\game\\address.rs then we need to update ../Dumper/selection-offset as well"
 Cohesion: 0.40
@@ -1726,20 +1742,20 @@ Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: Anything that has not been added yet? This supposed to be survive on any update, Source Nodes
 
 ### Community 353 - "BrowserTreeRow"
-Cohesion: 0.29
-Nodes (6): capture_failure_bundle_preserves_the_original_error_and_phase_authority(), CapturePhase, preserve_capture_failure(), Error, T, write_capture_failure()
+Cohesion: 0.20
+Nodes (19): BrowserRowKind, build_package_declarations(), build_package_paths(), build_relationship_index(), build_search_documents(), DeclarationKind, finish_package_paths(), insert_package_path() (+11 more)
 
 ### Community 354 - "Five different decoding roles"
-Cohesion: 0.29
-Nodes (15): Deserialize, CoreCatalog, gnames_recipe(), GNamesRootRecipe, GObjectsItemLayoutRecipe, GObjectsRegistryRecipe, GObjectsSlotIdentityRecipe, HexU32 (+7 more)
+Cohesion: 0.15
+Nodes (28): Deserialize, Serialize, CoreCatalog, gnames_recipe(), GNamesRootRecipe, gobjects_recipe(), GObjectsItemLayoutRecipe, GObjectsRegistryRecipe (+20 more)
 
 ### Community 355 - "CaptureAndEmitResult"
-Cohesion: 0.33
-Nodes (4): Display, Error, Formatter, RuntimeCaptureFailure
+Cohesion: 0.15
+Nodes (10): AtomicU64, c_void, KeyedXeDecryptFn, DefaultXeDecryptFn, Drop, Option, Send, Sync (+2 more)
 
 ### Community 356 - "First-milestone live acceptance procedure"
-Cohesion: 0.21
-Nodes (22): initialize_tracing(), interactive_terminal(), lexical_normalize(), LiveArgs, main(), OffsetGeneratorArgs, PeDumpArgs, pinned_mode_rejects_semantic_and_post_sdk_options() (+14 more)
+Cohesion: 0.14
+Nodes (23): CaptureAndEmitResult, Cli, Commands, initialize_tracing(), lexical_normalize(), main(), OffsetGeneratorArgs, PatternCatalogArgs (+15 more)
 
 ### Community 357 - "TslGame 2607.1.2.7 GNames pattern-generation evidence"
 Cohesion: 0.40
@@ -1758,41 +1774,101 @@ Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: Where should a versioned loot row evidence artifact be captured, serialized, published, and validated?, Source Nodes
 
 ### Community 361 - "3. Production semantic route: Pattern Catalog AOBs"
-Cohesion: 0.33
-Nodes (5): CrosstermBackend, Drop, TerminalSession, Stdout, Terminal
+Cohesion: 0.20
+Nodes (13): capture_normalizes_encrypted_object_wrapper_to_its_exact_sdk_target(), current_capture_retains_exact_direct_array_and_set_enum_references(), false_boolean_and_zero_layout_members_are_preserved(), later_walk_success_cannot_retroactively_authorize_gnames_bootstrap(), pre_gnames_bootstrap_accepts_only_the_two_prior_stages(), preconsumption_bootstrap_rejects_reordered_stages(), property(), provenance() (+5 more)
 
 ### Community 362 - "4. Runtime and non-AOB semantic discovery"
-Cohesion: 0.33
-Nodes (6): Bounded CE confirmation boundary, Container and pointer-recipe boundaries, Research-only dropped-item traversal assessment, Source-proven object graph fragments, Upgrade-survival verification for the accepted package array, What a later runtime confirmation may and may not attempt
+Cohesion: 0.16
+Nodes (6): KindScope, BTreeSet, Default, IntoIterator, Self, KindFilterState
 
 ### Community 363 - "7. Legacy, test, fixture, and research-only values"
 Cohesion: 0.40
 Nodes (4): Answer, Outcome, Q: Refresh TslGame build 2608.1.1.67 across pinned and semantic authority; locate affected seams, Source Nodes
 
 ### Community 364 - "bootstrap_debug_candidates"
-Cohesion: 0.40
-Nodes (5): 1. Resolve the active Level from reflection, 2. Find the actor container, 3. Discover and validate the array header, Current accepted evidence, How Actors is found
+Cohesion: 0.13
+Nodes (14): ACTIVE_SCOPE_SIDE, Anchor evidence for the eventual detector, Anchor evidence — the two `EScopeType`-keyed maps, Compound patterns tested (all returned zero hits), Cross-cutting: proximity analysis of the two map LEAs, Neighbouring reflected-anchor scans, Owner class shape (established from the SDK dump), Pattern-catalog snippet (not yet ready to land) (+6 more)
 
 ### Community 365 - "7. Legacy, test, fixture, and research-only values"
-Cohesion: 0.70
-Nodes (5): AuthorityKind, DetachedRepresentation, Published, T, validate_published_contract()
+Cohesion: 0.43
+Nodes (7): AuthorityKind, DetachedRepresentation, outcome_diagnostic(), Published, require_unique(), T, validate_published_contract()
 
 ### Community 366 - "TslGame 2608.1.1.67 ExplodeState owner, width, and value domain"
 Cohesion: 0.40
 Nodes (4): Build and scope, Decision rule, Evidence, TslGame 2608.1.1.67 ExplodeState owner, width, and value domain
 
 ### Community 367 - "6. Hardcoded discovery envelopes and ABI assumptions"
-Cohesion: 0.50
-Nodes (4): 3.1 Current catalog inventory, 3.2 Selection semantics, 3.3 What must be refreshed, 3. Production semantic route: Pattern Catalog AOBs
+Cohesion: 0.28
+Nodes (15): discover_item_definition(), discover_projectile_explode_state(), item_definition_accepts_multiple_matching_getter_pairs_that_agree_on_offset(), item_definition_cluster(), item_definition_is_ambiguous_when_two_distinct_displacements_survive(), item_definition_is_code_anchored_by_the_uitem_override_float_cluster(), item_definition_is_missing_without_a_matching_code_cluster(), item_snapshot() (+7 more)
 
 ### Community 368 - "DiscoveryOutcome<T>"
-Cohesion: 0.50
-Nodes (4): 7.1 Legacy engine/bootstrap definitions, 7.2 Pattern-catalog initialization seeds, 7.3 Frozen replay evidence and reference material, 7. Legacy, test, fixture, and research-only values
+Cohesion: 0.14
+Nodes (13): Anchor evidence for the detector, Chosen instruction cluster + AoB, Cross-check, Extraction formula, ITEM_DEFINITION, Live evidence: eight sibling UItem getters all load `[rcx + 0xB0]` under the same null-guard shape, Owner class: `TslGame.Item` (established), Pattern-catalog snippet (for ticket 08) (+5 more)
+
+### Community 369 - "LAST_UPDATE_VELOCITY"
+Cohesion: 0.15
+Nodes (12): Chosen instruction cluster + AoB, Cross-check with the enclosing function, Extraction formula, LAST_UPDATE_VELOCITY, Owner class shape, Pattern-catalog snippet (already present — no change needed), References, Scope (+4 more)
+
+### Community 370 - "RuntimePathRecipe"
+Cohesion: 0.20
+Nodes (8): GWorldDiscovery, gworld_record(), LiveAddress, RuntimePathAlternative, RuntimePathRecipe, RuntimeTargetRecipe, StorageRva, typed_discovery_contract_rejects_cross_kind_roles_coordinates_and_probe_walks()
+
+### Community 371 - "run_live_runtime_refresh_attempt"
+Cohesion: 0.31
+Nodes (9): SectionCapturePolicy, attach_capture_target(), capture_interactive_sdk_baseline(), CaptureArgs, InteractiveSemanticSession, Option, run_live_runtime_refresh_attempt(), runtime_refresh_error_requires_recapture() (+1 more)
+
+### Community 372 - "Vec"
+Cohesion: 0.36
+Nodes (9): append_gnames_keyed_call(), blocked_target_outcomes(), build_target_outcome(), build_target_outcomes(), gnames_accessor(), gnames_consumer(), Vec, write_rip_instruction() (+1 more)
+
+### Community 373 - "coordinate_eager_runtime_and_detached_selection"
+Cohesion: 0.29
+Nodes (7): A, E, coordinate_eager_runtime_and_detached_selection(), eager_coordinator_fake_proves_single_attachment_counts_order_and_detached_selection(), D, FnOnce, M
+
+### Community 374 - "Fingerprint stable code and bound runtime decrypt routines"
+Cohesion: 0.29
+Nodes (6): Consequences, Context, Decision, Fingerprint stable code and bound runtime decrypt routines, Rejected alternatives, Supersedes
+
+### Community 375 - "Phased implementation plan"
+Cohesion: 0.29
+Nodes (7): Phase 0 — Define and measure the guarantee, Phase 1 — Strengthen boundaries without changing discovery, Phase 2 — Complete dialect recipes, Phase 3 — Add sealed capture epochs, Phase 4 — Certify semantic validators and publication, Phase 5 — Decide the product default, Phased implementation plan
+
+### Community 376 - "TODO — TslGame Dumper (build 2608.1.2.7)"
+Cohesion: 0.29
+Nodes (6): 1. ComponentVelocity → LAST_UPDATE_VELOCITY  (tickets 05 → 06), Deferred: native offset live probes (blocked on live Cheat Engine probing), Done (2026-08-26), Done (2026-08-27), Done (2026-08-28), TODO — TslGame Dumper (build 2608.1.2.7)
+
+### Community 377 - "Internal-index decoder"
+Cohesion: 0.33
+Nodes (6): Anchored code site and bytes, Decompiler-preserving program, Internal-index decoder, Internal index is not a name-index recipe, Repeat Cheat Engine verification and UObject parsing consequence, Six live slot validations
+
+### Community 378 - "Five different decoding roles"
+Cohesion: 0.33
+Nodes (6): 1. UObject `NamePrivate` / FName field decoding, 2. FName component semantics, 3. GNames/FNameEntry decoding, 4. Class pointer decoding, 5. Outer pointer decoding, Five different decoding roles
+
+### Community 379 - "RuntimeRefreshModalState"
+Cohesion: 0.33
+Nodes (3): BTreeMap, RuntimeRefreshModalPhase, RuntimeRefreshModalState
+
+### Community 380 - "Pattern-assisted current-invocation bootstrap discovery"
+Cohesion: 0.40
+Nodes (5): Consequences, Context, Decision, Pattern-assisted current-invocation bootstrap discovery, Supersession
+
+### Community 381 - "ADR 0016: Layer core offsets and runtime enrichment"
+Cohesion: 0.40
+Nodes (5): ADR 0016: Layer core offsets and runtime enrichment, Consequences, Context, Decision, Status
+
+### Community 382 - "First-milestone live acceptance procedure"
+Cohesion: 0.40
+Nodes (4): Failure handling, First-milestone live acceptance procedure, Preconditions, Procedure
+
+### Community 383 - "Path"
+Cohesion: 0.70
+Nodes (4): atomic_write(), atomic_write_bundle(), replace_file(), Path
 
 ## Knowledge Gaps
-- **1594 isolated node(s):** `block-dangerous-git.sh script`, `CapturePublication<'a>`, `LiveMemory<'a>`, `CapturedModuleDescription<'a>`, `Context hygiene` (+1589 more)
+- **1723 isolated node(s):** `block-dangerous-git.sh script`, `CapturePublication<'a>`, `LiveMemory<'a>`, `CapturedModuleDescription<'a>`, `Context hygiene` (+1718 more)
   These have ≤1 connection - possible missing edges or undocumented components.
-- **10 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **11 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Work-memory lessons
 
@@ -1802,7 +1878,7 @@ Nodes (4): 7.1 Legacy engine/bootstrap definitions, 7.2 Pattern-catalog initiali
 - `SelectedOffsetLayout` (9× useful, score=6.509421644)
 - `offset_generator.rs` (9× useful, score=6.005615443) _(code changed — re-verify)_
 - `reflection_layout.rs` (9× useful, score=5.992534392)
-- `runtime_offsets.rs` (9× useful, score=5.757525552)
+- `runtime_offsets.rs` (9× useful, score=5.757525552) _(code changed — re-verify)_
 - `Runtime semantic authority for bootstrap and generated offsets` (9× useful, score=5.745235147)
 - `Cli` (7× useful, score=4.646284316) _(code changed — re-verify)_
 - `capture_single_pass()` (7× useful, score=4.625527473)
@@ -1814,17 +1890,17 @@ Nodes (4): 7.1 Legacy engine/bootstrap definitions, 7.2 Pattern-catalog initiali
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `SdkSnapshot` connect `SdkDeclarationIdentity` to `offset_generator.rs`, `sdk_dump.rs`, `pinned_sdk.rs`, `canonical_names.rs`, `Dumper`, `driver.rs`, `BuildIdentity`, `TuiState`, `provenance`, `Bounded current-build discovery procedure`, `selected_publication.rs`, `tui.rs`, `String`, `ObjectSnapshot`, `RuntimeDiscoveryTargetId`, `sdk_snapshot.rs`, `CaptureRequest`, `.rebuild_browser`, `.into_records`, `Result`, `String`, `String`, `4. Runtime and non-AOB semantic discovery`, `SdkSnapshot`, `SemanticAnchor`, `Result`, `live_capture.rs`, `provenance`, `Option`, `HexU32`, `.new`, `.new`, `RuntimeHandoff`, `Vec`, `TemporalReplayMemory`, `MemoryTuning`, `Vec`, `CaptureAndEmitResult`, `EngineDefinition`, `MemoryReadResult`, `Staged checklist`?**
-  _High betweenness centrality (0.086) - this node is a cross-community bridge._
-- **Why does `MemoryReader` connect `MemoryReader` to `bootstrap_discovery.rs`, `pinned_sdk.rs`, `ADR 0017: Select runtime discovery targets before reattachment`, `driver.rs`, `BuildIdentity`, `GNames`, `Bounded current-build discovery procedure`, `sdk_dump_replay.rs`, `sdk_runtime.rs`, `Semantic closure by family`, `coordinate_eager_runtime_and_detached_selection`, `XeDecrypt`, `reflection_layout.rs`, `bootstrap.rs`, `SemanticAnchor`, `HexU32`, `WordDecoder32`, `RuntimeHandoff`, `PublishedPathEdge`, `game_version.rs`, `BTreeSet`, `memory.rs`, `Vec`, `MemoryTuning`, `ADR 0015: Publish typed traversal recipes in Rust and JSON`, `EngineDefinition`, `Result`?**
-  _High betweenness centrality (0.023) - this node is a cross-community bridge._
-- **Why does `PointerDecrypt` connect `MemoryReader` to `bootstrap.rs`, `bootstrap_discovery.rs`, `XorKeyDecrypt`, `SemanticAnchor`, `pinned_sdk.rs`, `engine.rs`, `sdk_dump.rs`, `BuildIdentity`, `driver.rs`, `GNames`, `Bounded current-build discovery procedure`, `EngineDefinition`, `HexU32`, `XeDecrypt`, `Result`, `ADR 0015: Publish typed traversal recipes in Rust and JSON`?**
-  _High betweenness centrality (0.020) - this node is a cross-community bridge._
+- **Why does `SdkSnapshot` connect `ADR 0014: Make exact-identity build-pinned SDK capture the default` to `offset_generator.rs`, `sdk_dump.rs`, `pinned_sdk.rs`, `canonical_names.rs`, `driver.rs`, `BuildIdentity`, `TuiState`, `provenance`, `Bounded current-build discovery procedure`, `selected_publication.rs`, `tui.rs`, `String`, `ObjectSnapshot`, `RuntimeDiscoveryTargetId`, `sdk_snapshot.rs`, `CaptureRequest`, `.rebuild_browser`, `.into_records`, `Result`, `String`, `SdkSnapshot`, `SemanticAnchor`, `Result`, `live_capture.rs`, `Option`, `main.rs`, `HexU32`, `.new`, `WordDecoder32`, `RuntimeHandoff`, `Result`, `Vec`, `SdkDeclarationIdentity`, `TemporalReplayMemory`, `BrowserTreeRow`, `Five different decoding roles`, `Vec`, `First-milestone live acceptance procedure`, `Refresh TslGame Version`, `3. Production semantic route: Pattern Catalog AOBs`, `EngineDefinition`, `6. Hardcoded discovery envelopes and ABI assumptions`, `run_live_runtime_refresh_attempt`, `Vec`, `ADR 0017: Select runtime discovery targets before reattachment`, `ADR 0015: Publish typed traversal recipes in Rust and JSON`, `Path`?**
+  _High betweenness centrality (0.067) - this node is a cross-community bridge._
+- **Why does `MemoryReader` connect `MemoryReader` to `bootstrap_discovery.rs`, `pinned_sdk.rs`, `ADR 0017: Select runtime discovery targets before reattachment`, `driver.rs`, `BuildIdentity`, `GNames`, `Bounded current-build discovery procedure`, `sdk_dump_replay.rs`, `sdk_runtime.rs`, `Semantic closure by family`, `coordinate_eager_runtime_and_detached_selection`, `XeDecrypt`, `reflection_layout.rs`, `bootstrap.rs`, `SemanticAnchor`, `HexU32`, `.new`, `WordDecoder32`, `RuntimeHandoff`, `PublishedPathEdge`, `TerminalSession`, `game_version.rs`, `memory.rs`, `Vec`, `MemoryTuning`, `ADR 0015: Publish typed traversal recipes in Rust and JSON`, `EngineDefinition`?**
+  _High betweenness centrality (0.019) - this node is a cross-community bridge._
+- **Why does `TuiState` connect `TuiState` to `SdkSnapshot`, `offset_generator.rs`, `Result`, `Refresh TslGame Version`, `ADR 0014: Make exact-identity build-pinned SDK capture the default`, `Result`, `live_capture.rs`, `tui.rs`, `Option`, `.new`, `RuntimeRefreshModalState`, `Result`, `String`?**
+  _High betweenness centrality (0.013) - this node is a cross-community bridge._
 - **What connects `block-dangerous-git.sh script`, `CapturePublication<'a>`, `LiveMemory<'a>` to the rest of the system?**
-  _1594 weakly-connected nodes found - possible documentation gaps or missing edges._
+  _1723 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `SdkDeclarationBrowser` be split into smaller, more focused modules?**
   _Cohesion score 0.1422475106685633 - nodes in this community are weakly interconnected._
 - **Should `bootstrap_discovery.rs` be split into smaller, more focused modules?**
-  _Cohesion score 0.06562364189482833 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.07482993197278912 - nodes in this community are weakly interconnected._
 - **Should `pattern_catalog.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.060154450616447634 - nodes in this community are weakly interconnected._
